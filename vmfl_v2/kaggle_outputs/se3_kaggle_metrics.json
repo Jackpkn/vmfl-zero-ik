@@ -1,0 +1,14 @@
+{
+  "device": "cpu",
+  "n_params": 21435,
+  "n_train_scenes": 96,
+  "n_val_scenes": 32,
+  "adjoint_fd_rel_err": 4.499667329716412e-08,
+  "loss_epoch_1": 0.1178581816546882,
+  "loss_epoch_22": 0.003946916005873034,
+  "val_u_rmse": 0.0014071981353813079,
+  "val_K_mae": 0.28398028714582324,
+  "val_gamma_ori_mae": 0.089818658772856,
+  "val_free_space_zero_rho_pct": 100.0,
+  "wall_time_s": 280.579096632
+}

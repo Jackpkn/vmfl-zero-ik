@@ -1,0 +1,29 @@
+[{"stream_name":"stdout","time":6.792813989,"data":"[VMFL v2 Kaggle] Device: cpu\n"}
+,{"stream_name":"stdout","time":7.877017775,"data":"[Adjoint Check] Max relative FD error across 5 interior voxels = 4.50e-08\n"}
+,{"stream_name":"stdout","time":22.417464119,"data":"[Dataset] Generated 96 train / 32 held-out val 3D scenes\n"}
+,{"stream_name":"stdout","time":40.063903311,"data":"  Epoch  1/22 | train_loss=0.11786\n"}
+,{"stream_name":"stdout","time":86.451856723,"data":"  Epoch  5/22 | train_loss=0.01475\n"}
+,{"stream_name":"stdout","time":144.747275783,"data":"  Epoch 10/22 | train_loss=0.01072\n"}
+,{"stream_name":"stdout","time":203.11782464,"data":"  Epoch 15/22 | train_loss=0.00513\n"}
+,{"stream_name":"stdout","time":284.953229081,"data":"  Epoch 22/22 | train_loss=0.00395\n"}
+,{"stream_name":"stdout","time":287.372148241,"data":"[VMFL v2 Kaggle DONE] {\n"}
+,{"stream_name":"stdout","time":287.372192713,"data":"  \"device\": \"cpu\",\n"}
+,{"stream_name":"stdout","time":287.372200021,"data":"  \"n_params\": 21435,\n"}
+,{"stream_name":"stdout","time":287.37220623,"data":"  \"n_train_scenes\": 96,\n"}
+,{"stream_name":"stdout","time":287.372212075,"data":"  \"n_val_scenes\": 32,\n"}
+,{"stream_name":"stdout","time":287.372218049,"data":"  \"adjoint_fd_rel_err\": 4.499667329716412e-08,\n"}
+,{"stream_name":"stdout","time":287.372224029,"data":"  \"loss_epoch_1\": 0.1178581816546882,\n"}
+,{"stream_name":"stdout","time":287.372230029,"data":"  \"loss_epoch_22\": 0.003946916005873034,\n"}
+,{"stream_name":"stdout","time":287.372236161,"data":"  \"val_u_rmse\": 0.0014071981353813079,\n"}
+,{"stream_name":"stdout","time":287.372241969,"data":"  \"val_K_mae\": 0.28398028714582324,\n"}
+,{"stream_name":"stdout","time":287.372247902,"data":"  \"val_gamma_ori_mae\": 0.089818658772856,\n"}
+,{"stream_name":"stdout","time":287.372253869,"data":"  \"val_free_space_zero_rho_pct\": 100.0,\n"}
+,{"stream_name":"stdout","time":287.372259816,"data":"  \"wall_time_s\": 280.579096632\n"}
+,{"stream_name":"stdout","time":287.372266321,"data":"}\n"}
+,{"stream_name":"stderr","time":290.914781539,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":290.91484588,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":291.283101995,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":291.283132713,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":292.264189868,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":293.56923222,"data":"[NbConvertApp] Writing 360838 bytes to __results__.html\n"}
+]

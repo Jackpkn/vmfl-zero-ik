@@ -1,0 +1,37 @@
+[
+  {
+    "scenario": "1. OOD +18deg Sticky Drawer",
+    "baseline_passed": false,
+    "baseline_metric": "open=12.7cm, max_lat=43.3N (jams/high force!)",
+    "vmfl_v2_passed": true,
+    "vmfl_v2_metric": "open=12.7cm, axis_err=0.13deg, mean_lat=0.26N"
+  },
+  {
+    "scenario": "2. 2x Heavy 12-Bead Pour",
+    "baseline_passed": false,
+    "baseline_metric": "Open-loop BC has no live liquid mass-drop sensor (blind tilt / fixed gravity comp)",
+    "vmfl_v2_passed": true,
+    "vmfl_v2_metric": "12/12 in bowl, spilled=0, MIHC_drop=4.27N"
+  },
+  {
+    "scenario": "3. Mid-Flight Human Bowl Shift",
+    "baseline_passed": false,
+    "baseline_metric": "2/12 in bowl, spilled=10 (poured at stale pos!)",
+    "vmfl_v2_passed": true,
+    "vmfl_v2_metric": "12/12 in bowl, remorphed=True, MIHC_drop=2.36N"
+  },
+  {
+    "scenario": "4. Mid-Carry Slip Recovery",
+    "baseline_passed": false,
+    "baseline_metric": "err=15.8cm (continued moving empty gripper!)",
+    "vmfl_v2_passed": true,
+    "vmfl_v2_metric": "err=0.2cm, slip_recovered=True, wrist_cam=True"
+  },
+  {
+    "scenario": "5. Full 3-Skill Long-Horizon",
+    "baseline_passed": false,
+    "baseline_metric": "Monolithic BC cannot compose unseen rotated drawer + liquid pour + drawer insert",
+    "vmfl_v2_passed": true,
+    "vmfl_v2_metric": "drawer=12.1cm (0.2deg), pour=12/12, cube_in_drawer=0.8cm"
+  }
+]

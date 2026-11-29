@@ -1,0 +1,58 @@
+[
+  {
+    "pillar": "Pillar 1 (Cloth)",
+    "scenario": "1A. Standard 20cm Towel Fold",
+    "baseline_passed": false,
+    "baseline_summary": "err=20.0cm, strain=2.7%, T=0.8N, rip=False",
+    "mgbc_passed": true,
+    "mgbc_summary": "err=0.87cm, strain=5.5%, T=2.2N, yield=False, rip=False"
+  },
+  {
+    "pillar": "Pillar 1 (Cloth)",
+    "scenario": "1B. Unseen 1.4x Larger Heavy Towel",
+    "baseline_passed": false,
+    "baseline_summary": "err=28.0cm, strain=3.5%, T=1.2N, rip=False",
+    "mgbc_passed": true,
+    "mgbc_summary": "err=0.40cm, strain=7.1%, T=1.9N, yield=False, rip=False"
+  },
+  {
+    "pillar": "Pillar 1 (Cloth)",
+    "scenario": "1C. Snagged Corner Tear Prevention",
+    "baseline_passed": false,
+    "baseline_summary": "err=20.0cm, strain=26.3%, T=25.5N, rip=True",
+    "mgbc_passed": true,
+    "mgbc_summary": "err=20.00cm, strain=3.5%, T=5.8N, yield=True, rip=False"
+  },
+  {
+    "pillar": "Pillar 2 (Cable)",
+    "scenario": "2A. +270deg CCW Wrapped Cable",
+    "baseline_passed": false,
+    "baseline_summary": "L:+0.98->+0.84, err=6.8cm, T=6.0N, snag=True",
+    "mgbc_passed": true,
+    "mgbc_summary": "L:+0.98->-0.13, err=1.5cm, T=1.3N, snag=False"
+  },
+  {
+    "pillar": "Pillar 2 (Cable)",
+    "scenario": "2B. -270deg CW Wrapped Cable",
+    "baseline_passed": false,
+    "baseline_summary": "L:-0.98->-0.84, err=6.8cm, T=6.0N, snag=True",
+    "mgbc_passed": true,
+    "mgbc_summary": "L:-0.98->+0.13, err=1.5cm, T=1.3N, snag=False"
+  },
+  {
+    "pillar": "Pillar 3 (Vision)",
+    "scenario": "3A. Camera Bump +28deg + Shadow",
+    "baseline_passed": false,
+    "baseline_summary": "naive=33.5cm | static=0.7cm (jac_err=28deg)",
+    "mgbc_passed": true,
+    "mgbc_summary": "xy_err=0.92cm, W2=3.0px, jac_err=2.5deg (0 calib!)"
+  },
+  {
+    "pillar": "Pillar 3 (Vision)",
+    "scenario": "3B. Extreme Twist +110deg + Shadow",
+    "baseline_passed": false,
+    "baseline_summary": "naive=29.6cm | static=49.9cm (jac_err=110deg)",
+    "mgbc_passed": true,
+    "mgbc_summary": "xy_err=0.65cm, W2=3.0px, jac_err=0.3deg (0 calib!)"
+  }
+]

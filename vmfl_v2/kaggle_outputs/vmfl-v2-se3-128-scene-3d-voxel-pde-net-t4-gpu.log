@@ -1,0 +1,17 @@
+[{"stream_name":"stdout","time":7.157643472,"data":"[VMFL v2 Kaggle] Device: cpu\n"}
+,{"stream_name":"stdout","time":8.191612527,"data":"[Adjoint Check] Max relative FD error across 5 interior voxels = 1.49e-04\n"}
+,{"stream_name":"stderr","time":8.192074427,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":8.192473011,"data":"  File \"/kaggle/src/script.py\", line 326, in \u003cmodule\u003e\n"}
+,{"stream_name":"stderr","time":8.192485807,"data":"    main()\n"}
+,{"stream_name":"stderr","time":8.192489422,"data":"    ~~~~^^\n"}
+,{"stream_name":"stderr","time":8.192493634,"data":"  File \"/kaggle/src/script.py\", line 233, in main\n"}
+,{"stream_name":"stderr","time":8.1924973,"data":"    assert adjoint_rel_err \u003c 1e-7\n"}
+,{"stream_name":"stderr","time":8.192500521,"data":"           ^^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":8.192503698,"data":"AssertionError\n"}
+,{"stream_name":"stderr","time":11.605475494,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":11.605516894,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":12.014605442,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":12.014649689,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":13.090986162,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":14.51425186,"data":"[NbConvertApp] Writing 360995 bytes to __results__.html\n"}
+]
