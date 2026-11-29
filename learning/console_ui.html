@@ -1,0 +1,1574 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TELEOP·LAB — Franka Emika Panda Operator Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #08090c;
+      --surface: #0f1117;
+      --surface-2: #151822;
+      --surface-3: #1c202e;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-hi: rgba(255, 255, 255, 0.16);
+      --text: #f3f5f9;
+      --text-2: #9aa4b8;
+      --text-3: #5d677a;
+      --sky: #38bdf8;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --crimson: #ef4444;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      height: 100%;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background:
+        radial-gradient(1200px 600px at 15% -10%, rgba(56, 189, 248, 0.07), transparent 60%),
+        radial-gradient(900px 500px at 90% -15%, rgba(16, 185, 129, 0.05), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ── Top Precision Bar ─────────────────────────────────────────────── */
+    header {
+      height: 54px;
+      padding: 0 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      background: rgba(15, 17, 23, 0.85);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      min-width: 0;
+    }
+
+    .logo {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.18), rgba(16, 185, 129, 0.12));
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+
+    .brand-title h1 {
+      margin: 0;
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+    }
+
+    .hw-tag {
+      font-size: 0.72rem;
+      color: var(--text-2);
+      padding: 0.15rem 0.5rem;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-weight: 500;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .stat-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      height: 28px;
+      padding: 0 0.65rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 500;
+      color: var(--text-2);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .stat-pill.online {
+      color: #a7f3d0;
+      border-color: rgba(16, 185, 129, 0.3);
+    }
+
+    .stat-pill.ai {
+      color: #bae6fd;
+      border-color: rgba(56, 189, 248, 0.28);
+    }
+
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 8px var(--emerald);
+      animation: pulse 2.2s infinite;
+    }
+
+    .pulse-dot.off {
+      background: var(--crimson);
+      box-shadow: 0 0 8px var(--crimson);
+      animation: none;
+    }
+
+    @keyframes pulse {
+
+      0%,
+      100% {
+        opacity: 1;
+        transform: scale(1);
+      }
+
+      50% {
+        opacity: 0.45;
+        transform: scale(0.85);
+      }
+    }
+
+    .estop {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      height: 32px;
+      padding: 0 0.85rem;
+      border-radius: 8px;
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      background: linear-gradient(180deg, rgba(220, 38, 38, 0.9), rgba(153, 27, 27, 0.95));
+      color: #fff;
+      font-family: var(--sans);
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      box-shadow: 0 0 20px rgba(239, 68, 68, 0.22);
+      transition: transform 0.1s, filter 0.15s;
+    }
+
+    .estop:hover {
+      filter: brightness(1.12);
+    }
+
+    .estop:active {
+      transform: scale(0.97);
+    }
+
+    .kbd {
+      font-family: var(--mono);
+      font-size: 0.64rem;
+      padding: 0.08rem 0.32rem;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: rgba(255, 255, 255, 0.85);
+    }
+
+    /* ── Main Studio Shell ─────────────────────────────────────────────── */
+    main {
+      width: 100%;
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 1rem 1.25rem 1.4rem;
+      display: grid;
+      grid-template-columns: minmax(0, 1.65fr) minmax(340px, 1fr);
+      gap: 1rem;
+      align-items: start;
+    }
+
+    @media (max-width: 1020px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .panel {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, transparent 120px), var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 1rem;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+
+    /* ── Hero Camera Stage ─────────────────────────────────────────────── */
+    .stage-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 0.65rem;
+      gap: 0.5rem;
+    }
+
+    .label-xs {
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-3);
+    }
+
+    .state-chip {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.2rem 0.6rem;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+    }
+
+    .state-chip.busy {
+      color: var(--sky);
+      border-color: rgba(56, 189, 248, 0.4);
+      background: rgba(56, 189, 248, 0.1);
+    }
+
+    .state-chip.ok {
+      color: var(--emerald);
+      border-color: rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.1);
+    }
+
+    .state-chip.err {
+      color: var(--crimson);
+      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.12);
+    }
+
+    .viewport {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #050608;
+      border: 1px solid var(--border-hi);
+      cursor: crosshair;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+    }
+
+    .viewport img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      user-select: none;
+    }
+
+    .viewport svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .hud-pill {
+      position: absolute;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      padding: 0.28rem 0.58rem;
+      border-radius: 7px;
+      background: rgba(8, 9, 12, 0.72);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      color: #dbe3f0;
+    }
+
+    .hud-tl {
+      top: 10px;
+      left: 10px;
+    }
+
+    .hud-tr {
+      top: 10px;
+      right: 10px;
+      display: flex;
+      gap: 0.35rem;
+      background: none;
+      border: none;
+      padding: 0;
+      backdrop-filter: none;
+    }
+
+    .hud-bl {
+      bottom: 10px;
+      left: 10px;
+      color: var(--text-2);
+    }
+
+    .hud-br {
+      bottom: 10px;
+      right: 10px;
+      pointer-events: auto;
+    }
+
+    .hud-btn {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      padding: 0.28rem 0.58rem;
+      border-radius: 7px;
+      background: rgba(8, 9, 12, 0.75);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #dbe3f0;
+      cursor: pointer;
+    }
+
+    .hud-btn:hover {
+      border-color: var(--sky);
+      color: #fff;
+    }
+
+    .hud-btn.active {
+      border-color: rgba(56, 189, 248, 0.55);
+      color: var(--sky);
+    }
+
+    .click-ripple {
+      position: absolute;
+      width: 28px;
+      height: 28px;
+      margin: -14px 0 0 -14px;
+      border-radius: 50%;
+      border: 2px solid var(--sky);
+      pointer-events: none;
+      animation: ripple 0.65s ease-out forwards;
+    }
+
+    @keyframes ripple {
+      from {
+        transform: scale(0.4);
+        opacity: 1;
+      }
+
+      to {
+        transform: scale(2.1);
+        opacity: 0;
+      }
+    }
+
+    /* ── Connected Pipeline Stepper ────────────────────────────────────── */
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 0.35rem;
+      margin: 0.85rem 0 0.95rem;
+    }
+
+    .step {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.28rem;
+      padding: 0.42rem 0.2rem;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      transition: all 0.2s ease;
+    }
+
+    .step-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-3);
+    }
+
+    .step-name {
+      font-size: 0.65rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--text-3);
+      text-transform: uppercase;
+    }
+
+    .step.done {
+      background: rgba(16, 185, 129, 0.08);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+
+    .step.done .step-dot {
+      background: var(--emerald);
+    }
+
+    .step.done .step-name {
+      color: #a7f3d0;
+    }
+
+    .step.active {
+      background: rgba(56, 189, 248, 0.13);
+      border-color: rgba(56, 189, 248, 0.65);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.18);
+    }
+
+    .step.active .step-dot {
+      background: var(--sky);
+      box-shadow: 0 0 8px var(--sky);
+    }
+
+    .step.active .step-name {
+      color: #fff;
+    }
+
+    .step.err {
+      background: rgba(239, 68, 68, 0.13);
+      border-color: rgba(239, 68, 68, 0.55);
+    }
+
+    .step.err .step-dot {
+      background: var(--crimson);
+    }
+
+    .step.err .step-name {
+      color: #fca5a5;
+    }
+
+    /* ── Spotlight AI Command Dock ─────────────────────────────────────── */
+    .command-dock {
+      background: var(--surface-2);
+      border: 1px solid var(--border-hi);
+      border-radius: 12px;
+      padding: 0.7rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+
+    .cmd-input-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .cmd-input {
+      flex: 1;
+      height: 40px;
+      padding: 0 0.85rem;
+      border-radius: 9px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 0.9rem;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+
+    .cmd-input:focus {
+      border-color: var(--sky);
+    }
+
+    .btn-run {
+      height: 40px;
+      padding: 0 1.1rem;
+      border-radius: 9px;
+      border: none;
+      background: #f8fafc;
+      color: #090b10;
+      font-family: var(--sans);
+      font-size: 0.84rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: transform 0.1s, background 0.15s;
+    }
+
+    .btn-run:hover {
+      background: #ffffff;
+    }
+
+    .btn-run:active {
+      transform: scale(0.98);
+    }
+
+    .cmd-controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .model-select {
+      height: 32px;
+      padding: 0 0.65rem;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-family: var(--sans);
+      font-size: 0.77rem;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .model-select:focus {
+      border-color: var(--sky);
+      color: var(--text);
+    }
+
+    .btn-subtle {
+      height: 32px;
+      padding: 0 0.7rem;
+      border-radius: 8px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-family: var(--sans);
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-subtle:hover {
+      color: var(--text);
+      border-color: var(--border-hi);
+    }
+
+    .btn-fault {
+      color: #fcd34d;
+      background: rgba(245, 158, 11, 0.1);
+      border-color: rgba(245, 158, 11, 0.32);
+    }
+
+    .btn-fault:hover {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fef3c7;
+    }
+
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-top: 0.15rem;
+    }
+
+    .preset-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.38rem;
+      padding: 0.3rem 0.65rem;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-size: 0.74rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .preset-chip:hover {
+      color: #fff;
+      border-color: rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.08);
+    }
+
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    /* ── Right Inspector Column ────────────────────────────────────────── */
+    .inspector {
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    /* Live Hand + EE Readout Card */
+    .hand-grid {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      gap: 0.85rem;
+      align-items: center;
+    }
+
+    .hand-svg-wrap {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.5rem;
+      display: grid;
+      place-items: center;
+      height: 92px;
+    }
+
+    .hand-metrics {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .hand-status-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+
+    .hand-width {
+      font-family: var(--mono);
+      font-size: 1.15rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hand-badge {
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      letter-spacing: 0.04em;
+      background: rgba(56, 189, 248, 0.12);
+      color: var(--sky);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+
+    .hand-badge.held {
+      background: rgba(16, 185, 129, 0.15);
+      color: var(--emerald);
+      border-color: rgba(16, 185, 129, 0.4);
+    }
+
+    .hand-badge.closed {
+      background: rgba(245, 158, 11, 0.14);
+      color: var(--amber);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .ee-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.35rem;
+    }
+
+    .ee-cell {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.32rem 0.45rem;
+    }
+
+    .ee-axis {
+      font-size: 0.62rem;
+      color: var(--text-3);
+      font-weight: 700;
+    }
+
+    .ee-num {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: #dbe3f0;
+    }
+
+    .live-banner {
+      margin-top: 0.7rem;
+      padding: 0.5rem 0.7rem;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--sky);
+      font-size: 0.78rem;
+      color: var(--text-2);
+      line-height: 1.35;
+    }
+
+    /* Segmented Tabs */
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.25rem;
+      padding: 0.25rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 0.85rem;
+    }
+
+    .tab-btn {
+      height: 30px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-2);
+      font-family: var(--sans);
+      font-size: 0.76rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.35rem;
+      transition: all 0.15s;
+    }
+
+    .tab-btn.active {
+      background: var(--surface-3);
+      color: #fff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+    }
+
+    .tab-count {
+      font-family: var(--mono);
+      font-size: 0.65rem;
+      padding: 0.05rem 0.35rem;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.18);
+      color: var(--sky);
+    }
+
+    .tab-pane {
+      display: none;
+    }
+
+    .tab-pane.active {
+      display: block;
+    }
+
+    /* Live 2D Top-Down Workcell Radar Map */
+    .radar-card {
+      margin-bottom: 0.85rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.55rem 0.6rem 0.5rem;
+    }
+
+    .radar-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.35rem;
+    }
+
+    .radar-hint {
+      font-family: var(--mono);
+      font-size: 0.64rem;
+      color: var(--text-3);
+    }
+
+    .radar-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 7px;
+      background:
+        radial-gradient(circle at 14% 50%, rgba(56, 189, 248, 0.09), transparent 55%),
+        #07090e;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      cursor: crosshair;
+    }
+
+    /* 7-DOF Bidirectional Joint Bars */
+    .joints-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+
+    .j-row {
+      display: grid;
+      grid-template-columns: 78px 1fr 56px;
+      align-items: center;
+      gap: 0.6rem;
+      font-size: 0.75rem;
+    }
+
+    .j-name {
+      color: var(--text-2);
+      font-weight: 500;
+    }
+
+    .j-name b {
+      font-family: var(--mono);
+      color: var(--text);
+      margin-right: 0.28rem;
+      font-size: 0.7rem;
+    }
+
+    .j-track {
+      position: relative;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .j-mid {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    .j-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0284c7, var(--sky));
+      transition: left 0.12s, width 0.12s;
+    }
+
+    .j-val {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      text-align: right;
+      color: #dbe3f0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .vision-foot {
+      margin-top: 0.85rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.74rem;
+      color: var(--text-2);
+    }
+
+    .mono-val {
+      font-family: var(--mono);
+      color: #dbe3f0;
+      font-size: 0.73rem;
+    }
+
+    /* Manual Teleop Tab */
+    .slider-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+      margin-bottom: 0.85rem;
+      padding: 0.75rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    .sl-row {
+      display: grid;
+      grid-template-columns: 20px 1fr 56px;
+      align-items: center;
+      gap: 0.55rem;
+      font-size: 0.76rem;
+    }
+
+    .sl-row input[type="range"] {
+      width: 100%;
+      accent-color: var(--sky);
+      cursor: pointer;
+    }
+
+    .manual-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.45rem;
+    }
+
+    .m-btn {
+      height: 36px;
+      border-radius: 9px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .m-btn:hover {
+      background: var(--surface-3);
+      border-color: var(--border-hi);
+    }
+
+    .m-btn.accent {
+      background: rgba(56, 189, 248, 0.12);
+      border-color: rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+    }
+
+    .m-btn.accent:hover {
+      background: rgba(56, 189, 248, 0.2);
+    }
+
+    /* Trace Log Tab */
+    .trace-list {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.6rem;
+      height: 310px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.38rem;
+    }
+
+    .ev {
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      line-height: 1.4;
+      padding: 0.36rem 0.55rem;
+      border-radius: 7px;
+      background: var(--surface);
+      border-left: 3px solid var(--sky);
+      color: #cbd5e1;
+      word-break: break-word;
+    }
+
+    .ev.ok {
+      border-left-color: var(--emerald);
+      color: #d1fae5;
+    }
+
+    .ev.err {
+      border-left-color: var(--crimson);
+      color: #fecaca;
+    }
+
+    .ev.warn {
+      border-left-color: var(--amber);
+      color: #fef3c7;
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="5" cy="19" r="2.5" />
+          <path d="M7 17l5-6 5 2 3-5" />
+          <circle cx="12" cy="11" r="2" />
+          <circle cx="17" cy="13" r="1.8" />
+        </svg>
+      </div>
+      <div class="brand-title">
+        <h1>TELEOP·LAB</h1>
+        <span class="hw-tag">Franka Emika Panda · 7-DOF</span>
+      </div>
+    </div>
+    <div class="header-right">
+      <span class="stat-pill online" id="connPill"><span class="pulse-dot" id="connDot"></span><span
+          id="rmwText">CYCLONEDDS</span></span>
+      <span class="stat-pill" id="fpsPill">0.0 FPS · 0 ms</span>
+      <span class="stat-pill ai" id="aiPill">✦ Checking AI...</span>
+      <button class="estop" onclick="cancelMove()" title="Immediate Cancel & Safe Recovery (Shortcut: Esc)">
+        <span>■ E-STOP</span>
+        <span class="kbd">ESC</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <!-- ── LEFT STAGE: LIVE VIEWPORT + STEPPER + PROMPT DOCK ─────────── -->
+    <section class="panel">
+      <div class="stage-top">
+        <span class="label-xs">Live RGB-D Workcell Viewport</span>
+        <span id="stateChip" class="state-chip">IDLE</span>
+      </div>
+
+      <div class="viewport" id="viewport" onclick="onVideoClick(event)" onmousemove="onVideoHover(event)"
+        onmouseleave="clearCursorHud()">
+        <img id="cam" alt="Live Franka Emika Panda Camera">
+        <svg id="overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+        <div class="hud-pill hud-tl"><span class="pulse-dot" style="width:6px;height:6px;"></span><span>CAM_OVERVIEW ·
+            640×480</span></div>
+        <div class="hud-tr">
+          <button class="hud-btn active" id="ovToggle" onclick="event.stopPropagation(); toggleOverlay()">Reticles:
+            ON</button>
+          <button class="hud-btn" onclick="event.stopPropagation(); resetScene()"
+            title="Restore Franka to Home and reset all objects on the table">↺ Reset Scene</button>
+          <button class="hud-btn" id="mac3dBtn" onclick="event.stopPropagation(); copyMac3D()"
+            title="Copy command to open native 60 FPS GPU 3D MuJoCo window on your Mac">Copy Mac 3D Cmd</button>
+        </div>
+        <div class="hud-pill hud-bl" id="cursorHud">Click workbench to direct Franka hand</div>
+      </div>
+
+      <div class="stepper" id="stepper" aria-label="Task execution pipeline">
+        <div class="step" data-s="PLANNING"><span class="step-dot"></span><span class="step-name">Plan</span></div>
+        <div class="step" data-s="PERCEIVE"><span class="step-dot"></span><span class="step-name">Perceive</span></div>
+        <div class="step" data-s="APPROACH"><span class="step-dot"></span><span class="step-name">Approach</span></div>
+        <div class="step" data-s="DESCEND"><span class="step-dot"></span><span class="step-name">Descend</span></div>
+        <div class="step" data-s="GRASP"><span class="step-dot"></span><span class="step-name">Grasp</span></div>
+        <div class="step" data-s="LIFT"><span class="step-dot"></span><span class="step-name">Lift</span></div>
+        <div class="step" data-s="MOVE"><span class="step-dot"></span><span class="step-name">Transit</span></div>
+        <div class="step" data-s="DONE"><span class="step-dot"></span><span class="step-name">Placed</span></div>
+      </div>
+
+      <div class="command-dock">
+        <div class="cmd-input-row">
+          <input id="prompt" class="cmd-input" type="text" value="Pick up the purple cup and put it on the green pad"
+            placeholder="Describe any manipulation task in plain English..."
+            onkeydown="if(event.key==='Enter') runTask()">
+          <button class="btn-run" onclick="runTask()">Run Task ↵</button>
+        </div>
+        <div class="cmd-controls-row">
+          <select id="modeSelect" class="model-select">
+            <option value="auto">Auto · Gemini 4 Enterprise (fallback 3.5-Flash-Lite)</option>
+            <option value="local">Free Local Engine (0 ms instant offline)</option>
+            <option value="auto">Auto · Gemini 4 Closed-Loop (Hydrogen → Argon → Flash-Lite)</option>
+            <option value="gemini:gemini-4-hydrogen">Gemini 4 Hydrogen (frontier · verified loop)</option>
+            <option value="gemini:gemini-4-argon">Gemini 4 Argon (deep reasoning · verified loop)</option>
+            <option value="gemini:gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (high quota)</option>
+            <option value="gemini:gemini-4-hydrogen">Gemini 4 Hydrogen (frontier)</option>
+            <option value="gemini:gemini-4-argon">Gemini 4 Argon (deep reasoning)</option>
+            <option value="local">Free Local Engine (0 ms offline)</option>
+          </select>
+          <button class="btn-subtle btn-fault" onclick="runTask('timeout')">⚡ Inject Timeout Fault</button>
+        </div>
+        <div class="presets">
+          <button class="preset-chip" onclick="quickRun('Pick up the purple cup and put it on the green pad')"><span
+              class="swatch" style="background:#a855f7"></span>Purple cup → Green pad</button>
+          <button class="preset-chip" onclick="quickRun('Pick up the yellow block and put it on the green pad')"><span
+              class="swatch" style="background:#facc15"></span>Yellow block → Green pad</button>
+          <button class="preset-chip"
+            onclick="quickRun('Pick up the yellow block and stack it on top of the red cube')"><span class="swatch"
+              style="background:#facc15"></span>Stack yellow on red</button>
+          <button class="preset-chip" onclick="quickRun('Pick up the red cube and put it on the green pad')"><span
+              class="swatch" style="background:#ef4444"></span>Red cube → Green pad</button>
+          <button class="preset-chip" onclick="quickRun('Go home')"><span class="swatch"
+              style="background:#38bdf8"></span>Return Home</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── RIGHT INSPECTOR: LIVE GRIPPER + TABBED TELEMETRY / TELEOP / TRACE ── -->
+    <aside class="inspector">
+      <!-- Pinned Live Franka Hand + End-Effector Pose -->
+      <div class="panel">
+        <div class="stage-top" style="margin-bottom:0.55rem;">
+          <span class="label-xs">Franka Hand &amp; End-Effector</span>
+          <span id="handBadge" class="hand-badge">OPEN</span>
+        </div>
+        <div class="hand-grid">
+          <div class="hand-svg-wrap">
+            <!-- Real-time animated Franka parallel gripper SVG -->
+            <svg width="102" height="74" viewBox="0 0 102 74">
+              <rect x="24" y="4" width="54" height="16" rx="4" fill="#1e2536" stroke="#3b4760" stroke-width="1.5" />
+              <rect x="44" y="0" width="14" height="6" rx="2" fill="#334155" />
+              <!-- Optional glowing object indicator when grasped -->
+              <rect id="svgHeldObj" x="39" y="34" width="24" height="28" rx="4" fill="rgba(16,185,129,0.22)"
+                stroke="#10b981" stroke-width="1.5" opacity="0" />
+              <!-- Left & Right dynamic sliding fingers -->
+              <g id="svgLeftFinger" transform="translate(0,0)">
+                <rect x="16" y="20" width="10" height="46" rx="3" fill="#cbd5e1" />
+                <rect x="24" y="40" width="4" height="22" rx="1.5" fill="#38bdf8" />
+              </g>
+              <g id="svgRightFinger" transform="translate(0,0)">
+                <rect x="76" y="20" width="10" height="46" rx="3" fill="#cbd5e1" />
+                <rect x="74" y="40" width="4" height="22" rx="1.5" fill="#38bdf8" />
+              </g>
+            </svg>
+          </div>
+          <div class="hand-metrics">
+            <div class="hand-status-row">
+              <span class="label-xs">Jaw Aperture</span>
+              <span class="hand-width" id="gripWidth">8.0 cm</span>
+            </div>
+            <div class="ee-grid">
+              <div class="ee-cell">
+                <div class="ee-axis">EE X</div>
+                <div class="ee-num" id="eeX">+0.55</div>
+              </div>
+              <div class="ee-cell">
+                <div class="ee-axis">EE Y</div>
+                <div class="ee-num" id="eeY">+0.00</div>
+              </div>
+              <div class="ee-cell">
+                <div class="ee-axis">EE Z</div>
+                <div class="ee-num" id="eeZ">+0.52</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="live-banner" id="status" role="status" aria-live="polite">Connecting to ROS 2 Jazzy...</div>
+      </div>
+
+      <!-- Tabbed Inspector Panel -->
+      <div class="panel">
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="telemetry" onclick="switchTab('telemetry')">Telemetry</button>
+          <button class="tab-btn" data-tab="teleop" onclick="switchTab('teleop')">Manual Teleop</button>
+          <button class="tab-btn" data-tab="trace" onclick="switchTab('trace')">Trace <span class="tab-count"
+              id="traceCount">0</span></button>
+        </div>
+
+        <!-- TAB 1: TELEMETRY -->
+        <div class="tab-pane active" id="tab-telemetry">
+          <div class="radar-card">
+            <div class="radar-head">
+              <span class="label-xs">Top-Down Metric Workcell (TF2)</span>
+              <span class="radar-hint" id="radarHint">click map → hover</span>
+            </div>
+            <svg id="radarSvg" class="radar-svg" viewBox="0 0 280 200" onclick="onRadarClick(event)"
+              onmousemove="onRadarHover(event)" onmouseleave="clearRadarHint()">
+              <!-- Metric grid (0.2m spacing, origin at x=40, y=100, scale=240px/m) -->
+              <g stroke="rgba(255,255,255,0.055)" stroke-width="1">
+                <line x1="40" y1="0" x2="40" y2="200" />
+                <line x1="88" y1="0" x2="88" y2="200" />
+                <line x1="136" y1="0" x2="136" y2="200" />
+                <line x1="184" y1="0" x2="184" y2="200" />
+                <line x1="232" y1="0" x2="232" y2="200" />
+                <line x1="0" y1="52" x2="280" y2="52" />
+                <line x1="0" y1="100" x2="280" y2="100" />
+                <line x1="0" y1="148" x2="280" y2="148" />
+              </g>
+              <!-- Reachable envelope (r = 0.72m = 172.8px) -->
+              <circle cx="40" cy="100" r="172.8" fill="none" stroke="rgba(56,189,248,0.22)" stroke-width="1"
+                stroke-dasharray="4 4" />
+              <circle cx="40" cy="100" r="52.8" fill="none" stroke="rgba(239,68,68,0.22)" stroke-width="1"
+                stroke-dasharray="3 3" />
+              <!-- Green drop pad at (0.32, 0.28) size 0.144m -> 34.6px -->
+              <rect x="99.5" y="15.5" width="34.6" height="34.6" rx="4" fill="rgba(16,185,129,0.18)" stroke="#10b981"
+                stroke-width="1.3" />
+              <text x="116.8" y="36" text-anchor="middle" fill="#6ee7b7" font-family="JetBrains Mono, monospace"
+                font-size="7.5" font-weight="600">PAD</text>
+              <!-- Axis labels -->
+              <text x="268" y="96" text-anchor="end" fill="#475569" font-family="JetBrains Mono, monospace"
+                font-size="8">+X</text>
+              <text x="45" y="12" fill="#475569" font-family="JetBrains Mono, monospace" font-size="8">+Y</text>
+              <!-- Franka Base Pedestal at (0, 0) -->
+              <circle cx="40" cy="100" r="11" fill="#1e2536" stroke="#64748b" stroke-width="1.5" />
+              <circle cx="40" cy="100" r="3.5" fill="#94a3b8" />
+              <text x="40" y="121" text-anchor="middle" fill="#64748b" font-family="JetBrains Mono, monospace"
+                font-size="7.5">BASE</text>
+              <!-- Dynamic TF2 scene objects -->
+              <rect id="mapYellow" x="145" y="137" width="11" height="11" rx="2" fill="#facc15" stroke="#fef08a"
+                stroke-width="1" />
+              <circle id="mapPurple" cx="150" cy="66" r="6" fill="#a855f7" stroke="#e9d5ff" stroke-width="1" />
+              <rect id="mapRed" x="155" y="95" width="11" height="11" rx="2" fill="#ef4444" stroke="#fecaca"
+                stroke-width="1" />
+              <!-- Dynamic arm link vector & EE crosshair -->
+              <line id="mapArmLine" x1="40" y1="100" x2="173" y2="100" stroke="rgba(56,189,248,0.55)" stroke-width="2.2"
+                stroke-linecap="round" />
+              <g id="mapEe" transform="translate(173, 100)">
+                <circle r="8.5" fill="rgba(56,189,248,0.16)" stroke="#38bdf8" stroke-width="1.4" />
+                <circle r="2.6" fill="#e0f2fe" />
+              </g>
+            </svg>
+          </div>
+          <div class="joints-list" id="jointsList"></div>
+          <div class="vision-foot">
+            <span>RGB-D Red Cube (<code>/detected_cube</code>)</span>
+            <span class="mono-val" id="cubeCoord">waiting...</span>
+          </div>
+        </div>
+
+        <!-- TAB 2: MANUAL TELEOP -->
+        <div class="tab-pane" id="tab-teleop">
+          <div class="slider-group">
+            <div class="label-xs" style="margin-bottom:0.1rem;">Cartesian Target (Meters · World Frame)</div>
+            <div class="sl-row"><span>X</span><input id="slX" type="range" min="0.25" max="0.65" step="0.01"
+                value="0.48" oninput="syncSliders()"><span class="mono-val" id="slXv">0.48 m</span></div>
+            <div class="sl-row"><span>Y</span><input id="slY" type="range" min="-0.32" max="0.32" step="0.01"
+                value="0.00" oninput="syncSliders()"><span class="mono-val" id="slYv">0.00 m</span></div>
+            <div class="sl-row"><span>Z</span><input id="slZ" type="range" min="0.06" max="0.55" step="0.01"
+                value="0.22" oninput="syncSliders()"><span class="mono-val" id="slZv">0.22 m</span></div>
+            <button class="m-btn accent" style="margin-top:0.2rem;" onclick="moveSliders()">Move Franka to XYZ</button>
+          </div>
+          <div class="manual-grid">
+            <button class="m-btn accent" onclick="autoFind()">Auto-Find Red Cube</button>
+            <button class="m-btn" onclick="randomizeCube()">Randomize Red Cube</button>
+            <button class="m-btn" onclick="move(0.32, 0.28, 0.18)">Over Green Pad</button>
+            <button class="m-btn" onclick="resetScene()">↺ Reset Full Scene</button>
+            <button class="m-btn" onclick="move(0.554, 0.00, 0.522)">Home Pose</button>
+            <button class="m-btn" onclick="gripper(true)">Close Hand</button>
+            <button class="m-btn" onclick="gripper(false)">Open Hand</button>
+          </div>
+        </div>
+
+        <!-- TAB 3: EXECUTION TRACE -->
+        <div class="tab-pane" id="tab-trace">
+          <div class="trace-list" id="timeline">
+            <div class="ev">Ready — waiting for task.</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const JOINT_META = [
+      ['joint1', 'J1', 'Base', -2.897, 2.897],
+      ['joint2', 'J2', 'Shoulder', -1.763, 1.763],
+      ['joint3', 'J3', 'Arm', -2.897, 2.897],
+      ['joint4', 'J4', 'Elbow', -3.072, -0.070],
+      ['joint5', 'J5', 'Forearm', -2.897, 2.897],
+      ['joint6', 'J6', 'Wrist', -0.018, 3.753],
+      ['joint7', 'J7', 'Flange', -2.897, 2.897],
+    ];
+    const STAGE_ORDER = ['PLANNING', 'PERCEIVE', 'APPROACH', 'DESCEND', 'GRASP', 'LIFT', 'MOVE', 'DONE'];
+    let showOverlay = true;
+    let lastBusy = false;
+    let lastTraceKey = '';
+
+    // Top-down metric workcell transform: world (x,y) meters <-> SVG (280x200)
+    const RADAR = { ox: 40, oy: 100, scale: 240 };
+    const w2sx = (x) => RADAR.ox + x * RADAR.scale;
+    const w2sy = (y) => RADAR.oy - y * RADAR.scale;
+
+    function radarCoords(ev) {
+      const svg = ev.currentTarget;
+      const r = svg.getBoundingClientRect();
+      const sx = ((ev.clientX - r.left) / r.width) * 280;
+      const sy = ((ev.clientY - r.top) / r.height) * 200;
+      const wx = Math.max(0.22, Math.min(0.68, (sx - RADAR.ox) / RADAR.scale));
+      const wy = Math.max(-0.34, Math.min(0.34, (RADAR.oy - sy) / RADAR.scale));
+      return [wx, wy];
+    }
+    function onRadarHover(ev) {
+      const [wx, wy] = radarCoords(ev);
+      document.getElementById('radarHint').textContent = `(${wx.toFixed(2)}, ${wy.toFixed(2)}) m`;
+    }
+    function clearRadarHint() {
+      document.getElementById('radarHint').textContent = 'click map → hover';
+    }
+    function onRadarClick(ev) {
+      const [wx, wy] = radarCoords(ev);
+      move(Number(wx.toFixed(3)), Number(wy.toFixed(3)), 0.22);
+    }
+
+    // Build 7-DOF joint rows once
+    document.getElementById('jointsList').innerHTML = JOINT_META.map(([id, code, label]) => `
+      <div class="j-row">
+        <span class="j-name"><b>${code}</b>${label}</span>
+        <div class="j-track"><div class="j-mid"></div><div class="j-fill" id="bar_${id}" style="left:50%;width:0%"></div></div>
+        <span class="j-val" id="val_${id}">0.0°</span>
+      </div>`).join('');
+
+    function switchTab(name) {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === `tab-${name}`));
+    }
+
+    function toggleOverlay() {
+      showOverlay = !showOverlay;
+      const btn = document.getElementById('ovToggle');
+      btn.textContent = showOverlay ? 'Reticles: ON' : 'Reticles: OFF';
+      btn.classList.toggle('active', showOverlay);
+      if (!showOverlay) document.getElementById('overlay').innerHTML = '';
+    }
+
+    async function copyMac3D() {
+      const cmd = 'cd ~/Projects/teleop-lab && ./learning/run_mac_3d.sh';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        const b = document.getElementById('mac3dBtn');
+        b.textContent = 'Copied! Paste in Terminal';
+        setTimeout(() => { b.textContent = 'Copy Mac 3D Cmd'; }, 2200);
+      } catch (e) { }
+    }
+
+    function syncSliders() {
+      document.getElementById('slXv').textContent = `${Number(document.getElementById('slX').value).toFixed(2)} m`;
+      document.getElementById('slYv').textContent = `${Number(document.getElementById('slY').value).toFixed(2)} m`;
+      document.getElementById('slZv').textContent = `${Number(document.getElementById('slZ').value).toFixed(2)} m`;
+    }
+    function moveSliders() {
+      move(
+        Number(document.getElementById('slX').value),
+        Number(document.getElementById('slY').value),
+        Number(document.getElementById('slZ').value)
+      );
+    }
+
+    function quickRun(txt) { document.getElementById('prompt').value = txt; runTask(); }
+
+    async function runTask(fault = null) {
+      const prompt = document.getElementById('prompt').value.trim();
+      if (!prompt) return;
+      const sel = document.getElementById('modeSelect').value;
+      let mode = sel, model = null;
+      if (sel.startsWith('gemini:')) { mode = 'gemini'; model = sel.slice(7); }
+      const res = await fetch('/api/task', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, mode, model, fault })
+      });
+      const out = await res.json();
+      if (!out.ok) document.getElementById('status').textContent = out.message;
+      else switchTab('trace');
+    }
+
+    async function move(x, y, z) {
+      await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, z }) });
+    }
+    async function autoFind() { await fetch('/api/auto_find', { method: 'POST' }); }
+    async function randomizeCube() { await fetch('/api/randomize_cube', { method: 'POST' }); }
+    async function resetScene() { await fetch('/api/reset_scene', { method: 'POST' }); }
+    async function cancelMove() { await fetch('/api/cancel', { method: 'POST' }); }
+    async function gripper(closed) {
+      await fetch('/api/gripper', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ closed }) });
+    }
+
+    // Escape key -> instant E-STOP!
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') cancelMove(); });
+
+    function onVideoHover(ev) {
+      const r = ev.currentTarget.getBoundingClientRect();
+      const x = Math.max(0, Math.min(1000, Math.round(((ev.clientX - r.left) / r.width) * 1000)));
+      const y = Math.max(0, Math.min(1000, Math.round(((ev.clientY - r.top) / r.height) * 1000)));
+      document.getElementById('cursorHud').textContent = `Cursor norm [y=${y}, x=${x}] · click to hover`;
+    }
+    function clearCursorHud() {
+      document.getElementById('cursorHud').textContent = 'Click workbench to direct Franka hand';
+    }
+    async function onVideoClick(ev) {
+      const vp = ev.currentTarget;
+      const rect = vp.getBoundingClientRect();
+      const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
+      const rip = document.createElement('div');
+      rip.className = 'click-ripple';
+      rip.style.left = `${px}px`;
+      rip.style.top = `${py}px`;
+      vp.appendChild(rip);
+      setTimeout(() => rip.remove(), 680);
+
+      const x = Math.round((px / rect.width) * 1000);
+      const y = Math.round((py / rect.height) * 1000);
+      await fetch('/api/click_hover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ y, x }) });
+    }
+
+    function bracketSvg(cx, cy, color, tag) {
+      const s = 26, k = 10;
+      return `
+        <g>
+          <path d="M ${cx - s} ${cy - s + k} V ${cy - s} H ${cx - s + k} M ${cx + s - k} ${cy - s} H ${cx + s} V ${cy - s + k}
+                   M ${cx - s} ${cy + s - k} V ${cy + s} H ${cx - s + k} M ${cx + s - k} ${cy + s} H ${cx + s} V ${cy + s - k}"
+                fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="${cx}" cy="${cy}" r="5" fill="${color}"/>
+          <rect x="${Math.min(cx + 32, 830)}" y="${Math.max(cy - 22, 16)}" width="96" height="30" rx="6" fill="rgba(8,9,12,0.82)" stroke="${color}" stroke-width="2"/>
+          <text x="${Math.min(cx + 80, 878)}" y="${Math.max(cy - 2, 36)}" text-anchor="middle" fill="${color}" font-family="JetBrains Mono, monospace" font-size="18" font-weight="700">${tag}</text>
+        </g>`;
+    }
+
+    function renderOverlay(ov) {
+      const svg = document.getElementById('overlay');
+      if (!showOverlay || !ov || !ov.pick) { svg.innerHTML = ''; return; }
+      const [py, px] = ov.pick;
+      let html = '';
+      if (ov.place) {
+        const [dy, dx] = ov.place;
+        const mx = (px + dx) / 2, my = Math.min(py, dy) - 120;
+        html += `<path d="M ${px} ${py} Q ${mx} ${my} ${dx} ${dy}" fill="none" stroke="#10b981" stroke-width="3.5" stroke-dasharray="12 10" opacity="0.88"/>`;
+        html += bracketSvg(dx, dy, '#10b981', 'PLACE');
+      }
+      html += bracketSvg(px, py, '#38bdf8', 'PICK');
+      svg.innerHTML = html;
+    }
+
+    function renderStepper(state) {
+      const norm = {
+        'PLANNED': 'PLANNING', 'TOOL_CALL': 'PLANNING', 'RETRY': 'PLANNING',
+        'GRASP_OK': 'GRASP', 'PLACE': 'DONE', 'RELEASE': 'DONE', 'CLEAR': 'DONE'
+        'PLANNED': 'PLANNING', 'TOOL_CALL': 'PLANNING', 'RETRY': 'PLANNING', 'OBSERVE': 'PERCEIVE',
+        'GRASP_OK': 'GRASP', 'GRASP_VERIFIED': 'LIFT', 'VERIFY': 'LIFT',
+        'PLACE': 'DONE', 'RELEASE': 'DONE', 'CLEAR': 'DONE'
+      }[state] || state;
+      const isErr = ['FAILED', 'CANCELED', 'RECOVERING', 'GRASP_MISS', 'SAFETY_BLOCK'].includes(state);
+      const isErr = ['FAILED', 'CANCELED', 'RECOVERING', 'GRASP_MISS', 'GRASP_SLIPPED', 'SAFETY_BLOCK'].includes(state);
+      const curIdx = STAGE_ORDER.indexOf(norm);
+      document.querySelectorAll('#stepper .step').forEach((el, idx) => {
+        el.className = 'step';
+        if (isErr && idx === Math.max(0, curIdx)) el.classList.add('err');
+        else if (state === 'DONE') el.classList.add('done');
+        else if (curIdx >= 0 && idx < curIdx) el.classList.add('done');
+        else if (idx === curIdx) el.classList.add('active');
+      });
+    }
+
+    async function poll() {
+      const t0 = performance.now();
+      try {
+        const res = await fetch('/api/state');
+        const d = await res.json();
+        const rtt = Math.round(performance.now() - t0);
+
+        document.getElementById('connDot').className = 'pulse-dot';
+        document.getElementById('rmwText').textContent = d.rmw.includes('zenoh') ? 'ECLIPSE ZENOH' : 'CYCLONEDDS';
+        document.getElementById('fpsPill').textContent = `${d.fps.toFixed(1)} FPS · ${rtt} ms`;
+        document.getElementById('aiPill').textContent = d.gemini_configured ? '✦ Gemini 4 Enterprise' : '⚡ Local Engine';
+        const showTaskBanner = d.task.busy || (d.task.state && d.task.state !== 'IDLE' && d.task.summary);
+        document.getElementById('status').textContent = showTaskBanner ? d.task.summary : d.status;
+
+        const chip = document.getElementById('stateChip');
+        chip.textContent = d.task.state;
+        const isErr = ['FAILED', 'CANCELED', 'RECOVERING', 'GRASP_MISS', 'SAFETY_BLOCK'].includes(d.task.state);
+        const isErr = ['FAILED', 'CANCELED', 'RECOVERING', 'GRASP_MISS', 'GRASP_SLIPPED', 'SAFETY_BLOCK'].includes(d.task.state);
+        chip.className = 'state-chip' + (isErr ? ' err' : d.task.state === 'DONE' ? ' ok' : d.task.busy ? ' busy' : '');
+
+        // Live animated Franka Hand SVG! (0.04m each = open, 0.00m each = closed)
+        const f1 = d.joints.finger_joint1 ?? 0.04, f2 = d.joints.finger_joint2 ?? 0.04;
+        const wCm = Math.max(0, (f1 + f2) * 100);
+        document.getElementById('gripWidth').textContent = `${wCm.toFixed(1)} cm`;
+        const closedFrac = Math.max(0, Math.min(1, 1 - (wCm / 8.0)));
+        const shiftPx = closedFrac * 21; // slide fingers symmetrically inward up to 21px
+        document.getElementById('svgLeftFinger').setAttribute('transform', `translate(${shiftPx.toFixed(1)}, 0)`);
+        document.getElementById('svgRightFinger').setAttribute('transform', `translate(${(-shiftPx).toFixed(1)}, 0)`);
+
+        const hb = document.getElementById('handBadge');
+        const heldObj = document.getElementById('svgHeldObj');
+        if (wCm < 1.2) {
+          hb.textContent = 'CLOSED · EMPTY'; hb.className = 'hand-badge closed'; heldObj.setAttribute('opacity', '0');
+        } else if (wCm < 6.8) {
+          hb.textContent = 'OBJECT HELD'; hb.className = 'hand-badge held'; heldObj.setAttribute('opacity', '1');
+        } else {
+          hb.textContent = 'OPEN'; hb.className = 'hand-badge'; heldObj.setAttribute('opacity', '0');
+        }
+
+        // Live End-Effector 3D pose from TF2 + Top-Down Radar Map update
+        if (d.ee_pos) {
+          const fmt = (n) => (n >= 0 ? '+' : '') + Number(n).toFixed(2);
+          document.getElementById('eeX').textContent = fmt(d.ee_pos.x);
+          document.getElementById('eeY').textContent = fmt(d.ee_pos.y);
+          document.getElementById('eeZ').textContent = fmt(d.ee_pos.z);
+          const ex = w2sx(d.ee_pos.x), ey = w2sy(d.ee_pos.y);
+          document.getElementById('mapArmLine').setAttribute('x2', ex.toFixed(1));
+          document.getElementById('mapArmLine').setAttribute('y2', ey.toFixed(1));
+          document.getElementById('mapEe').setAttribute('transform', `translate(${ex.toFixed(1)}, ${ey.toFixed(1)})`);
+        }
+        if (d.scene_objects) {
+          const r = d.scene_objects.red_cube;
+          if (r) {
+            document.getElementById('mapRed').setAttribute('x', (w2sx(r.x) - 5.5).toFixed(1));
+            document.getElementById('mapRed').setAttribute('y', (w2sy(r.y) - 5.5).toFixed(1));
+          }
+          const y = d.scene_objects.yellow_block;
+          if (y) {
+            document.getElementById('mapYellow').setAttribute('x', (w2sx(y.x) - 5.5).toFixed(1));
+            document.getElementById('mapYellow').setAttribute('y', (w2sy(y.y) - 5.5).toFixed(1));
+          }
+          const p = d.scene_objects.purple_cup;
+          if (p) {
+            document.getElementById('mapPurple').setAttribute('cx', w2sx(p.x).toFixed(1));
+            document.getElementById('mapPurple').setAttribute('cy', w2sy(p.y).toFixed(1));
+          }
+        }
+
+        // Bidirectional 7-DOF Joint bars
+        for (const [id, _c, _l, lo, hi] of JOINT_META) {
+          const v = d.joints[id] ?? 0;
+          const norm = Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100));
+          const left = Math.min(50, norm);
+          const width = Math.abs(norm - 50);
+          const el = document.getElementById(`bar_${id}`);
+          el.style.left = `${left}%`;
+          el.style.width = `${Math.max(2, width)}%`;
+          document.getElementById(`val_${id}`).textContent = `${(v * 180 / Math.PI).toFixed(1)}°`;
+        }
+
+        document.getElementById('cubeCoord').textContent = d.detected_cube
+          ? `(${d.detected_cube.x.toFixed(2)}, ${d.detected_cube.y.toFixed(2)}, ${d.detected_cube.z.toFixed(2)}) m`
+          : 'searching...';
+
+        renderStepper(d.task.state);
+        renderOverlay(d.task.overlay);
+
+        const lines = d.task.trace.length ? d.task.trace : [d.task.summary];
+        document.getElementById('traceCount').textContent = String(d.task.trace.length);
+        const traceKey = lines.join('\n');
+        if (traceKey !== lastTraceKey) {
+          lastTraceKey = traceKey;
+          const tl = document.getElementById('timeline');
+          tl.innerHTML = lines.map(line => {
+            let cls = '';
+            if (line.includes('GRASP_OK') || line.includes('DONE')) cls = 'ok';
+            else if (line.includes('MISS') || line.includes('FAIL') || line.includes('SAFETY')) cls = 'err';
+            else if (line.includes('RECOVER') || line.includes('RETRY') || line.includes('429')) cls = 'warn';
+            return `<div class="ev ${cls}">${line.replace(/</g, '&lt;')}</div>`;
+          }).join('');
+          tl.scrollTop = tl.scrollHeight;
+        }
+        lastBusy = d.task.busy;
+      } catch (e) {
+        document.getElementById('connDot').className = 'pulse-dot off';
+      }
+    }
+
+    const cam = document.getElementById('cam');
+    async function refreshFrame() {
+      try {
+        const res = await fetch('/frame', { cache: 'no-store' });
+        if (res.ok) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const oldUrl = cam.dataset.url;
+          cam.src = url;
+          cam.dataset.url = url;
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        }
+      } catch (e) { }
+      setTimeout(refreshFrame, 260);
+    }
+    setInterval(poll, 320);
+    poll();
+    refreshFrame();
+  </script>
+</body>
+
+</html>

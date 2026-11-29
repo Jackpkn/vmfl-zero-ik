@@ -43,7 +43,8 @@ RUN pip3 install --no-cache-dir --break-system-packages \
     "fastapi>=0.115" \
     "uvicorn>=0.32" \
     "eclipse-zenoh>=1.0" \
-    "google-genai>=3.2.0"
+    "google-genai>=3.2.0" \
+    "pillow>=11.0"
 
 # Set the working directory inside the container where our ROS 2 workspace and tests are mounted.
 WORKDIR /workspace

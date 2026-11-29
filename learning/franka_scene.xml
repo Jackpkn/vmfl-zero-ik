@@ -1,0 +1,59 @@
+<!--
+  Official Google DeepMind Franka Emika Panda (7-DOF + Parallel Hand) Tabletop Workcell.
+  Includes DeepMind's official mujoco_menagerie meshes & dynamics, plus studio lighting,
+  workbench texture, overview RGB-D camera, and our 4 pick-and-place objects.
+-->
+<mujoco model="franka_panda_workcell">
+  <include file="assets/franka_emika_panda/panda_workcell.xml"/>
+
+  <option timestep="0.002" gravity="0 0 -9.81" cone="elliptic" impratio="10"/>
+
+  <visual>
+    <global offwidth="640" offheight="480"/>
+    <quality shadowsize="1024"/>
+    <headlight diffuse="0.55 0.55 0.58" ambient="0.32 0.32 0.35" specular="0.25 0.25 0.25"/>
+  </visual>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.14 0.18 0.26" rgb2="0.05 0.07 0.11" width="256" height="256"/>
+    <texture name="bench_tex" type="2d" builtin="checker" rgb1="0.21 0.24 0.30" rgb2="0.25 0.29 0.36" width="256" height="256"/>
+    <material name="bench_mat" texture="bench_tex" texrepeat="12 12" reflectance="0.08" specular="0.2" shininess="0.3"/>
+  </asset>
+
+  <worldbody>
+    <!-- Studio key + fill lights for crisp industrial shadows -->
+    <light pos="0.9 -0.9 1.8" dir="-0.35 0.35 -1" diffuse="0.85 0.85 0.88" specular="0.4 0.4 0.4" castshadow="true"/>
+    <light pos="-0.6 0.9 1.5" dir="0.3 -0.3 -1" diffuse="0.35 0.38 0.45" castshadow="false"/>
+
+    <!-- Framed to show the full 7-DOF Franka Panda + all 4 tabletop objects cleanly -->
+    <camera name="overview" pos="1.15 -0.85 0.88" xyaxes="0.723 0.691 0 -0.327 0.342 0.881"/>
+
+    <!-- Industrial matte workbench floor at z = 0 -->
+    <geom name="table" type="plane" size="2.0 2.0 0.05" material="bench_mat" friction="1.0 0.01 0.001"/>
+
+    <!-- Green drop pad on the workbench -->
+    <geom name="drop_zone" type="box" pos="0.32 0.28 0.003" size="0.072 0.072 0.003"
+          rgba="0.14 0.78 0.38 0.95" contype="0" conaffinity="0"/>
+
+    <!-- Red cube -->
+    <body name="target_cube" pos="0.50 0.00 0.025">
+      <freejoint name="cube_free"/>
+      <geom name="cube_geom" type="box" size="0.024 0.024 0.024" mass="0.06"
+            condim="4" friction="2.0 0.02 0.005" rgba="0.92 0.20 0.22 1"/>
+    </body>
+
+    <!-- Yellow block -->
+    <body name="yellow_block" pos="0.46 -0.18 0.025">
+      <freejoint name="yellow_free"/>
+      <geom name="yellow_geom" type="box" size="0.024 0.024 0.024" mass="0.06"
+            condim="4" friction="2.0 0.02 0.005" rgba="0.98 0.86 0.10 1"/>
+    </body>
+
+    <!-- Purple cup (cylinder) -->
+    <body name="purple_cup" pos="0.46 0.14 0.033">
+      <freejoint name="cup_free"/>
+      <geom name="cup_geom" type="cylinder" size="0.022 0.032" mass="0.06"
+            condim="4" friction="2.0 0.02 0.005" rgba="0.65 0.22 0.88 1"/>
+    </body>
+  </worldbody>
+</mujoco>

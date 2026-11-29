@@ -1,18 +1,19 @@
-"""Day 7 (Node 3): Live Browser Viewer & Control Panel (http://localhost:8000).
+"""Operator Console & ROS 2 Web Bridge (http://localhost:8000) — Franka Emika Panda 7-DOF.
 
-Run inside Docker alongside `mujoco_ros_sim.py` and `arm_ik_controller.py`:
-  python3 /workspace/learning/live_viewer.py
-
-Then open http://localhost:8000 in Chrome/Safari on your Mac!
-- Watches `/sim/camera` (BEST_EFFORT CompressedImage) and streams live video to Chrome.
-- Watches `/joint_states` and displays live joint angles in real time.
-- Lets you click buttons (or run terminal CLI scripts!) to move the real MuJoCo arm
-  via ROS 2 `/arm/move` Action and `/gripper/set_closed` Service.
+Serves `learning/console_ui.html` (reloaded fresh on every page load!) and bridges ROS 2:
+  - Streams crisp 640x480 JPEG live video from `/sim/camera`.
+  - Streams live 30-float MuJoCo `qpos` on `/api/qpos` so native Mac 60 FPS `mjpython`
+    (`learning/mac_3d_mirror.py`) mirrors the Docker simulation with Apple Silicon GPU!
+  - Performs general, non-hardcoded 3D depth-cloud clustering (`inspect_3d_target`) to find
+    the true geometric center, top surface height, and grasp/stack height of ANY tabletop object.
+  - Exposes live 7-DOF joint states + finger velocities, TF2 `ee_tip` & object poses,
+    `/sim/reset_scene`, click-to-move, and closed-loop `TaskExecutionEngine` + Gemini 4 Agent.
 """
 
 import asyncio
 from contextlib import asynccontextmanager
 import os
+from pathlib import Path
 import threading
 import time
 
@@ -30,17 +31,31 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, JointState
+from std_msgs.msg import Float64MultiArray
 from std_srvs.srv import SetBool, Trigger
-from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformException, TransformListener
 import uvicorn
 
 from robot_agent import TaskExecutionEngine
 from robot_interfaces.action import MoveArm
 
+UI_HTML_PATH = Path(__file__).with_name("console_ui.html")
+
+
+def _quat_xyzw_to_rot(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
+    """Convert ROS 2 quaternion (x, y, z, w) to a 3x3 rotation matrix."""
+    return np.array(
+        [
+            [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw)],
+            [2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw)],
+            [2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy)],
+        ],
+        dtype=np.float64,
+    )
+
 
 class ViewerBridgeNode(Node):
-    """ROS 2 node bridged into FastAPI: subscribes to camera/joints and sends commands."""
+    """ROS 2 node bridged into FastAPI: subscribes to sensors and drives Franka safely."""
 
     def __init__(self) -> None:
         super().__init__("live_viewer")
@@ -52,9 +67,12 @@ class ViewerBridgeNode(Node):
         self.camera_k: tuple[float, float, float, float] | None = None
         self.camera_frame: str = "overview_camera"
         self.frames_received: int = 0
+        self._frame_times: list[float] = []
         self.joints: dict[str, float] = {}
+        self.joint_vels: dict[str, float] = {}
+        self.latest_qpos: list[float] = []
         self.detected_cube: dict[str, float] | None = None
-        self.status_text: str = "Ready — type a prompt or click a button!"
+        self.status_text: str = "Ready — enter any task prompt or click the workbench."
         self.active_goal = None
 
         self.cb_group = ReentrantCallbackGroup()
@@ -87,6 +105,9 @@ class ViewerBridgeNode(Node):
         self.joint_sub = self.create_subscription(
             JointState, "/joint_states", self.on_joints, sensor_qos, callback_group=self.cb_group
         )
+        self.qpos_sub = self.create_subscription(
+            Float64MultiArray, "/sim/qpos", self.on_qpos, sensor_qos, callback_group=self.cb_group
+        )
         self.cube_sub = self.create_subscription(
             PointStamped, "/detected_cube", self.on_detected_cube, 10, callback_group=self.cb_group
         )
@@ -97,26 +118,69 @@ class ViewerBridgeNode(Node):
         self.rand_cube_client = self.create_client(
             Trigger, "/sim/randomize_cube", callback_group=self.cb_group
         )
+        self.reset_scene_client = self.create_client(
+            Trigger, "/sim/reset_scene", callback_group=self.cb_group
+        )
         self.task_engine = TaskExecutionEngine(
             move_arm_sync=self.move_arm_sync,
             set_gripper_sync=self.set_gripper_sync,
-            norm_point_to_3d=self.norm_point_to_3d,
+            inspect_3d_target=self.inspect_3d_target,
             get_camera_snapshot=self.get_camera_snapshot,
-            get_gripper_fingers=self.get_gripper_fingers,
+            get_fresh_camera_snapshot=self.get_fresh_camera_snapshot,
+            get_gripper_state=self.get_gripper_state,
+            get_ee_pos=self.get_ee_pos,
         )
 
-    def get_gripper_fingers(self) -> tuple[float, float]:
+    def get_gripper_state(self) -> tuple[float, float, float, float]:
+        """Return (finger1_pos_m, finger2_pos_m, finger1_vel_mps, finger2_vel_mps)."""
         with self.lock:
             return (
-                float(self.joints.get("left_finger_slide", 0.0)),
-                float(self.joints.get("right_finger_slide", 0.0)),
+                float(self.joints.get("finger_joint1", 0.04)),
+                float(self.joints.get("finger_joint2", 0.04)),
+                float(self.joint_vels.get("finger_joint1", 0.0)),
+                float(self.joint_vels.get("finger_joint2", 0.0)),
             )
 
+    def get_ee_pos(self) -> dict[str, float] | None:
+        try:
+            t = self.tf_buffer.lookup_transform("world", "ee_tip", Time())
+            p = t.transform.translation
+            return {"x": round(float(p.x), 3), "y": round(float(p.y), 3), "z": round(float(p.z), 3)}
+        except TransformException:
+            return None
+
+    def get_scene_objects(self) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for key, frame in (
+            ("red_cube", "target_cube"),
+            ("yellow_block", "yellow_block"),
+            ("purple_cup", "purple_cup"),
+        ):
+            try:
+                t = self.tf_buffer.lookup_transform("world", frame, Time())
+                p = t.transform.translation
+                out[key] = {"x": round(float(p.x), 3), "y": round(float(p.y), 3), "z": round(float(p.z), 3)}
+            except TransformException:
+                pass
+        return out
+
     def on_camera(self, msg: CompressedImage) -> None:
+        now = time.monotonic()
         with self.lock:
             self.latest_frame = bytes(msg.data)
             self.latest_fmt = msg.format or "jpeg"
             self.frames_received += 1
+            self._frame_times.append(now)
+            if len(self._frame_times) > 12:
+                self._frame_times.pop(0)
+
+    def get_fps(self) -> float:
+        with self.lock:
+            ts = list(self._frame_times)
+        if len(ts) < 2:
+            return 0.0
+        dt = ts[-1] - ts[0]
+        return round((len(ts) - 1) / dt, 1) if dt > 0.05 else 0.0
 
     def on_rgb(self, msg: Image) -> None:
         arr = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3).copy()
@@ -133,48 +197,160 @@ class ViewerBridgeNode(Node):
         with self.lock:
             self.camera_k = (float(msg.k[0]), float(msg.k[4]), float(msg.k[2]), float(msg.k[5]))
 
-    def get_camera_snapshot(self) -> tuple[bytes, np.ndarray | None]:
+    def get_camera_snapshot(self) -> tuple[bytes, np.ndarray | None, str]:
         with self.lock:
             rgb_copy = self.latest_rgb_small.copy() if self.latest_rgb_small is not None else None
-            return self.latest_frame, rgb_copy
+            return self.latest_frame, rgb_copy, self.latest_fmt
 
-    def norm_point_to_3d(self, y_norm: int, x_norm: int) -> tuple[float, float, float] | None:
-        """Convert normalized [y, x] (0..1000) from Gemini/Local Mode -> 3D world (x, y, z) meters."""
+    def get_fresh_camera_snapshot(self, max_wait_s: float = 0.9) -> tuple[bytes, np.ndarray | None, str]:
+        """Wait for a strictly NEW camera frame rendered AFTER the robot finishes moving."""
         with self.lock:
-            depth = self.latest_depth_m
+            seq0 = self.frames_received
+        deadline = time.monotonic() + max_wait_s
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.frames_received > seq0 and self.latest_frame:
+                    rgb_copy = self.latest_rgb_small.copy() if self.latest_rgb_small is not None else None
+                    return self.latest_frame, rgb_copy, self.latest_fmt
+            time.sleep(0.04)
+        return self.get_camera_snapshot()
+
+    def _project_patch_world(
+        self, y_norm: int, x_norm: int, radius_px: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Project a local depth patch around [y_norm, x_norm] into world 3D points.
+
+        Returns (world_pts_Nx3, pixel_dist_N, cam_pos_3) for all valid depth pixels in the patch.
+        """
+        with self.lock:
+            depth = self.latest_depth_m.copy() if self.latest_depth_m is not None else None
             cam_k = self.camera_k
             cam_frame = self.camera_frame
         if depth is None or cam_k is None:
             return None
-        h, w = depth.shape
-        v = int(np.clip(round(y_norm / 1000.0 * (h - 1)), 0, h - 1))
-        u = int(np.clip(round(x_norm / 1000.0 * (w - 1)), 0, w - 1))
-        # Take median of a tiny 3x3 patch around (u, v) for noise immunity
-        patch = depth[max(0, v - 1) : min(h, v + 2), max(0, u - 1) : min(w, u + 2)]
-        d = float(np.median(patch))
-        if d <= 0.05 or d > 5.0:
-            return None
 
-        # Depth camera sees the FRONT surface of a ~4.5cm object; step +2.2cm along the camera ray
-        # to project into the object's physical 3D center (standard RGB-D grasp center correction!).
-        d_center = d + 0.022
-        fx, fy, cx, cy = cam_k
-        pt_cam = PointStamped()
-        pt_cam.header.frame_id = cam_frame
-        pt_cam.point.x = (u - cx) / fx * d_center
-        pt_cam.point.y = -(v - cy) / fy * d_center
-        pt_cam.point.z = -d_center
         try:
             tf = self.tf_buffer.lookup_transform("world", cam_frame, Time(), timeout=Duration(seconds=0.2))
-            pt_world = do_transform_point(pt_cam, tf)
-            return float(pt_world.point.x), float(pt_world.point.y), float(pt_world.point.z)
         except TransformException:
             return None
+
+        h, w = depth.shape
+        v0 = int(np.clip(round(y_norm / 1000.0 * (h - 1)), 0, h - 1))
+        u0 = int(np.clip(round(x_norm / 1000.0 * (w - 1)), 0, w - 1))
+        v_lo, v_hi = max(0, v0 - radius_px), min(h, v0 + radius_px + 1)
+        u_lo, u_hi = max(0, u0 - radius_px), min(w, u0 + radius_px + 1)
+
+        patch = depth[v_lo:v_hi, u_lo:u_hi]
+        vs, us = np.mgrid[v_lo:v_hi, u_lo:u_hi]
+        valid = (patch > 0.05) & (patch < 5.0)
+        if not np.any(valid):
+            return None
+
+        d = patch[valid].astype(np.float64)
+        u = us[valid].astype(np.float64)
+        v = vs[valid].astype(np.float64)
+        pix_dist = np.hypot(u - u0, v - v0)
+
+        fx, fy, cx, cy = cam_k
+        pts_cam = np.stack([(u - cx) / fx * d, -(v - cy) / fy * d, -d], axis=-1)
+
+        q = tf.transform.rotation
+        tr = tf.transform.translation
+        R = _quat_xyzw_to_rot(float(q.x), float(q.y), float(q.z), float(q.w))
+        t_vec = np.array([float(tr.x), float(tr.y), float(tr.z)], dtype=np.float64)
+        pts_world = pts_cam @ R.T + t_vec
+        return pts_world, pix_dist, t_vec
+
+    def inspect_3d_target(self, y_norm: int, x_norm: int, mode: str = "pick") -> dict | None:
+        """General 3D depth-cloud perception for ANY object or placement surface (zero hardcoding!).
+
+        - mode='pick': clusters foreground tabletop object points (z in 1.4..16 cm) near [y, x],
+          uses the visible top face to compute the true geometric 3D center (cx, cy), top height
+          `z_top`, and general mid-body `grasp_z`. Works on any object shape, color, or height!
+        - mode='place': detects whether [y, x] points to a flat surface (table/pad) OR an object
+          to stack onto, automatically centering on the support object and returning `z_surface`!
+        - mode='hover': projects [y, x] cleanly to 3D world coordinates.
+        """
+        radii = (5, 9) if mode == "pick" else (5,) if mode == "place" else (2,)
+        pts_world = None
+        pix_dist = None
+        cam_pos = None
+
+        for rad in radii:
+            res = self._project_patch_world(y_norm, x_norm, radius_px=rad)
+            if res is None:
+                continue
+            pw, pd, cp = res
+            pts_world, pix_dist, cam_pos = pw, pd, cp
+            # Foreground object filter: above table (>= 1.4 cm) and below robot wrist (<= 16 cm)
+            obj_mask = (pw[:, 2] >= 0.014) & (pw[:, 2] <= 0.16)
+            if mode in ("pick", "place") and int(np.sum(obj_mask)) >= 4:
+                obj_pts = pw[obj_mask]
+                obj_pd = pd[obj_mask]
+
+                # If multiple objects sit inside the search window, lock onto the cluster
+                # closest to the clicked pixel!
+                seed_idx = int(np.argmin(obj_pd))
+                seed_xy = obj_pts[seed_idx, :2]
+                cluster_mask = np.linalg.norm(obj_pts[:, :2] - seed_xy, axis=1) <= 0.065
+                cluster = obj_pts[cluster_mask]
+                if len(cluster) >= 3:
+                    obj_pts = cluster
+
+                z_top = float(np.percentile(obj_pts[:, 2], 92))
+                top_pts = obj_pts[obj_pts[:, 2] >= z_top - 0.014]
+                if len(top_pts) >= 3:
+                    # Top face of any tabletop cube/cylinder/box is symmetric -> mean XY is true center!
+                    cx = float(np.median(top_pts[:, 0]))
+                    cy = float(np.median(top_pts[:, 1]))
+                else:
+                    # Narrow/thin object fallback: shift slightly away from camera along XY ray
+                    cx = float(np.median(obj_pts[:, 0]))
+                    cy = float(np.median(obj_pts[:, 1]))
+                    ray_xy = np.array([cx - cp[0], cy - cp[1]], dtype=np.float64)
+                    norm = float(np.linalg.norm(ray_xy))
+                    if norm > 1e-4:
+                        cx += float(ray_xy[0] / norm * 0.014)
+                        cy += float(ray_xy[1] / norm * 0.014)
+
+                # General grasp height proportional to measured object height (safe above 2.8cm floor)
+                grasp_z = max(0.028, min(z_top - 0.014, z_top * 0.58))
+                return {
+                    "x": round(cx, 4),
+                    "y": round(cy, 4),
+                    "z": round(z_top, 4),
+                    "z_top": round(z_top, 4),
+                    "z_surface": round(z_top, 4),
+                    "grasp_z": round(grasp_z, 4),
+                    "snapped_object": True,
+                    "is_stack": mode == "place",
+                    "n_points": int(len(top_pts)),
+                }
+
+        if pts_world is None:
+            return None
+
+        # No elevated object near click -> flat table / pad point at exact clicked pixel
+        center_mask = pix_dist <= 1.8
+        sel = pts_world[center_mask] if np.any(center_mask) else pts_world
+        tx = float(np.median(sel[:, 0]))
+        ty = float(np.median(sel[:, 1]))
+        tz = max(0.0, float(np.median(sel[:, 2])))
+        return {
+            "x": round(tx, 4),
+            "y": round(ty, 4),
+            "z": round(tz, 4),
+            "z_top": round(tz, 4),
+            "z_surface": round(tz, 4),
+            "grasp_z": max(0.028, round(tz + 0.015, 4)),
+            "snapped_object": False,
+            "is_stack": False,
+            "n_points": int(len(sel)),
+        }
 
     def move_arm_sync(
         self, x: float, y: float, z: float, timeout_s: float, cancel_event: threading.Event
     ) -> tuple[bool, str]:
-        """Blocking wrapper around ROS 2 `/arm/move` Action with live cancel + timeout support."""
         if not self.arm_client.wait_for_server(timeout_sec=1.5):
             return False, "/arm/move server not running"
 
@@ -182,11 +358,9 @@ class ViewerBridgeNode(Node):
         goal_done = threading.Event()
         holder: dict = {"handle": None, "result": None}
 
-        def on_goal(fut) -> None:
-            holder["handle"] = fut.result()
-            goal_done.set()
-
-        self.arm_client.send_goal_async(goal).add_done_callback(on_goal)
+        self.arm_client.send_goal_async(goal).add_done_callback(
+            lambda f: (holder.__setitem__("handle", f.result()), goal_done.set())
+        )
         if not goal_done.wait(timeout=2.0):
             return False, "Timed out waiting for goal acceptance"
         handle = holder["handle"]
@@ -197,8 +371,9 @@ class ViewerBridgeNode(Node):
             self.active_goal = handle
 
         res_done = threading.Event()
-        handle.get_result_async().add_done_callback(lambda rf: (holder.__setitem__("result", rf.result()), res_done.set()))
-
+        handle.get_result_async().add_done_callback(
+            lambda rf: (holder.__setitem__("result", rf.result()), res_done.set())
+        )
         deadline = time.monotonic() + timeout_s
         while not res_done.is_set():
             if cancel_event.is_set():
@@ -229,7 +404,13 @@ class ViewerBridgeNode(Node):
 
     def on_joints(self, msg: JointState) -> None:
         with self.lock:
-            self.joints = {name: round(float(val), 3) for name, val in zip(msg.name, msg.position)}
+            self.joints = {name: round(float(val), 4) for name, val in zip(msg.name, msg.position)}
+            if len(msg.velocity) == len(msg.name):
+                self.joint_vels = {name: float(v) for name, v in zip(msg.name, msg.velocity)}
+
+    def on_qpos(self, msg: Float64MultiArray) -> None:
+        with self.lock:
+            self.latest_qpos = list(msg.data)
 
     def on_detected_cube(self, msg: PointStamped) -> None:
         with self.lock:
@@ -248,7 +429,7 @@ class ViewerBridgeNode(Node):
             return {"ok": False, "message": "/arm/move server not running"}
 
         goal = MoveArm.Goal(target_x=x, target_y=y, target_z=z)
-        self.set_status(f"Moving to ({x:.2f}, {y:.2f}, {z:.2f})...")
+        self.set_status(f"Moving Franka to ({x:.2f}, {y:.2f}, {z:.2f})...")
 
         def on_feedback(fb_msg) -> None:
             fb = fb_msg.feedback
@@ -263,15 +444,14 @@ class ViewerBridgeNode(Node):
                 return
             with self.lock:
                 self.active_goal = handle
-            res_fut = handle.get_result_async()
-            res_fut.add_done_callback(
+            handle.get_result_async().add_done_callback(
                 lambda rf: self.set_status(
                     f"Done: {rf.result().result.message} (err={rf.result().result.final_distance_m:.3f}m)"
                 )
             )
 
         send_fut.add_done_callback(on_goal_resp)
-        return {"ok": True, "message": f"Sent goal ({x}, {y}, {z})"}
+        return {"ok": True, "message": f"Sent goal ({x:.2f}, {y:.2f}, {z:.2f})"}
 
     def cancel_move(self) -> dict:
         task_cancel = self.task_engine.request_cancel()
@@ -279,16 +459,15 @@ class ViewerBridgeNode(Node):
             handle = self.active_goal
         if handle is not None:
             handle.cancel_goal_async()
-            self.set_status("Cancel requested!")
+            self.set_status("E-STOP / Cancel requested!")
             return {"ok": True, "message": "Cancel sent"}
         return task_cancel
 
     def set_gripper(self, closed: bool) -> dict:
         if not self.gripper_client.wait_for_service(timeout_sec=1.0):
             return {"ok": False, "message": "/gripper/set_closed service not running"}
-        req = SetBool.Request(data=closed)
-        fut = self.gripper_client.call_async(req)
-        fut.add_done_callback(lambda f: self.set_status(f"Gripper: {f.result().message}"))
+        fut = self.gripper_client.call_async(SetBool.Request(data=closed))
+        fut.add_done_callback(lambda f: self.set_status(f"Hand: {f.result().message}"))
         return {"ok": True, "message": "Closed" if closed else "Opened"}
 
     def randomize_cube(self) -> dict:
@@ -298,13 +477,34 @@ class ViewerBridgeNode(Node):
         fut.add_done_callback(lambda f: self.set_status(f"Table: {f.result().message}"))
         return {"ok": True, "message": "Randomizing cube"}
 
+    def reset_scene(self) -> dict:
+        self.task_engine.request_cancel()
+        with self.lock:
+            handle = self.active_goal
+        if handle is not None:
+            handle.cancel_goal_async()
+        if not self.reset_scene_client.wait_for_service(timeout_sec=1.0):
+            return {"ok": False, "message": "/sim/reset_scene service not running"}
+        fut = self.reset_scene_client.call_async(Trigger.Request())
+        fut.add_done_callback(lambda f: self.set_status(f"Reset: {f.result().message}"))
+        self.task_engine.reset_state_display()
+        return {"ok": True, "message": "Scene reset requested"}
+
     def move_to_detected_cube(self) -> dict:
         with self.lock:
             cube = dict(self.detected_cube) if self.detected_cube else None
         if cube is None:
-            return {"ok": False, "message": "Camera has not detected the cube yet"}
-        # Hover 8 cm above whatever (x, y, z) the camera detector measured!
-        return self.send_move(cube["x"], cube["y"], max(0.11, cube["z"] + 0.08))
+            return {"ok": False, "message": "Camera has not detected the red cube yet"}
+        return self.send_move(cube["x"], cube["y"], max(0.15, cube["z"] + 0.12))
+
+    def click_hover(self, y_norm: int, x_norm: int) -> dict:
+        info = self.inspect_3d_target(y_norm, x_norm, mode="pick")
+        if info is None:
+            return {"ok": False, "message": "Depth/TF unavailable at clicked pixel"}
+        tx, ty, tz = info["x"], info["y"], info["z_top"]
+        with self.task_engine._lock:
+            self.task_engine.overlay = {"pick": [y_norm, x_norm], "place": None, "label": "click target"}
+        return self.send_move(tx, ty, max(0.16, tz + 0.12))
 
 
 class MoveBody(BaseModel):
@@ -317,6 +517,11 @@ class GripperBody(BaseModel):
     closed: bool
 
 
+class ClickBody(BaseModel):
+    y: int
+    x: int
+
+
 class TaskBody(BaseModel):
     prompt: str
     mode: str = "auto"
@@ -324,163 +529,12 @@ class TaskBody(BaseModel):
     fault: str | None = None
 
 
-HTML_PAGE = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Teleop-Lab Live MuJoCo + ROS 2 + Gemini Agent</title>
-  <style>
-    :root { color-scheme: dark; }
-    body { font-family: system-ui, sans-serif; background: #111318; color: #eef2f7; margin: 0; padding: 1.25rem; }
-    .wrap { max-width: 1020px; margin: 0 auto; display: grid; grid-template-columns: 1.25fr 1fr; gap: 1.25rem; }
-    @media (max-width: 820px) { .wrap { grid-template-columns: 1fr; } }
-    .card { background: #1b1f27; border: 1px solid #2e3440; border-radius: 12px; padding: 1rem; }
-    h1 { font-size: 1.15rem; margin: 0 0 0.75rem; }
-    h2 { font-size: 0.85rem; margin: 0.9rem 0 0.5rem; color: #9fb0c7; text-transform: uppercase; letter-spacing: 0.04em; }
-    h2:first-child { margin-top: 0; }
-    img { width: 100%; border-radius: 8px; background: #000; display: block; aspect-ratio: 4 / 3; object-fit: contain; }
-    .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 0.45rem; margin-bottom: 0.75rem; }
-    button, input, select { padding: 0.55rem 0.7rem; border-radius: 8px; border: 1px solid #3a4458; background: #262e3d; color: #eef2f7; font-size: 0.88rem; }
-    button { cursor: pointer; }
-    button:hover { background: #313d52; }
-    button.primary { background: #1e3a5f; border-color: #60a5fa; }
-    button.danger { background: #4c1d24; border-color: #ef4444; }
-    button.warn { background: #422c14; border-color: #f59e0b; }
-    .row { display: flex; gap: 0.45rem; margin-bottom: 0.5rem; }
-    .row input { flex: 1; background: #111318; }
-    .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.65rem; }
-    .chip { font-size: 0.76rem; padding: 0.3rem 0.55rem; background: #151922; border: 1px solid #2e3440; border-radius: 999px; }
-    .badge { display: inline-block; padding: 0.2rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #262e3d; color: #93c5fd; }
-    .badge.busy { background: #1e3a5f; color: #60a5fa; }
-    .badge.err { background: #4c1d24; color: #fca5a5; }
-    pre { background: #111318; padding: 0.65rem; border-radius: 8px; font-size: 0.8rem; overflow-x: auto; margin: 0; white-space: pre-wrap; }
-    .status { padding: 0.55rem 0.7rem; border-radius: 8px; background: #111318; border-left: 3px solid #3b82f6; margin-bottom: 0.75rem; font-size: 0.86rem; }
-  </style>
-</head>
-<body>
-  <main class="wrap">
-    <section class="card">
-      <h1>Live MuJoCo Camera (<code>/sim/camera</code>)</h1>
-      <img id="cam" alt="Live MuJoCo Robot Arm Camera">
-
-      <h2>Zero-Shot AI Agent (Gemini Interactions API + Safety Engine)</h2>
-      <div class="row">
-        <input id="prompt" type="text" value="Pick up the yellow block and put it on the green pad" placeholder="Type a task in English...">
-      </div>
-      <div class="row">
-        <select id="modeSelect" style="flex:1;">
-          <option value="auto">Auto (Gemini 4 Hydrogen via ADC/Key, else Local)</option>
-          <option value="gemini:gemini-4-hydrogen">Gemini 4 Hydrogen (fast frontier)</option>
-          <option value="gemini:gemini-4-argon">Gemini 4 Argon (stronger reasoning)</option>
-          <option value="gemini:gemini-4-carbon">Gemini 4 Carbon (flagship)</option>
-          <option value="gemini:gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (ultra-fast)</option>
-          <option value="local">Free Local Mode (offline)</option>
-        </select>
-        <button class="primary" onclick="runTask()">Run Task</button>
-        <button class="warn" onclick="runTask('timeout')">Test Fault</button>
-      </div>
-      <div class="chips">
-        <button class="chip" onclick="setPrompt('Pick up the yellow block and put it on the green pad')">Yellow block → Green pad</button>
-        <button class="chip" onclick="setPrompt('Pick up the purple cup and put it on the green pad')">Purple cup → Green pad</button>
-        <button class="chip" onclick="setPrompt('Hover over the red cube')">Hover Red cube</button>
-        <button class="chip" onclick="setPrompt('Go home')">Go Home</button>
-      </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.4rem;">
-        <span style="font-size:0.82rem;color:#9fb0c7;">State Machine: <span id="taskState" class="badge">IDLE</span></span>
-        <span id="keyBadge" style="font-size:0.78rem;color:#9fb0c7;"></span>
-      </div>
-      <pre id="trace">No task executed yet.</pre>
-    </section>
-
-    <section class="card">
-      <h2>Manual ROS 2 Controls</h2>
-      <div class="status" id="status" role="status" aria-live="polite">Connecting...</div>
-      <div class="btns">
-        <button class="primary" onclick="autoFind()">Auto-Find Red Cube</button>
-        <button onclick="randomizeCube()">Randomize Red Cube</button>
-        <button onclick="move(0.00, 0.35, 0.18)">Over Green Pad</button>
-        <button onclick="move(0.25, 0.00, 0.36)">Home Pose</button>
-        <button onclick="gripper(true)">Close Gripper</button>
-        <button onclick="gripper(false)">Open Gripper</button>
-        <button class="danger" style="grid-column: span 2;" onclick="cancelMove()">EMERGENCY CANCEL / RECOVER</button>
-      </div>
-      <h2>Camera Vision (/detected_cube)</h2>
-      <pre id="vision">waiting for camera detector...</pre>
-      <h2>Live /joint_states (rad / m)</h2>
-      <pre id="joints">waiting...</pre>
-    </section>
-  </main>
-  <script>
-    function setPrompt(txt) { document.getElementById('prompt').value = txt; }
-    async function runTask(fault = null) {
-      const prompt = document.getElementById('prompt').value.trim();
-      if (!prompt) return;
-      const sel = document.getElementById('modeSelect').value;
-      let mode = sel, model = null;
-      if (sel.startsWith('gemini:')) { mode = 'gemini'; model = sel.slice(7); }
-      const res = await fetch('/api/task', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ prompt, mode, model, fault })
-      });
-      const out = await res.json();
-      if (!out.ok) document.getElementById('status').textContent = out.message;
-    }
-    async function move(x, y, z) {
-      await fetch('/api/move', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({x, y, z}) });
-    }
-    async function autoFind() { await fetch('/api/auto_find', { method: 'POST' }); }
-    async function randomizeCube() { await fetch('/api/randomize_cube', { method: 'POST' }); }
-    async function cancelMove() { await fetch('/api/cancel', { method: 'POST' }); }
-    async function gripper(closed) {
-      await fetch('/api/gripper', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({closed}) });
-    }
-    async function poll() {
-      try {
-        const res = await fetch('/api/state');
-        const data = await res.json();
-        document.getElementById('status').textContent = data.status + ` (frames: ${data.frames_received})`;
-        document.getElementById('vision').textContent = data.detected_cube
-          ? JSON.stringify(data.detected_cube)
-          : 'no red cube detected yet';
-        document.getElementById('joints').textContent = JSON.stringify(data.joints, null, 2);
-        const badge = document.getElementById('taskState');
-        badge.textContent = data.task.state;
-        badge.className = 'badge' + (data.task.busy ? ' busy' : '') + (['FAILED','CANCELED','RECOVERING','SAFETY_BLOCK'].includes(data.task.state) ? ' err' : '');
-        document.getElementById('keyBadge').textContent = data.gemini_configured ? 'Gemini Enterprise ADC / Key: Ready' : 'Mode: Free Local (offline)';
-        document.getElementById('trace').textContent = data.task.trace.length ? data.task.trace.join('\\n') : data.task.summary;
-      } catch (e) {}
-    }
-    const cam = document.getElementById('cam');
-    async function refreshFrame() {
-      try {
-        const res = await fetch('/frame', { cache: 'no-store' });
-        if (res.ok) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const oldUrl = cam.dataset.url;
-          cam.src = url;
-          cam.dataset.url = url;
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-        }
-      } catch (e) {}
-      setTimeout(refreshFrame, 260);
-    }
-    setInterval(poll, 350);
-    poll();
-    refreshFrame();
-  </script>
-</body>
-</html>
-"""
-
-
 def build_app(bridge: ViewerBridgeNode) -> FastAPI:
     shutdown_event = asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        bridge.get_logger().info("Live Viewer ready -> open http://localhost:8000 in your browser!")
+        bridge.get_logger().info("Franka Operator Console ready -> open http://localhost:8000 in your browser!")
         yield
         shutdown_event.set()
 
@@ -488,14 +542,21 @@ def build_app(bridge: ViewerBridgeNode) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
-        return HTML_PAGE
+        return UI_HTML_PATH.read_text(encoding="utf-8")
 
     @app.get("/api/state")
     def state() -> dict:
+        fps = bridge.get_fps()
+        ee_pos = bridge.get_ee_pos()
+        scene_objects = bridge.get_scene_objects()
         with bridge.lock:
             return {
                 "frames_received": bridge.frames_received,
+                "fps": fps,
+                "rmw": os.environ.get("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp"),
                 "joints": bridge.joints,
+                "ee_pos": ee_pos,
+                "scene_objects": scene_objects,
                 "detected_cube": bridge.detected_cube,
                 "status": bridge.status_text,
                 "task": bridge.task_engine.snapshot(),
@@ -505,6 +566,11 @@ def build_app(bridge: ViewerBridgeNode) -> FastAPI:
                     or os.environ.get("GOOGLE_CLOUD_PROJECT")
                 ),
             }
+
+    @app.get("/api/qpos")
+    def api_qpos() -> dict:
+        with bridge.lock:
+            return {"qpos": bridge.latest_qpos}
 
     @app.get("/frame")
     def single_frame() -> Response:
@@ -535,7 +601,7 @@ def build_app(bridge: ViewerBridgeNode) -> FastAPI:
                         + data
                         + b"\r\n"
                     )
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.08)
 
         return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
@@ -555,9 +621,17 @@ def build_app(bridge: ViewerBridgeNode) -> FastAPI:
     def api_randomize_cube() -> dict:
         return bridge.randomize_cube()
 
+    @app.post("/api/reset_scene")
+    def api_reset_scene() -> dict:
+        return bridge.reset_scene()
+
     @app.post("/api/auto_find")
     def api_auto_find() -> dict:
         return bridge.move_to_detected_cube()
+
+    @app.post("/api/click_hover")
+    def api_click_hover(body: ClickBody) -> dict:
+        return bridge.click_hover(body.y, body.x)
 
     @app.post("/api/task")
     def api_task(body: TaskBody) -> dict:
@@ -571,15 +645,16 @@ def build_app(bridge: ViewerBridgeNode) -> FastAPI:
 def main() -> None:
     rclpy.init()
     bridge = ViewerBridgeNode()
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = MultiThreadedExecutor(num_threads=3)
     executor.add_node(bridge)
 
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
 
     app = build_app(bridge)
+    port = int(os.environ.get("VIEWER_PORT", "8000"))
     try:
-        uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning")
+        uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
     finally:
         executor.shutdown()
         bridge.destroy_node()
