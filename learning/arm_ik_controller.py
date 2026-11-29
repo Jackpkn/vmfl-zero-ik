@@ -8,7 +8,6 @@ strictly straight down (`-Z`) for reliable top-down grasping.
 
 import math
 from pathlib import Path
-import threading
 import time
 
 import mujoco
@@ -49,9 +48,6 @@ class ArmIKController(Node):
         mujoco.mju_mat2Quat(self.target_quat, self.ik_data.site_xmat[self.site_id])
 
         self.current_q: np.ndarray | None = None
-        self._ik_lock = threading.Lock()
-        self._goal_lock = threading.Lock()
-        self._goal_seq = 0
         self.cb_group = ReentrantCallbackGroup()
 
         sensor_qos = QoSProfile(
@@ -80,19 +76,18 @@ class ArmIKController(Node):
             self.current_q = np.array([by_name[n] for n in ARM_JOINTS], dtype=float)
 
     def _ee_pose_and_jacobian(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Thread-safe (ee_pos, ee_rot_3x3, J_6x7) for 7-DOF joint vector `q`."""
-        with self._ik_lock:
-            for q_adr, val in zip(self.qpos_ids, q):
-                self.ik_data.qpos[q_adr] = val
-            mujoco.mj_forward(self.ik_model, self.ik_data)
+        """Return (ee_pos, ee_rot_3x3, J_6x7) for 7-DOF joint vector `q`."""
+        for q_adr, val in zip(self.qpos_ids, q):
+            self.ik_data.qpos[q_adr] = val
+        mujoco.mj_forward(self.ik_model, self.ik_data)
 
-            ee_pos = self.ik_data.site_xpos[self.site_id].copy()
-            ee_rot = self.ik_data.site_xmat[self.site_id].reshape(3, 3).copy()
-            jacp = np.zeros((3, self.ik_model.nv), dtype=float)
-            jacr = np.zeros((3, self.ik_model.nv), dtype=float)
-            mujoco.mj_jacSite(self.ik_model, self.ik_data, jacp, jacr, self.site_id)
-            J = np.vstack([jacp[:, self.dof_ids], jacr[:, self.dof_ids]])
-            return ee_pos, ee_rot, J
+        ee_pos = self.ik_data.site_xpos[self.site_id].copy()
+        ee_rot = self.ik_data.site_xmat[self.site_id].reshape(3, 3).copy()
+        jacp = np.zeros((3, self.ik_model.nv), dtype=float)
+        jacr = np.zeros((3, self.ik_model.nv), dtype=float)
+        mujoco.mj_jacSite(self.ik_model, self.ik_data, jacp, jacr, self.site_id)
+        J = np.vstack([jacp[:, self.dof_ids], jacr[:, self.dof_ids]])
+        return ee_pos, ee_rot, J
 
     def on_goal(self, goal_request: MoveArm.Goal) -> GoalResponse:
         if self.current_q is None:
@@ -109,10 +104,6 @@ class ArmIKController(Node):
         return CancelResponse.ACCEPT
 
     def execute_move(self, goal_handle: ServerGoalHandle) -> MoveArm.Result:
-        with self._goal_lock:
-            self._goal_seq += 1
-            my_seq = self._goal_seq
-
         goal = goal_handle.request
         target = np.array([goal.target_x, goal.target_y, goal.target_z], dtype=float)
         assert self.current_q is not None
@@ -128,12 +119,6 @@ class ArmIKController(Node):
         err_local = np.zeros(3, dtype=float)
 
         for _ in range(160):  # up to 8.0s at 20 Hz
-            if my_seq != self._goal_seq:
-                ee_now, _, _ = self._ee_pose_and_jacobian(self.current_q)
-                rem = float(np.linalg.norm(target - ee_now))
-                goal_handle.abort()
-                return MoveArm.Result(success=False, message="Preempted by newer goal", final_distance_m=rem)
-
             if goal_handle.is_cancel_requested:
                 self.cmd_pub.publish(Float64MultiArray(data=self.current_q.tolist()))
                 ee_now, _, _ = self._ee_pose_and_jacobian(self.current_q)
