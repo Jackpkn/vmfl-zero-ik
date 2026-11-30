@@ -46,6 +46,78 @@ flowchart LR
 
 ---
 
+## Mathematical Formulation
+
+All equations below correspond directly to the live implementation in [`vmfl_v2/se3_field_net.py`](vmfl_v2/se3_field_net.py), [`vmfl_v2/rgbd_affordance.py`](vmfl_v2/rgbd_affordance.py), and [`vmfl_v2/universal_primitives.py`](vmfl_v2/universal_primitives.py).
+
+### 1. Screened-Poisson 3D Harmonic Motion Field (`SE3HarmonicPDE3D`)
+
+Given raw-depth obstacle boundaries and a target pose $\mathbf{x}_g$, we solve the 3D elliptic screened-Poisson PDE over the free workspace $\Omega \subset \mathbb{R}^3$:
+
+$$
+\rho(\mathbf{x})\,u(\mathbf{x}) - \nabla \cdot \bigl(\Sigma(\mathbf{x})\,\nabla u(\mathbf{x})\bigr) = 0, \qquad \mathbf{x} \in \Omega \setminus \partial\Omega_{\mathrm{obs}}
+$$
+
+with Dirichlet boundary conditions $u(\mathbf{x}_g) = 1$ at the goal and $u(\mathbf{x}) = 0$ on obstacles. By the strong maximum principle, $u$ has no spurious interior local minima, yielding a smooth obstacle-free reference velocity field:
+
+$$
+\mathbf{v}_{\mathrm{des}}(\mathbf{x}) = -v_{\max}\,\frac{\nabla \log u(\mathbf{x})}{\lVert \nabla \log u(\mathbf{x}) \rVert_2 + \varepsilon}
+$$
+
+### 2. Zero-IK Operational-Space $\mathrm{SE}(3)$ Torque Control (`SE3RiemannianController`)
+
+Orientation tracking uses the exact world-frame logarithmic error on $\mathrm{SO}(3)$ between desired and current end-effector rotations:
+
+$$
+R_{\mathrm{err}} = R_{\mathrm{des}} R^{\top}, \qquad \theta = \arccos\!\left(\frac{\mathrm{tr}(R_{\mathrm{err}}) - 1}{2}\right), \qquad \mathbf{e}_R = \frac{\theta}{2\sin\theta}\bigl(R_{\mathrm{err}} - R_{\mathrm{err}}^{\top}\bigr)^{\vee}
+$$
+
+Commanded 7-DoF joint torques are mapped directly from task space without inverse kinematics, using dynamically consistent nullspace projection $\mathbf{N}(\mathbf{q})$:
+
+$$
+\boldsymbol{\tau} = \mathbf{h}(\mathbf{q}, \dot{\mathbf{q}}) + J_p^{\top}\!\Bigl(K_{\mathrm{spd}}(\mathbf{v}_{\mathrm{des}} - J_p\dot{\mathbf{q}}) + \mathbf{f}_{\mathrm{corr}} + \mathbf{f}_{\mathrm{comp}}\Bigr) + J_r^{\top}\!\Bigl(k_R \mathbf{e}_R + k_d(\boldsymbol{\omega}_{\mathrm{ff}} - J_r\dot{\mathbf{q}})\Bigr) + \mathbf{N}(\mathbf{q})\,\boldsymbol{\tau}_{\mathrm{null}}
+$$
+
+$$
+\mathbf{N}(\mathbf{q}) = I_7 - J^{\top}\bar{J}^{\top}, \qquad \bar{J} = M^{-1}J^{\top}\bigl(J M^{-1} J^{\top} + \lambda I_6\bigr)^{-1}, \qquad J = \bigl[J_p^{\top},\, J_r^{\top}\bigr]^{\top}
+$$
+
+### 3. Sensorless Weak-Form Generalized-Momentum Force Observer (`SE3WeakFormObserver` / MIHC)
+
+Starting from rigid-body momentum $\mathbf{p} = M(\mathbf{q})\dot{\mathbf{q}}$ and dynamics $\dot{\mathbf{p}} = \boldsymbol{\tau} - \mathbf{h}(\mathbf{q}, \dot{\mathbf{q}}) + \boldsymbol{\tau}_{\mathrm{ext}}$, multiplying by a compactly supported Hann test function $\phi(t) = \sin^2(\pi t / T)$ with $\phi(0) = \phi(T) = 0$ and integrating by parts **completely eliminates noisy numerical acceleration $\ddot{\mathbf{q}}$**:
+
+$$
+\hat{\boldsymbol{\tau}}_{\mathrm{ext}} = -\frac{1}{\int_0^T \phi(t)\,dt}\left[\int_0^T \dot{\phi}(t)\,\mathbf{p}(t)\,dt + \int_0^T \phi(t)\,\bigl(\boldsymbol{\tau}(t) - \mathbf{h}(\mathbf{q}(t), \dot{\mathbf{q}}(t))\bigr)\,dt\right]
+$$
+
+$$
+\hat{\mathbf{f}}_{\mathrm{ext}} = \bigl(J_p J_p^{\top} + \epsilon I_3\bigr)^{-1} J_p\,\hat{\boldsymbol{\tau}}_{\mathrm{ext}}
+$$
+
+Dual windows (sustained vs. fast impact window) separate steady payload / jam forces (`EVENT_JAM`, touchdown) from sharp transient drops (`EVENT_SLIP`) without a wrist F/T sensor.
+
+### 4. Online Articulated Constraint-Manifold Axis Discovery (`OnlineConstraintManifoldEstimator`)
+
+When pulling an articulated drawer or door along an unknown rail direction $\hat{\mathbf{d}} \in S^1$, the observer decomposes external force into axial and lateral components, yielding compliantly while updating $\hat{\mathbf{d}}$ online from the motion chord and lateral constraint force:
+
+$$
+\mathbf{f}_{\parallel} = (\hat{\mathbf{f}}_{\mathrm{ext}} \cdot \hat{\mathbf{d}})\,\hat{\mathbf{d}}, \qquad \mathbf{f}_{\perp} = \hat{\mathbf{f}}_{\mathrm{ext}} - \mathbf{f}_{\parallel}, \qquad \mathbf{v}_{\mathrm{des}} = v_{\mathrm{pull}}\,\hat{\mathbf{d}} + \alpha_{\mathrm{lat}}\,\mathbf{f}_{\perp}
+$$
+
+$$
+\hat{\mathbf{d}} \leftarrow \frac{\hat{\mathbf{d}} + \eta_{\mathrm{chord}}\,\frac{\Delta\mathbf{x}_{xy}}{\lVert \Delta\mathbf{x}_{xy} \rVert_2} + \eta_f\,\Delta t\,\mathbf{f}_{\perp}}{\left\lVert \hat{\mathbf{d}} + \eta_{\mathrm{chord}}\,\frac{\Delta\mathbf{x}_{xy}}{\lVert \Delta\mathbf{x}_{xy} \rVert_2} + \eta_f\,\Delta t\,\mathbf{f}_{\perp} \right\rVert_2}
+$$
+
+### 5. Off-Center Rim Compensation & Spout Lever-Arm Kinematics
+
+For radial wide-vessel rim grasps and pitcher pouring at tilt $\theta(t)$, rigid-body lever-arm offsets keep the object center or spout tip locked over the target throughout rotation:
+
+$$
+\mathbf{p}_{\mathrm{ee,place}} = \mathbf{p}_{\mathrm{target}} - R_{\mathrm{carry}}\,\mathbf{r}_{\mathrm{center}}^{\mathrm{local}}, \qquad \mathbf{p}_{\mathrm{wrist}}(t) = \mathbf{p}_{\mathrm{pour}} - R(\theta(t))\,\mathbf{r}_{\mathrm{spout}}^{\mathrm{local}}
+$$
+
+---
+
 ## Verified Results (Zero Training, Zero Ground Truth)
 
 ### 1. Official MuJoCo LIBERO Zero-Shot Proof (`LiberoSensorBoundary`, `agentview + wrist`)
@@ -79,6 +151,18 @@ Run directly on unmodified official LIBERO tasks with **0 LIBERO demonstrations*
 
 ---
 
+## Limitations & Known Failure Modes
+
+We intentionally document where this architecture breaks today rather than cherry-picking around failure modes:
+
+1. **Calibrated Extrinsics Required for Open-Loop RGB-D Synthesis (`R1_CamBump` nuance):** Single-shot metric deprojection uses camera intrinsics $K$ and extrinsics $T_{wc}$. In `R1_CamBump` (`-15° yaw, +5° pitch, +7.1 cm`), zero-shot execution succeeds when camera-mount extrinsics update (`freeze_extrinsics=False`), whereas an **uncalibrated** camera knock (`freeze_extrinsics=True`) biases 3D point clouds unless continuous calibration-free visual servoing (`OnlineBroydenVisualPullback`) runs inside every transport loop.
+2. **Inter-Turn Visual Feedback vs. Mid-Flight Disturbances (`R4_MidShift`):** VLM replanning currently runs between primitives rather than at 30 Hz mid-trajectory. If a destination shifts *during* carry (`+8.9 cm` mid-air plate slide), the current placement lands at the pre-shift coordinate and requires subsequent closed-loop recovery turns (or continuous visual servoing) to correct.
+3. **VLM 2D Instance Ambiguity & Cloud Latency:** Because RGB-D PCA executes accurately wherever the VLM places its 2D bounding box, visually repetitive scenes (e.g., 3 identical stacked cabinet handles in `libero_goal[0]`, or duplicate black bowls in `libero_spatial[1]`) can cause the VLM to box a sibling instance (such as the top handle instead of the middle handle) even when the physical pull succeeds (`14.5 cm @ 6.1 N`). Cloud VLM queries also add ~1–4 s latency between primitives (mitigated offline with `--backend qwen`).
+4. **Severe Unmodeled Joint Friction & Narrow Container Walls (`R2_MassStiction`, `libero_object`):** Sensorless MIHC relies on nominal URDF dynamics $(M, \mathbf{h})$. Extreme unmodeled Coulomb stiction (`1.4 N·m` per joint) combined with `5×` payload mass elevates force-observer residuals and can trigger premature `EVENT_SLIP` on shallow thin-rim grasps (`< 12 mm`). Narrow tall-walled containers (such as woven LIBERO baskets) also leave tighter drop clearance than flat plates or bowls.
+5. **Single-View Depth Noise & Rigid Parallel-Jaw Scope:** Single-view depth PCA assumes partial visibility of the target and support plane; glossy/transparent surfaces degrade raw RealSense depth without filtering (`denoise_depth=True`). The current 5 primitives target rigid and articulated single-arm parallel-jaw manipulation (not deformable cloth, bimanual tasks, or dexterous in-hand reorientation).
+
+---
+
 ## Demo Videos
 
 - **Curated Repo Showcase:** [`assets/libero_6proof_showcase_reel.mp4`](assets/libero_6proof_showcase_reel.mp4) — **32s HD (`1280×640`) Official LIBERO (`agentview + wrist`) 6-Proof Highlight Reel** (6 full-res sequential chapters with titles + 5s 3×2 summary wall; rebuild anytime via [`vmfl_v2/build_libero_reel.py`](vmfl_v2/build_libero_reel.py)).
@@ -97,7 +181,7 @@ Run directly on unmodified official LIBERO tasks with **0 LIBERO demonstrations*
 ### 2. Run Any Natural-Language Task Zero-Shot on `SE3KitchenEnv` (with Dual-View MP4)
 
 ```bash
-.venv/bin/python -m vmfl_v2.run_physical_reasoner \
+.venv/bin/python -m vmfl_v2.run_live_reasoner \
   --task "Open the drawer, put the red block inside, and close it." \
   --drawer-yaw 15 \
   --backend auto \
