@@ -8,9 +8,9 @@
 
 ## 6-Proof Official MuJoCo LIBERO Showcase (`agentview + wrist`)
 
-[![Watch 32s HD 6-Proof Official LIBERO Reel](assets/libero_6proof_preview.jpg)](https://github.com/Jackpkn/vmfl-zero-ik/blob/master/assets/libero_6proof_showcase_reel.mp4)
+![6-Proof Official LIBERO Zero-Shot Showcase](assets/libero_6proof_showcase.gif)
 
-> **▶ [Watch / Download the 32s HD 6-Proof Showcase Reel (`assets/libero_6proof_showcase_reel.mp4`, 1280×640, 4.8 MB)](assets/libero_6proof_showcase_reel.mp4)** — 6 full-resolution sequential Official LIBERO (`agentview + wrist`) chapters + 5s 3×2 summary wall at the end. Rebuild anytime with `python vmfl_v2/build_libero_reel.py`.
+> **▶ [Download Full 1280×640 HD MP4 (`assets/libero_6proof_showcase_reel.mp4`, 32s, 4.8 MB)](https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4)** — 6 full-resolution sequential Official LIBERO (`agentview + wrist`) chapters + 5s 3×2 summary wall at the end. Rebuild anytime with `python vmfl_v2/build_libero_reel.py`.
 
 ---
 
