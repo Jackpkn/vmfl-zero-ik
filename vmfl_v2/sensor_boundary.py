@@ -1,0 +1,267 @@
+"""Strict Real-Robot Sensor Boundary — Structurally Blocks Simulator Ground-Truth Cheating.
+
+On physical hardware (Franka Panda + RealSense D435i), the perception, control, and VLM
+reasoning stack ONLY ever receives:
+  1. Raw calibrated RGB-D frames (``rgb``, ``depth``, metric ``points_world``, camera pose)
+     — with ``geom_ids`` and simulator segmentation masks COMPLETELY STRIPPED.
+  2. Robot-only proprioception (joint encoders ``q``, ``qdot``, gripper jaw opening,
+     nominal URDF forward kinematics ``ee_pos`` / ``ee_rot`` / ``Jp`` / ``Jr`` / ``M`` / ``h``,
+     and the robot's OWN link bounding spheres from ``q`` for geometric self-filtering).
+  3. Torque + gripper commands (``step_torque``) returning NO simulator contact booleans.
+
+Any attempt to access simulator ground-truth fields (``body_pos``, ``body_xpos``,
+``geom_ids``, ``drawer_open_m``, ``drawer_handle_pos``, ``bowl_pos``, ``env``, ``data``,
+``model``) raises ``PermissionError`` immediately.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+import mujoco
+import numpy as np
+
+from paper_eval.sim2real_hardening import filter_realsense_depth
+from vmfl_v2.kitchen_env import SE3KitchenEnv
+
+_FORBIDDEN_SIM_ATTRS = frozenset(
+    {
+        "env",
+        "_env",
+        "data",
+        "model",
+        "dyn_data",
+        "body_pos",
+        "body_xpos",
+        "body_tilt_deg",
+        "geom_ids",
+        "drawer_open_m",
+        "drawer_handle_pos",
+        "drawer_interior_pos",
+        "bowl_pos",
+        "count_liquid_states",
+        "move_bowl_human_disturbance",
+        "red_cube_body_id",
+        "pitcher_body_id",
+        "purple_can_body_id",
+        "green_gem_body_id",
+        "divider_geom_id",
+    }
+)
+
+# Robot-only URDF link names & conservative collision radii (m) for self-filtering
+# RGB-D point clouds strictly from proprioceptive joint angles q (zero geom_ids!).
+_PANDA_SELF_FILTER_BODIES: tuple[tuple[str, float], ...] = (
+    ("link0", 0.095),
+    ("link1", 0.085),
+    ("link2", 0.085),
+    ("link3", 0.085),
+    ("link4", 0.085),
+    ("link5", 0.075),
+    ("link6", 0.075),
+    ("link7", 0.068),
+    ("hand", 0.075),
+    ("left_finger", 0.036),
+    ("right_finger", 0.036),
+)
+
+
+@dataclass(frozen=True)
+class SanitizedRGBDFrame:
+    """Real-camera-equivalent RGB-D observation (ZERO ``geom_ids``, ZERO simulator metadata)."""
+
+    rgb: np.ndarray            # (H, W, 3) uint8
+    depth: np.ndarray          # (H, W) float64 meters along camera ray
+    points_world: np.ndarray   # (H, W, 3) float64 metric world XYZ
+    valid_mask: np.ndarray     # (H, W) bool
+    cam_pos: np.ndarray        # (3,) camera optical center in robot base frame
+    cam_mat: np.ndarray        # (3, 3) camera-to-world rotation matrix (MuJoCo OpenGL axes)
+    fovy_deg: float
+    camera_name: str
+    timestamp_s: float
+
+
+@dataclass(frozen=True)
+class ProprioceptiveState:
+    """Robot-only joint encoders & nominal URDF kinematics/dynamics (ZERO external scene poses)."""
+
+    q: np.ndarray                                       # (7,) rad
+    qdot: np.ndarray                                    # (7,) rad/s
+    finger_width_m: float                               # total jaw separation (m)
+    timestamp_s: float                                  # s
+    ee_pos: np.ndarray                                  # (3,) m
+    ee_rot: np.ndarray                                  # (3, 3)
+    Jp: np.ndarray                                      # (3, 7)
+    Jr: np.ndarray                                      # (3, 7)
+    M: np.ndarray                                       # (7, 7) nominal inertia
+    h_bias: np.ndarray                                  # (7,) nominal Coriolis + gravity
+    arm_link_spheres: tuple[tuple[np.ndarray, float], ...]  # robot-only URDF link spheres
+
+
+class RealRobotSensorBoundary:
+    """Strict hardware-equivalent sensor boundary around ``SE3KitchenEnv``.
+
+    Perception, universal primitives, and VLM agents MUST take ONLY an instance of
+    ``RealRobotSensorBoundary`` — never the underlying simulator environment.
+    """
+
+    def __init__(
+        self,
+        env: SE3KitchenEnv,
+        *,
+        overhead_u_crop: tuple[float, float] = (0.20, 0.80),
+        overhead_v_crop: tuple[float, float] = (0.18, 0.82),
+        denoise_depth: bool = False,
+    ) -> None:
+        # Store underlying sim in a private closure-backed dictionary so attribute
+        # reflection cannot accidentally leak simulator state.
+        self._overhead_u_crop = (float(overhead_u_crop[0]), float(overhead_u_crop[1]))
+        self._overhead_v_crop = (float(overhead_v_crop[0]), float(overhead_v_crop[1]))
+        self._denoise_depth = bool(denoise_depth)
+
+        # Robot datasheet constants (identical to physical Franka Emika Panda specs)
+        self.q_min: np.ndarray = env.q_min.copy()
+        self.q_max: np.ndarray = env.q_max.copy()
+        self.q_home: np.ndarray = env.HOME_Q.copy()
+        self.torque_limit: np.ndarray = env.torque_limit.copy()
+        self.dt: float = float(env.dt)
+
+        # Pre-resolve ONLY robot-own body IDs for URDF self-filter FK
+        robot_body_specs: list[tuple[int, float]] = []
+        for bname, rad in _PANDA_SELF_FILTER_BODIES:
+            bid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, bname)
+            if bid >= 0:
+                robot_body_specs.append((int(bid), float(rad)))
+
+        # Private closures — the ONLY interface touching `env`
+        def _reset(q_init: np.ndarray | None = None, settle_steps: int = 80) -> None:
+            env.reset(q_init=q_init, settle_steps=settle_steps)
+
+        def _compute_arm_dyn(q: np.ndarray, qdot: np.ndarray):
+            return env.compute_arm_dynamics(q, qdot)
+
+        def _get_proprio() -> ProprioceptiveState:
+            q = env.q
+            qdot = env.qdot
+            ee_pos, ee_rot, Jp, Jr, M, h_bias = env.compute_arm_dynamics(q, qdot)
+            # Compute robot's own link spheres strictly from dyn_data (pure robot FK)
+            spheres = tuple(
+                (env.dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs
+            )
+            return ProprioceptiveState(
+                q=q,
+                qdot=qdot,
+                finger_width_m=float(env.finger_width_m),
+                timestamp_s=float(env.data.time),
+                ee_pos=ee_pos,
+                ee_rot=ee_rot,
+                Jp=Jp,
+                Jr=Jr,
+                M=M,
+                h_bias=h_bias,
+                arm_link_spheres=spheres,
+            )
+
+        def _capture_rgbd(camera_name: str, width: int, height: int) -> SanitizedRGBDFrame:
+            if camera_name == "overhead_cam":
+                raw = env.capture_rgbd(
+                    "overhead_cam",
+                    width=width,
+                    height=height,
+                    u_crop=self._overhead_u_crop,
+                    v_crop=self._overhead_v_crop,
+                )
+            else:
+                raw = env.capture_rgbd(camera_name, width=width, height=height)
+            if self._denoise_depth:
+                raw = filter_realsense_depth(raw, camera_name=camera_name)
+            # Strip geom_ids completely — never exposed beyond this boundary!
+            return SanitizedRGBDFrame(
+                rgb=raw.rgb.copy(),
+                depth=raw.depth.copy(),
+                points_world=raw.points_world.copy(),
+                valid_mask=raw.valid_mask.copy(),
+                cam_pos=raw.cam_pos.copy(),
+                cam_mat=raw.cam_mat.copy(),
+                fovy_deg=float(raw.fovy_deg),
+                camera_name=str(raw.camera_name),
+                timestamp_s=float(env.data.time),
+            )
+
+        def _step_torque(tau_arm: np.ndarray, gripper_half_m: float) -> None:
+            # Discard simulator contact booleans; real robot senses contact purely via MIHC!
+            env.step(tau_arm, gripper_half_m)
+
+        self._fn_reset: Callable = _reset
+        self._fn_compute_arm_dyn: Callable = _compute_arm_dyn
+        self._fn_get_proprio: Callable[[], ProprioceptiveState] = _get_proprio
+        self._fn_capture_rgbd: Callable[[str, int, int], SanitizedRGBDFrame] = _capture_rgbd
+        self._fn_step_torque: Callable[[np.ndarray, float], None] = _step_torque
+        self._step_count: int = 0
+
+    def __getattr__(self, name: str):
+        if name in _FORBIDDEN_SIM_ATTRS or "xpos" in name or "geom_id" in name:
+            raise PermissionError(
+                f"RealRobotSensorBoundary structurally blocks simulator ground-truth access: {name!r}"
+            )
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @property
+    def step_count(self) -> int:
+        return self._step_count
+
+    def reset(self, q_init: np.ndarray | None = None, settle_steps: int = 80) -> None:
+        self._step_count = 0
+        self._fn_reset(q_init=q_init, settle_steps=settle_steps)
+
+    def get_proprioception(self) -> ProprioceptiveState:
+        """Return robot-only joint encoders, FK, and nominal dynamics."""
+        return self._fn_get_proprio()
+
+    def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
+        """Pure robot-URDF dynamics callback for the sensorless MIHC observer."""
+        return self._fn_compute_arm_dyn(q, qdot)
+
+    def capture_rgbd(
+        self,
+        camera_name: str = "overhead_cam",
+        width: int = 320,
+        height: int = 240,
+    ) -> SanitizedRGBDFrame:
+        """Capture calibrated raw RGB-D with simulator ``geom_ids`` completely stripped."""
+        return self._fn_capture_rgbd(camera_name, int(width), int(height))
+
+    def step_torque(self, tau_arm: np.ndarray, gripper_half_m: float) -> None:
+        """Send 7-DoF motor torques + parallel-jaw target; returns no simulator cheat flags."""
+        self._step_count += 1
+        self._fn_step_torque(tau_arm, float(gripper_half_m))
+
+
+def describe_image_world_axes(rgbd: SanitizedRGBDFrame) -> dict[str, str]:
+    """Derive human/VLM-readable image directions for world (+X, +Y, +Z) purely from ``cam_mat``.
+
+    MuJoCo camera axes: col 0 = +right (+u), col 1 = +up (-v), col 2 = backward (+out of screen).
+    Therefore image-right = ``cam_mat[:, 0]`` and image-down = ``-cam_mat[:, 1]``.
+    """
+    img_right = rgbd.cam_mat[:, 0]
+    img_down = -rgbd.cam_mat[:, 1]
+
+    def _dir_label(world_vec: np.ndarray) -> str:
+        r = float(np.dot(world_vec, img_right))
+        d = float(np.dot(world_vec, img_down))
+        parts: list[str] = []
+        if abs(d) >= 0.35:
+            parts.append("DOWN (+ymin->ymax)" if d > 0 else "UP (ymax->ymin)")
+        if abs(r) >= 0.35:
+            parts.append("RIGHT (+xmin->xmax)" if r > 0 else "LEFT (xmax->xmin)")
+        return " & ".join(parts) if parts else "OUT-OF-PLANE"
+
+    return {
+        "+X": _dir_label(np.array([1.0, 0.0, 0.0])),
+        "-X": _dir_label(np.array([-1.0, 0.0, 0.0])),
+        "+Y": _dir_label(np.array([0.0, 1.0, 0.0])),
+        "-Y": _dir_label(np.array([0.0, -1.0, 0.0])),
+        "+Z": "UP (out of table)",
+        "-Z": "DOWN (toward table)",
+    }

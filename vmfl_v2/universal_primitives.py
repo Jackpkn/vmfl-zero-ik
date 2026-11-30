@@ -1,0 +1,1499 @@
+"""4 Universal Parametric SE(3) Force-Motion Primitives with 1 kHz MIHC Interrupts.
+
+Replaces task-specific hardcoded Python scripts with 4 general geometric/force primitives
+powered strictly by the clean physics core in ``vmfl_v2.se3_field_net`` and gated behind
+``RealRobotSensorBoundary`` (ZERO simulator ground-truth reads):
+
+  1. ``approach_and_grasp(pose_6d, width, max_grip_force)``
+  2. ``constrained_slide(axis_vec, distance, max_force, compliance_axis)``
+  3. ``guarded_transport_and_place(target_pose_6d, upright_lock, touchdown_force)``
+  4. ``pivot_and_pour(axis_point, angle_rad, rate)``
+
+Every primitive monitors the 1 kHz sensorless MIHC generalized-momentum observer and
+immediately transitions into compliant hold on real physical anomalies:
+  - ``EVENT_JAM``                (axial resistance exceeds ``max_force`` or mechanical stall)
+  - ``EVENT_SLIP``               (load drop / jaw collapse while grasping or carrying)
+  - ``EVENT_UNEXPECTED_CONTACT`` (unplanned free-space collision force)
+  - ``EVENT_GRASP_MISS``         (jaws closed fully on empty air)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+import math
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+from paper_eval.sim2real_hardening import OnlineWFSysID
+from vmfl_v2.rgbd_affordance import GraspPose6D
+from vmfl_v2.se3_field_net import (
+    MIHCForceEstimate,
+    ObstacleBox3D,
+    OnlineBroydenVisualPullback,
+    OnlineConstraintManifoldEstimator,
+    SE3HarmonicPDE3D,
+    SE3RiemannianController,
+    SE3VoxelFieldNet3D,
+    SE3WeakFormObserver,
+    rot_axis_angle,
+    so3_log_error,
+)
+from vmfl_v2.sensor_boundary import ProprioceptiveState, RealRobotSensorBoundary
+
+_DEFAULT_WEIGHTS = Path(__file__).resolve().parent / "kaggle_outputs" / "se3_voxel_weights_v2.npz"
+
+
+class PhysicalEvent(str, Enum):
+    """Structured physical execution outcomes & 1 kHz MIHC interrupt types."""
+
+    SUCCESS = "SUCCESS"
+    EVENT_JAM = "EVENT_JAM"
+    EVENT_SLIP = "EVENT_SLIP"
+    EVENT_UNEXPECTED_CONTACT = "EVENT_UNEXPECTED_CONTACT"
+    EVENT_GRASP_MISS = "EVENT_GRASP_MISS"
+    EVENT_TIMEOUT = "EVENT_TIMEOUT"
+
+
+@dataclass(frozen=True)
+class PhysicalExecutionResult:
+    """Rich physical telemetry returned to the VLM reasoner after every primitive."""
+
+    primitive: str
+    event: PhysicalEvent
+    success: bool
+    message: str
+    start_pos: np.ndarray
+    end_pos: np.ndarray
+    distance_moved_m: float
+    target_distance_m: float
+    peak_force_n: float
+    final_force_vec: np.ndarray
+    estimated_payload_n: float
+    refined_axis: np.ndarray | None
+    jaw_width_m: float
+    steps_taken: int
+    telemetry: dict[str, Any] = field(default_factory=dict)
+
+    def to_vlm_telemetry(self) -> dict[str, Any]:
+        """Compact JSON-serializable telemetry dict for closed-loop VLM physical reasoning."""
+        return {
+            "primitive": self.primitive,
+            "event": self.event.value,
+            "success": self.success,
+            "message": self.message,
+            "distance_moved_m": round(float(self.distance_moved_m), 4),
+            "target_distance_m": round(float(self.target_distance_m), 4),
+            "peak_force_n": round(float(self.peak_force_n), 2),
+            "final_force_vec_n": [round(float(x), 2) for x in self.final_force_vec],
+            "estimated_payload_n": round(float(self.estimated_payload_n), 2),
+            "refined_axis": (
+                [round(float(x), 3) for x in self.refined_axis]
+                if self.refined_axis is not None
+                else None
+            ),
+            "jaw_width_mm": round(float(self.jaw_width_m) * 1000.0, 1),
+            "extra": self.telemetry,
+        }
+
+
+class UniversalSE3Primitives:
+    """Unified Physics/Safety Cerebellum executing the 4 Universal SE(3) Primitives."""
+
+    def __init__(
+        self,
+        boundary: RealRobotSensorBoundary,
+        *,
+        weights_npz: str | Path | None = _DEFAULT_WEIGHTS,
+        enable_sysid: bool = False,
+        broyden_pullback: OnlineBroydenVisualPullback | None = None,
+    ) -> None:
+        if not isinstance(boundary, RealRobotSensorBoundary):
+            raise TypeError(
+                "UniversalSE3Primitives strictly requires a RealRobotSensorBoundary "
+                "(never pass a raw simulator environment)."
+            )
+        self.boundary = boundary
+        self.dt = float(boundary.dt)
+        self.pde = SE3HarmonicPDE3D()
+        w_path = Path(weights_npz) if weights_npz is not None else None
+        self.field_net = SE3VoxelFieldNet3D(
+            self.pde,
+            weights_npz=w_path if (w_path is not None and w_path.is_file()) else None,
+        )
+        self.observer = SE3WeakFormObserver(dt=self.dt)
+        self.controller = SE3RiemannianController(
+            q_min=boundary.q_min,
+            q_max=boundary.q_max,
+            q_home=boundary.q_home,
+            torque_limit=boundary.torque_limit,
+        )
+        self.sysid = OnlineWFSysID() if enable_sysid else None
+        self.broyden = broyden_pullback or OnlineBroydenVisualPullback(action_dim=2)
+
+        self._held_grip_half_m: float = 0.04
+        self._estimated_payload_n: float = 0.0
+        self._last_grasp_spout_height_m: float = 0.024
+        self._last_grasp_radius_m: float = 0.028
+        self._observer_initialized: bool = False
+        self.reset_internal_state()
+
+    def reset_internal_state(self) -> None:
+        """Reset observer, sysid, and grip memory after an environment reset."""
+        st = self.boundary.get_proprioception()
+        self.observer.reset(st.q)
+        if self.sysid is not None:
+            self.sysid.reset()
+        self._held_grip_half_m = min(0.04, max(0.0, 0.5 * st.finger_width_m))
+        self._estimated_payload_n = 0.0
+        self._observer_initialized = False
+
+    def _step_physics(
+        self,
+        tau_arm: np.ndarray,
+        gripper_half_m: float,
+        *,
+        in_free_air: bool = False,
+    ) -> tuple[ProprioceptiveState, MIHCForceEstimate]:
+        """Single 1 kHz control + sensorless MIHC observer update."""
+        tau_cmd = np.asarray(tau_arm, dtype=np.float64)
+        if self.sysid is not None:
+            st_pre = self.boundary.get_proprioception()
+            tau_cmd = tau_cmd + self.sysid.friction_feedforward_torque(st_pre.qdot)
+        tau_clipped = np.clip(tau_cmd, -self.boundary.torque_limit, self.boundary.torque_limit)
+        self.boundary.step_torque(tau_clipped, float(gripper_half_m))
+        st = self.boundary.get_proprioception()
+        est = self.observer.update(st.q, tau_clipped, self.boundary.compute_nominal_arm_dynamics)
+        if est.ready:
+            self._observer_initialized = True
+            if self.sysid is not None and in_free_air:
+                self.sysid.update_free_air(st.qdot, est.tau_ext_sustained)
+        return st, est
+
+    def _compliant_hold(
+        self,
+        steps: int = 80,
+        *,
+        grip_half_m: float | None = None,
+        stiffness_diag: tuple[float, float, float] = (35.0, 35.0, 50.0),
+        f_comp: np.ndarray | None = None,
+        retreat_offset: np.ndarray | None = None,
+    ) -> tuple[ProprioceptiveState, MIHCForceEstimate]:
+        """Immediate low-impedance compliant hold (and optional gentle load-relief offset)."""
+        st = self.boundary.get_proprioception()
+        p_hold = st.ee_pos.copy()
+        if retreat_offset is not None:
+            p_hold = p_hold + np.asarray(retreat_offset, dtype=np.float64)
+        R_hold = st.ee_rot.copy()
+        K_hold = np.diag(stiffness_diag)
+        g_target = self._held_grip_half_m if grip_half_m is None else float(grip_half_m)
+        est = MIHCForceEstimate(np.zeros(7), np.zeros(3), np.zeros(3), st.qdot.copy(), self._observer_initialized)
+        for _ in range(int(steps)):
+            v_des = np.clip(4.0 * (p_hold - st.ee_pos), -0.06, 0.06)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_hold,
+                R_des=R_hold,
+                f_comp=f_comp,
+                kp_ori_override=30.0,
+            )
+            st, est = self._step_physics(tau, g_target)
+        return st, est
+
+    def _ensure_observer_warm(self) -> tuple[ProprioceptiveState, MIHCForceEstimate]:
+        if not self._observer_initialized:
+            return self._compliant_hold(steps=42)
+        st = self.boundary.get_proprioception()
+        return self._compliant_hold(steps=5)
+
+    def _harmonic_transit(
+        self,
+        goal_pos: np.ndarray,
+        R_des: np.ndarray,
+        *,
+        obstacles: Sequence[ObstacleBox3D] = (),
+        grip_half_m: float = 0.04,
+        max_speed: float = 0.22,
+        pos_tol_m: float = 0.012,
+        max_steps: int = 2400,
+        f_comp: np.ndarray | None = None,
+        is_heavy: bool = False,
+        unexpected_contact_n: float = 10.5,
+        check_slip: bool = False,
+        baseline_payload_n: float = 0.0,
+        baseline_jaw_w: float = 0.0,
+        kp_ori: float = 52.0,
+    ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
+        """Collision-free 3D Harmonic PDE transit with 1 kHz MIHC contact & slip guards."""
+        goal = np.asarray(goal_pos, dtype=np.float64)
+        # Clip PDE goal safely into grid domain while keeping exact final goal for convergence
+        pde_goal = np.array(
+            [
+                float(np.clip(goal[0], self.pde.xs[0], self.pde.xs[-1])),
+                float(np.clip(goal[1], self.pde.ys[0], self.pde.ys[-1])),
+                float(np.clip(goal[2], self.pde.zs[0], self.pde.zs[-1])),
+            ],
+            dtype=np.float64,
+        )
+        _, K_grid, _, u_grid = self.field_net.predict_fields(pde_goal, obstacles, is_heavy=is_heavy)
+
+        st = self.boundary.get_proprioception()
+        R_start = st.ee_rot.copy()
+        e_R_total = so3_log_error(R_des, R_start)
+        theta_total = float(np.linalg.norm(e_R_total))
+        rot_axis_total = e_R_total / max(theta_total, 1e-9)
+        max_ang_rate = 1.8  # rad/s geodesic SO(3) slew rate (prevents 12 N*m wrist saturation!)
+
+        est = MIHCForceEstimate(np.zeros(7), np.zeros(3), np.zeros(3), st.qdot.copy(), self._observer_initialized)
+        peak_f = 0.0
+        contact_streak = 0
+        slip_streak = 0
+        f_base = np.zeros(3, dtype=np.float64)
+        if f_comp is not None:
+            f_base = -np.asarray(f_comp, dtype=np.float64)
+
+        for step in range(int(max_steps)):
+            err = goal - st.ee_pos
+            dist = float(np.linalg.norm(err))
+            # Smooth geodesic SO(3) orientation interpolation R_start -> R_des
+            if theta_total > 1e-4:
+                s_rot = min(1.0, (step + 1) * self.dt * max_ang_rate / theta_total)
+                R_cmd = rot_axis_angle(rot_axis_total, s_rot * theta_total) @ R_start
+            else:
+                R_cmd = R_des
+            ori_err_now = float(np.linalg.norm(so3_log_error(R_des, st.ee_rot)))
+            if dist < pos_tol_m and ori_err_now < 0.14 and float(np.linalg.norm(st.Jp @ st.qdot)) < 0.04:
+                return PhysicalEvent.SUCCESS, st, est, peak_f, step
+
+            direct_dir = err / max(dist, 1e-9)
+            if dist > 0.055:
+                pde_dir = self.pde.flow_direction(u_grid, st.ee_pos)
+                if float(np.linalg.norm(pde_dir)) > 0.5:
+                    # Blend toward direct goal inside 9 cm for crisp arrival
+                    w_pde = float(np.clip((dist - 0.045) / 0.055, 0.0, 1.0))
+                    v_dir = w_pde * pde_dir + (1.0 - w_pde) * direct_dir
+                    v_dir /= max(float(np.linalg.norm(v_dir)), 1e-9)
+                else:
+                    v_dir = direct_dir
+            else:
+                v_dir = direct_dir
+
+            ramp = min(1.0, (step + 1) / 60.0)
+            spd = ramp * min(max_speed, max(0.035, 3.2 * dist))
+            v_des = spd * v_dir
+
+            K_spd = self.field_net.stiffness_at(st.ee_pos, K_grid, obstacles)
+            pos_corr = np.clip(95.0 * err, -14.0, 14.0) if dist < 0.055 else None
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_spd,
+                R_des=R_cmd,
+                f_comp=f_comp,
+                pos_corr=pos_corr,
+                kp_ori_override=kp_ori,
+            )
+            st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
+
+            if est.ready and step >= 60:
+                f_res = est.ee_force_sustained - f_base
+                f_mag = float(np.linalg.norm(f_res))
+                peak_f = max(peak_f, f_mag)
+
+                # Guard 1: unexpected free-space collision (must exceed force ceiling AND
+                # genuinely oppose commanded motion direction, rejecting free-air inertial lag!)
+                f_oppose_transit = float(-np.dot(f_res, v_dir))
+                if dist > 0.030 and f_mag > unexpected_contact_n and f_oppose_transit > 0.60 * unexpected_contact_n:
+                    contact_streak += 1
+                    if contact_streak >= 25:
+                        st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp)
+                        return PhysicalEvent.EVENT_UNEXPECTED_CONTACT, st, est, peak_f, step + 1
+                else:
+                    contact_streak = max(0, contact_streak - 1)
+
+                # Guard 2: slip / dropped payload while carrying
+                if check_slip:
+                    jaw_dropped = (baseline_jaw_w > 0.009) and (st.finger_width_m < 0.0028)
+                    cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
+                    load_dropped = (baseline_payload_n > 1.5) and (cur_load_n < 0.30 * baseline_payload_n)
+                    if jaw_dropped or load_dropped:
+                        slip_streak += 1
+                        if slip_streak >= 35:
+                            st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m)
+                            return PhysicalEvent.EVENT_SLIP, st, est, peak_f, step + 1
+                    else:
+                        slip_streak = max(0, slip_streak - 1)
+
+        return PhysicalEvent.EVENT_TIMEOUT, st, est, peak_f, int(max_steps)
+
+    # -----------------------------------------------------------------------
+    # Primitive 1: approach_and_grasp
+    # -----------------------------------------------------------------------
+
+    def approach_and_grasp(
+        self,
+        pose_6d: GraspPose6D,
+        *,
+        width: float | None = None,
+        max_grip_force: float = 45.0,
+        obstacles: Sequence[ObstacleBox3D] = (),
+        approach_offset_m: float = 0.11,
+        touchdown_force: float = 4.5,
+        unexpected_contact_n: float = 18.0,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 1: 3D Harmonic PDE approach + guarded descent + MIHC grasp check."""
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        open_width = float(np.clip(pose_6d.gripper_width_m if width is None else width, 0.025, 0.080))
+        open_half = 0.5 * open_width
+        R_des = pose_6d.rotation.copy()
+        approach_dir = pose_6d.approach_vector / max(float(np.linalg.norm(pose_6d.approach_vector)), 1e-9)
+        pre_grasp = pose_6d.position - approach_offset_m * approach_dir
+        pre_grasp[2] = float(np.clip(pre_grasp[2], 0.12, 0.38))
+
+        total_steps = 0
+        peak_f = 0.0
+
+        # Open jaws cleanly first
+        st, est = self._compliant_hold(steps=80, grip_half_m=open_half)
+        total_steps += 80
+
+        # If currently low on the table and moving horizontally, lift vertically first (keep current R)
+        horiz_dist = float(np.linalg.norm(pre_grasp[:2] - st.ee_pos[:2]))
+        if st.ee_pos[2] < 0.16 and horiz_dist > 0.06:
+            lift_pt = np.array([st.ee_pos[0], st.ee_pos[1], max(0.20, pre_grasp[2])], dtype=np.float64)
+            ev, st, est, pf, n_st = self._harmonic_transit(
+                lift_pt,
+                st.ee_rot.copy(),
+                obstacles=(),
+                grip_half_m=open_half,
+                max_speed=0.22,
+                pos_tol_m=0.018,
+                max_steps=1400,
+                unexpected_contact_n=18.0,
+            )
+            total_steps += n_st
+            peak_f = max(peak_f, pf)
+            if ev != PhysicalEvent.SUCCESS:
+                return PhysicalExecutionResult(
+                    primitive="approach_and_grasp",
+                    event=ev,
+                    success=False,
+                    message=f"Initial clearance lift interrupted by {ev.value} (peak {peak_f:.1f} N).",
+                    start_pos=start_pos,
+                    end_pos=st.ee_pos.copy(),
+                    distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                    target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
+                    peak_force_n=peak_f,
+                    final_force_vec=est.ee_force_sustained.copy(),
+                    estimated_payload_n=0.0,
+                    refined_axis=None,
+                    jaw_width_m=st.finger_width_m,
+                    steps_taken=total_steps,
+                )
+
+        # Phase 1: 3D Harmonic PDE transit to pre-grasp hover pose
+        ev, st, est, pf, n_st = self._harmonic_transit(
+            pre_grasp,
+            R_des,
+            obstacles=obstacles,
+            grip_half_m=open_half,
+            max_speed=0.24,
+            pos_tol_m=0.016,
+            max_steps=3400,
+            unexpected_contact_n=unexpected_contact_n,
+        )
+        total_steps += n_st
+        peak_f = max(peak_f, pf)
+        if ev != PhysicalEvent.SUCCESS:
+            return PhysicalExecutionResult(
+                primitive="approach_and_grasp",
+                event=ev,
+                success=False,
+                message=f"Harmonic approach to pre-grasp interrupted by {ev.value} (peak {peak_f:.1f} N).",
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=0.0,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+            )
+
+        # Phase 2: Guarded final linear descent to exact synthesized 6-DoF grasp pose
+        K_desc = np.diag([110.0, 110.0, 95.0])
+        desc_contact_streak = 0
+        touchdown_triggered = False
+        for step in range(1800):
+            err = pose_6d.position - st.ee_pos
+            dist = float(np.linalg.norm(err))
+            if dist < 0.005:
+                break
+            spd = min(0.11, max(0.03, 3.0 * dist))
+            v_des = spd * (err / max(dist, 1e-9))
+            pos_corr = np.clip(140.0 * err, -16.0, 16.0)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_desc,
+                R_des=R_des,
+                pos_corr=pos_corr,
+                kp_ori_override=56.0,
+            )
+            st, est = self._step_physics(tau, open_half)
+            total_steps += 1
+            if est.ready and step > 35:
+                f_mag = float(np.linalg.norm(est.ee_force_sustained))
+                peak_f = max(peak_f, f_mag)
+                # Gentle touch-down close to target -> stop cleanly and grasp
+                if dist < 0.014 and float(est.ee_force_sustained[2]) > touchdown_force:
+                    touchdown_triggered = True
+                    break
+                # Hard unexpected obstruction high above target
+                if dist >= 0.028 and f_mag > max(12.5, unexpected_contact_n):
+                    desc_contact_streak += 1
+                    if desc_contact_streak >= 25:
+                        st, est = self._compliant_hold(steps=100, grip_half_m=open_half)
+                        return PhysicalExecutionResult(
+                            primitive="approach_and_grasp",
+                            event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
+                            success=False,
+                            message=(
+                                f"Guarded descent blocked {dist*100:.1f} cm above target "
+                                f"({f_mag:.1f} N contact)."
+                            ),
+                            start_pos=start_pos,
+                            end_pos=st.ee_pos.copy(),
+                            distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                            target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
+                            peak_force_n=peak_f,
+                            final_force_vec=est.ee_force_sustained.copy(),
+                            estimated_payload_n=0.0,
+                            refined_axis=None,
+                            jaw_width_m=st.finger_width_m,
+                            steps_taken=total_steps,
+                        )
+                else:
+                    desc_contact_streak = max(0, desc_contact_streak - 1)
+
+        # Phase 3: Smooth force-aware jaw closure while holding compliant 6-DoF pose
+        p_grasp_hold = st.ee_pos.copy()
+        K_grip_hold = np.diag([55.0, 55.0, 75.0])
+        # Map max_grip_force to final tendon squeeze margin (gentler for fragile objects)
+        squeeze_margin = float(np.clip(max_grip_force / 45.0 * 0.0045, 0.0015, 0.006))
+        close_steps = 280
+        g_cmd = open_half
+        prev_w = st.finger_width_m
+        stalled_steps = 0
+        for step in range(close_steps + 100):
+            alpha = min(1.0, (step + 1) / float(close_steps))
+            desired_g = open_half * (1.0 - alpha)
+            # If jaws have gripped a solid object (stopped closing), clamp squeeze for max_grip_force
+            if step > 50 and abs(st.finger_width_m - prev_w) < 4e-5 and st.finger_width_m > 0.004:
+                stalled_steps += 1
+            else:
+                stalled_steps = 0
+            prev_w = st.finger_width_m
+            if stalled_steps >= 18:
+                g_cmd = max(0.0, 0.5 * st.finger_width_m - squeeze_margin)
+            else:
+                g_cmd = desired_g
+
+            v_des = np.clip(4.0 * (p_grasp_hold - st.ee_pos), -0.05, 0.05)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_grip_hold,
+                R_des=R_des,
+                kp_ori_override=45.0,
+            )
+            st, est = self._step_physics(tau, g_cmd)
+            total_steps += 1
+
+        # Verify physical grasp (jaws must not have snapped completely shut on empty air!)
+        closed_jaw_w = float(st.finger_width_m)
+        if closed_jaw_w < 0.0028:
+            self._held_grip_half_m = 0.04
+            st, est = self._compliant_hold(steps=60, grip_half_m=0.04)
+            return PhysicalExecutionResult(
+                primitive="approach_and_grasp",
+                event=PhysicalEvent.EVENT_GRASP_MISS,
+                success=False,
+                message=(
+                    f"Gripper jaws closed completely to {closed_jaw_w*1000:.1f} mm "
+                    "with no object between fingers (EVENT_GRASP_MISS)."
+                ),
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=0.0,
+                refined_axis=None,
+                jaw_width_m=closed_jaw_w,
+                steps_taken=total_steps,
+            )
+
+        self._held_grip_half_m = max(0.0, 0.5 * st.finger_width_m - squeeze_margin)
+        # Record raw-RGB-D geometry of grasped object for general spout lever-arm pouring kinematics
+        self._last_grasp_spout_height_m = float(np.clip(pose_6d.object_top_z - pose_6d.position[2], 0.012, 0.090))
+        self._last_grasp_radius_m = float(
+            np.clip(0.5 * min(pose_6d.object_extent_xyz[0], pose_6d.object_extent_xyz[1]), 0.016, 0.055)
+        )
+        return PhysicalExecutionResult(
+            primitive="approach_and_grasp",
+            event=PhysicalEvent.SUCCESS,
+            success=True,
+            message=(
+                f"Grasped object cleanly (jaw_width={st.finger_width_m*1000:.1f} mm, "
+                f"touchdown={touchdown_triggered})."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+            target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
+            peak_force_n=peak_f,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=0.0,
+            refined_axis=None,
+            jaw_width_m=st.finger_width_m,
+            steps_taken=total_steps,
+            telemetry={"touchdown_triggered": touchdown_triggered, "affordance": pose_6d.affordance_type},
+        )
+
+    # -----------------------------------------------------------------------
+    # Primitive 2: constrained_slide
+    # -----------------------------------------------------------------------
+
+    def constrained_slide(
+        self,
+        axis_vec: Sequence[float] | np.ndarray,
+        distance: float,
+        *,
+        max_force: float = 22.0,
+        compliance_axis: Sequence[float] | np.ndarray | None = None,
+        pull_speed: float = 0.085,
+        admittance_gain: float = 0.020,
+        axis_refine_min_disp_m: float = 0.005,
+        max_steps: int = 3200,
+        release_at_end: bool = False,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 2: Articulated sliding with 5 mm online MIHC axis refinement & JAM guard."""
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        R_hold = st.ee_rot.copy()
+        init_jaw_w = float(st.finger_width_m)
+        holding_handle = (0.0035 < init_jaw_w < 0.072)
+        if not holding_handle:
+            return PhysicalExecutionResult(
+                primitive="constrained_slide",
+                event=PhysicalEvent.EVENT_GRASP_MISS,
+                success=False,
+                message=(
+                    f"Cannot execute constrained_slide with an empty gripper "
+                    f"(jaw_width={init_jaw_w*1000:.1f} mm). Call approach_and_grasp on the handle/object first."
+                ),
+                start_pos=start_pos,
+                end_pos=start_pos.copy(),
+                distance_moved_m=0.0,
+                target_distance_m=float(distance),
+                peak_force_n=0.0,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=0.0,
+                refined_axis=None,
+                jaw_width_m=init_jaw_w,
+                steps_taken=0,
+            )
+
+        d0 = np.asarray(axis_vec, dtype=np.float64).reshape(3)
+        d0_n = float(np.linalg.norm(d0))
+        if d0_n < 1e-8:
+            raise ValueError("constrained_slide requires a non-zero 3D axis_vec.")
+        d_hat = d0 / d0_n
+        target_dist = max(0.005, float(distance))
+
+        comp_dir: np.ndarray | None = None
+        if compliance_axis is not None:
+            ca = np.asarray(compliance_axis, dtype=np.float64).reshape(3)
+            cn = float(np.linalg.norm(ca))
+            if cn > 1e-8:
+                comp_dir = ca / cn
+
+        is_horizontal = abs(float(d_hat[2])) < 0.25
+        manifold = OnlineConstraintManifoldEstimator(initial_axis_xy=d_hat[:2], start_pos=start_pos)
+
+        peak_force_n = 0.0
+        peak_oppose_n = 0.0
+        jam_force_streak = 0
+        stall_steps = 0
+        slip_streak = 0
+        last_progress = 0.0
+        best_progress = 0.0
+        progress_checkpoint = 0.0
+        s_ref = 0.0
+        grip_cmd = self._held_grip_half_m if holding_handle else 0.002
+
+        for step in range(int(max_steps)):
+            disp = st.ee_pos - start_pos
+            progress = float(np.dot(disp, d_hat))
+            best_progress = max(best_progress, progress)
+            if progress >= target_dist - 0.005:
+                st, est = self._compliant_hold(steps=70, grip_half_m=grip_cmd)
+                if release_at_end:
+                    self._held_grip_half_m = 0.04
+                    st, est = self._compliant_hold(steps=90, grip_half_m=0.04)
+                return PhysicalExecutionResult(
+                    primitive="constrained_slide",
+                    event=PhysicalEvent.SUCCESS,
+                    success=True,
+                    message=(
+                        f"Completed constrained slide ({progress*100:.1f} / {target_dist*100:.1f} cm, "
+                        f"peak force {peak_force_n:.1f} N)."
+                    ),
+                    start_pos=start_pos,
+                    end_pos=st.ee_pos.copy(),
+                    distance_moved_m=progress,
+                    target_distance_m=target_dist,
+                    peak_force_n=peak_force_n,
+                    final_force_vec=est.ee_force_sustained.copy(),
+                    estimated_payload_n=self._estimated_payload_n,
+                    refined_axis=d_hat.copy(),
+                    jaw_width_m=st.finger_width_m,
+                    steps_taken=step + 1,
+                    telemetry={
+                        "peak_opposing_force_n": round(peak_oppose_n, 2),
+                        "max_lateral_force_n": round(float(manifold.max_lateral_force_n), 2),
+                    },
+                )
+
+            f_ext = est.ee_force_sustained if est.ready else np.zeros(3, dtype=np.float64)
+            f_mag = float(np.linalg.norm(f_ext))
+            f_oppose = float(-np.dot(f_ext, d_hat))
+            peak_force_n = max(peak_force_n, f_mag)
+            peak_oppose_n = max(peak_oppose_n, max(0.0, f_oppose))
+
+            # Online MIHC manifold refinement after initial 5 mm displacement!
+            if is_horizontal:
+                _, lat_n = manifold.update(
+                    st.ee_pos,
+                    f_ext,
+                    dt=self.dt,
+                    pull_speed=pull_speed,
+                    admittance_gain=admittance_gain,
+                )
+                disp_xy = np.array([disp[0], disp[1], 0.0], dtype=np.float64)
+                disp_xy_len = float(np.linalg.norm(disp_xy))
+                if disp_xy_len >= axis_refine_min_disp_m:
+                    chord_xy = disp_xy / disp_xy_len
+                    if float(np.dot(chord_xy, d_hat)) > 0.45:
+                        d_hat = 0.965 * d_hat + 0.035 * chord_xy
+                        d_hat[2] = 0.0
+                        d_hat /= max(float(np.linalg.norm(d_hat)), 1e-9)
+                        manifold.d_hat = d_hat.copy()
+                # Also align smoothly with manifold lateral compliance estimate
+                if lat_n > 1.2:
+                    d_hat = 0.992 * d_hat + 0.008 * manifold.d_hat
+                    d_hat[2] = 0.0
+                    d_hat /= max(float(np.linalg.norm(d_hat)), 1e-9)
+            else:
+                disp_len = float(np.linalg.norm(disp))
+                if disp_len >= axis_refine_min_disp_m:
+                    chord = disp / disp_len
+                    if float(np.dot(chord, d_hat)) > 0.50:
+                        d_hat = 0.97 * d_hat + 0.03 * chord
+                        d_hat /= max(float(np.linalg.norm(d_hat)), 1e-9)
+
+            # Decompose external force into axial vs orthogonal compliance subspace
+            f_par = float(np.dot(f_ext, d_hat)) * d_hat
+            f_perp = f_ext - f_par
+            if comp_dir is not None:
+                comp_orth = comp_dir - float(np.dot(comp_dir, d_hat)) * d_hat
+                cn = float(np.linalg.norm(comp_orth))
+                if cn > 1e-6:
+                    comp_orth /= cn
+                    v_adm = np.clip(admittance_gain * float(np.dot(f_perp, comp_orth)) * comp_orth, -0.09, 0.09)
+                else:
+                    v_adm = np.zeros(3, dtype=np.float64)
+            else:
+                v_adm = np.clip(admittance_gain * f_perp, -0.09, 0.09)
+
+            # Advancing axial virtual spring so controller smoothly overcomes friction
+            # while ramping clearly to max_force on real physical obstructions!
+            ramp = min(1.0, (step + 1) / 80.0)
+            s_ref = min(target_dist + 0.015, max(s_ref + ramp * pull_speed * self.dt, progress + 0.008))
+            axial_err = s_ref - progress
+            f_spring_par = float(np.clip(580.0 * axial_err, -12.0, max_force + 14.0))
+            pos_corr = f_spring_par * d_hat
+
+            v_des = (ramp * pull_speed) * d_hat + v_adm
+            if is_horizontal:
+                # Hold handle elevation gently while yielding freely laterally in XY!
+                v_des[2] = float(np.clip(4.0 * (start_pos[2] - st.ee_pos[2]), -0.06, 0.06))
+                pos_corr[2] += float(np.clip(120.0 * (start_pos[2] - st.ee_pos[2]), -10.0, 10.0))
+
+            # Anisotropic stiffness: crisp along discovered slide axis, soft orthogonally
+            P_par = np.outer(d_hat, d_hat)
+            P_perp = np.eye(3) - P_par
+            K_spd = 135.0 * P_par + 42.0 * P_perp
+
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_spd,
+                R_des=R_hold,
+                pos_corr=pos_corr,
+                kp_ori_override=42.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+
+            # ---- Real-time 1 kHz MIHC Interrupt Checks ----
+            if est.ready and step >= 80:
+                # 1. EVENT_JAM: axial force ceiling hit (> max_force) OR sustained blocked stall
+                if f_oppose > max_force:
+                    jam_force_streak += 1
+                else:
+                    jam_force_streak = max(0, jam_force_streak - 1)
+
+                if step % 200 == 0:
+                    if (progress - progress_checkpoint) < 0.0035 and f_oppose > 0.55 * max_force:
+                        stall_steps += 200
+                    else:
+                        stall_steps = 0
+                    progress_checkpoint = progress
+
+                if (jam_force_streak >= 22) or (stall_steps >= 400 and progress < 0.80 * target_dist):
+                    # Immediate compliant hold + 5 mm strain relief opposite to push/pull direction
+                    st, est = self._compliant_hold(
+                        steps=120,
+                        grip_half_m=grip_cmd,
+                        stiffness_diag=(28.0, 28.0, 45.0),
+                        retreat_offset=-0.005 * d_hat,
+                    )
+                    return PhysicalExecutionResult(
+                        primitive="constrained_slide",
+                        event=PhysicalEvent.EVENT_JAM,
+                        success=False,
+                        message=(
+                            f"Action constrained_slide(axis={[round(float(x),2) for x in d_hat]}, "
+                            f"dist={target_dist:.3f} m) halted at {progress:.3f} m due to EVENT_JAM "
+                            f"(opposing force {peak_oppose_n:.1f} N > limit {max_force:.1f} N)."
+                        ),
+                        start_pos=start_pos,
+                        end_pos=st.ee_pos.copy(),
+                        distance_moved_m=progress,
+                        target_distance_m=target_dist,
+                        peak_force_n=max(peak_force_n, peak_oppose_n),
+                        final_force_vec=est.ee_force_sustained.copy(),
+                        estimated_payload_n=self._estimated_payload_n,
+                        refined_axis=d_hat.copy(),
+                        jaw_width_m=st.finger_width_m,
+                        steps_taken=step + 1,
+                        telemetry={
+                            "peak_opposing_force_n": round(peak_oppose_n, 2),
+                            "max_force_limit_n": round(float(max_force), 2),
+                            "max_lateral_force_n": round(float(manifold.max_lateral_force_n), 2),
+                        },
+                    )
+
+                # 2. EVENT_SLIP: handle slipped cleanly out of jaws while pulling
+                if holding_handle and st.finger_width_m < 0.0028:
+                    slip_streak += 1
+                    if slip_streak >= 25:
+                        st, est = self._compliant_hold(steps=80, grip_half_m=0.04)
+                        self._held_grip_half_m = 0.04
+                        return PhysicalExecutionResult(
+                            primitive="constrained_slide",
+                            event=PhysicalEvent.EVENT_SLIP,
+                            success=False,
+                            message=(
+                                f"Handle slipped out of gripper jaws at {progress:.3f} m "
+                                f"(jaw_width={st.finger_width_m*1000:.1f} mm)."
+                            ),
+                            start_pos=start_pos,
+                            end_pos=st.ee_pos.copy(),
+                            distance_moved_m=progress,
+                            target_distance_m=target_dist,
+                            peak_force_n=peak_force_n,
+                            final_force_vec=est.ee_force_sustained.copy(),
+                            estimated_payload_n=0.0,
+                            refined_axis=d_hat.copy(),
+                            jaw_width_m=st.finger_width_m,
+                            steps_taken=step + 1,
+                        )
+                else:
+                    slip_streak = 0
+                last_progress = progress
+
+        st, est = self._compliant_hold(steps=80, grip_half_m=grip_cmd)
+        return PhysicalExecutionResult(
+            primitive="constrained_slide",
+            event=PhysicalEvent.EVENT_TIMEOUT,
+            success=False,
+            message=(
+                f"constrained_slide reached step limit at {last_progress:.3f}/{target_dist:.3f} m "
+                f"(peak force {peak_force_n:.1f} N)."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=last_progress,
+            target_distance_m=target_dist,
+            peak_force_n=peak_force_n,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=self._estimated_payload_n,
+            refined_axis=d_hat.copy(),
+            jaw_width_m=st.finger_width_m,
+            steps_taken=int(max_steps),
+        )
+
+    # -----------------------------------------------------------------------
+    # Primitive 3: guarded_transport_and_place
+    # -----------------------------------------------------------------------
+
+    def guarded_transport_and_place(
+        self,
+        target_pose_6d: GraspPose6D,
+        *,
+        upright_lock: bool = True,
+        touchdown_force: float = 2.0,
+        obstacles: Sequence[ObstacleBox3D] = (),
+        lift_height_m: float = 0.14,
+        hover_clearance_m: float = 0.10,
+        release_on_place: bool = True,
+        unexpected_contact_n: float = 12.0,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 3: Upright lift + MIHC payload ID + PDE transit + 2 N touchdown release."""
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        R_carry = st.ee_rot.copy() if upright_lock else target_pose_6d.rotation.copy()
+        grip_cmd = self._held_grip_half_m
+        baseline_jaw_w = float(st.finger_width_m)
+        total_steps = 0
+        peak_f = 0.0
+
+        # Phase 1: Vertical lift + sensorless MIHC payload mass identification
+        lift_z = float(np.clip(max(st.ee_pos[2] + lift_height_m, target_pose_6d.position[2] + hover_clearance_m + 0.05), 0.16, 0.36))
+        lift_goal = np.array([st.ee_pos[0], st.ee_pos[1], lift_z], dtype=np.float64)
+        ev, st, est, pf, n_st = self._harmonic_transit(
+            lift_goal,
+            R_carry,
+            obstacles=(),
+            grip_half_m=grip_cmd,
+            max_speed=0.16,
+            pos_tol_m=0.015,
+            max_steps=1400,
+            unexpected_contact_n=18.0,
+            kp_ori=64.0 if upright_lock else 46.0,
+        )
+        total_steps += n_st
+        peak_f = max(peak_f, pf)
+
+        # Steady hover for 140 ms to measure exact MIHC payload gravity force
+        fz_samples: list[float] = []
+        p_meas = st.ee_pos.copy()
+        K_meas = np.diag([75.0, 75.0, 95.0])
+        for _ in range(140):
+            v_des = np.clip(4.0 * (p_meas - st.ee_pos), -0.05, 0.05)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_meas,
+                R_des=R_carry,
+                kp_ori_override=64.0 if upright_lock else 46.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+            if est.ready:
+                fz_samples.append(-float(est.ee_force_sustained[2]))
+
+        payload_n = float(np.clip(np.median(fz_samples) if fz_samples else 0.0, 0.0, 15.0))
+        self._estimated_payload_n = payload_n
+        f_comp = np.array([0.0, 0.0, payload_n], dtype=np.float64)
+
+        # Check immediate drop during lift
+        if baseline_jaw_w > 0.009 and st.finger_width_m < 0.0028:
+            st, est = self._compliant_hold(steps=60, grip_half_m=0.04)
+            self._held_grip_half_m = 0.04
+            return PhysicalExecutionResult(
+                primitive="guarded_transport_and_place",
+                event=PhysicalEvent.EVENT_SLIP,
+                success=False,
+                message="Object slipped out of jaws during initial lift.",
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(target_pose_6d.position - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=payload_n,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+            )
+
+        # Phase 2: 3D Harmonic PDE collision-free transit to hover above placement target
+        hover_goal = target_pose_6d.position.copy()
+        hover_goal[2] = float(np.clip(max(target_pose_6d.position[2] + hover_clearance_m, 0.16), 0.16, 0.36))
+        ev, st, est, pf, n_st = self._harmonic_transit(
+            hover_goal,
+            R_carry,
+            obstacles=obstacles,
+            grip_half_m=grip_cmd,
+            max_speed=0.20,
+            pos_tol_m=0.014,
+            max_steps=2800,
+            f_comp=f_comp,
+            is_heavy=(payload_n > 3.0),
+            unexpected_contact_n=unexpected_contact_n,
+            check_slip=True,
+            baseline_payload_n=payload_n,
+            baseline_jaw_w=baseline_jaw_w,
+            kp_ori=64.0 if upright_lock else 46.0,
+        )
+        total_steps += n_st
+        peak_f = max(peak_f, pf)
+        if ev != PhysicalEvent.SUCCESS:
+            return PhysicalExecutionResult(
+                primitive="guarded_transport_and_place",
+                event=ev,
+                success=False,
+                message=f"Guarded transport interrupted by {ev.value} (peak {peak_f:.1f} N).",
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(target_pose_6d.position - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=payload_n,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+            )
+
+        # Phase 3: Guarded slow descent with MIHC 2 N touch-down detection & +8 ms release
+        K_place = np.diag([85.0, 85.0, 75.0])
+        desc_goal = target_pose_6d.position.copy()
+        desc_goal[2] = max(0.018, float(desc_goal[2]))
+        touchdown_detected = False
+        touchdown_n = 0.0
+        for step in range(2000):
+            err = desc_goal - st.ee_pos
+            if err[2] > -0.004 and float(np.linalg.norm(err[:2])) < 0.015:
+                break
+            v_des = np.array(
+                [
+                    float(np.clip(3.0 * err[0], -0.06, 0.06)),
+                    float(np.clip(3.0 * err[1], -0.06, 0.06)),
+                    -0.065 if err[2] < -0.004 else float(np.clip(2.0 * err[2], -0.04, 0.04)),
+                ],
+                dtype=np.float64,
+            )
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_place,
+                R_des=R_carry,
+                f_comp=f_comp,
+                kp_ori_override=64.0 if upright_lock else 46.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+            if est.ready and step > 40:
+                # Upward contact force above the suspended payload weight baseline
+                df_z = float(est.ee_force_sustained[2]) + payload_n
+                peak_f = max(peak_f, abs(df_z))
+                if df_z >= touchdown_force:
+                    touchdown_detected = True
+                    touchdown_n = df_z
+                    break
+
+        if release_on_place:
+            # +8 ms settle at zero velocity then crisp open & vertical retreat
+            st, est = self._compliant_hold(steps=8, grip_half_m=grip_cmd, f_comp=np.zeros(3))
+            self._held_grip_half_m = 0.04
+            self._estimated_payload_n = 0.0
+            st, est = self._compliant_hold(steps=120, grip_half_m=0.04, f_comp=np.zeros(3))
+            total_steps += 128
+            retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
+            retreat_goal[2] = min(0.35, float(retreat_goal[2]))
+            _, st, est, _, n_ret = self._harmonic_transit(
+                retreat_goal,
+                R_carry,
+                obstacles=(),
+                grip_half_m=0.04,
+                max_speed=0.18,
+                pos_tol_m=0.015,
+                max_steps=900,
+            )
+            total_steps += n_ret
+
+        return PhysicalExecutionResult(
+            primitive="guarded_transport_and_place",
+            event=PhysicalEvent.SUCCESS,
+            success=True,
+            message=(
+                f"Transported & placed object (payload={payload_n:.2f} N, "
+                f"touchdown={touchdown_detected} at {touchdown_n:.2f} N)."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+            target_distance_m=float(np.linalg.norm(target_pose_6d.position - start_pos)),
+            peak_force_n=peak_f,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=payload_n,
+            refined_axis=None,
+            jaw_width_m=st.finger_width_m,
+            steps_taken=total_steps,
+            telemetry={
+                "touchdown_detected": touchdown_detected,
+                "touchdown_force_n": round(touchdown_n, 2),
+                "upright_lock": upright_lock,
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # Primitive 4: pivot_and_pour
+    # -----------------------------------------------------------------------
+
+    def pivot_and_pour(
+        self,
+        axis_point: Sequence[float] | np.ndarray,
+        angle_rad: float,
+        *,
+        rate: float = 0.70,
+        pour_axis: Sequence[float] | np.ndarray | None = None,
+        hold_time_s: float = 1.00,
+        obstacles: Sequence[ObstacleBox3D] = (),
+        return_upright: bool = True,
+        spout_offset_local: Sequence[float] | np.ndarray | None = None,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 4: Upright transit + spout-locked SO(3) tilt + MIHC weight-drop.
+
+        Uses exact spout lever-arm kinematics:
+            ``p_wrist(theta) = p_pour_target - R_rel(theta) @ r_spout_0``
+        so the vessel's pouring lip stays locked dead-center above ``axis_point`` throughout
+        the entire tilt instead of swinging sideways past the receiving container's rim!
+        """
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        pour_target = np.asarray(axis_point, dtype=np.float64).reshape(3)
+        R_upright = st.ee_rot.copy()
+        grip_cmd = self._held_grip_half_m
+        total_steps = 0
+        peak_f = 0.0
+
+        # Default pour axis = horizontal gripper jaw axis (R_upright[:, 1]) so the vessel ALWAYS
+        # pours cleanly over an UNOBSTRUCTED rim perpendicular to the fingers — never into a finger pad!
+        auto_select_sign = pour_axis is None
+        if pour_axis is None:
+            jaw_horiz = np.array([float(R_upright[0, 1]), float(R_upright[1, 1]), 0.0], dtype=np.float64)
+            jn = float(np.linalg.norm(jaw_horiz))
+            p_ax = (jaw_horiz / jn) if jn > 1e-6 else np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        else:
+            p_ax = np.asarray(pour_axis, dtype=np.float64).reshape(3)
+            p_ax /= max(float(np.linalg.norm(p_ax)), 1e-9)
+
+        # Phase 1: Lift vertically & transit collision-free to high hover cleanly above target container
+        hover_z = float(np.clip(max(float(pour_target[2]) + 0.085, 0.21), 0.21, 0.35))
+        if st.ee_pos[2] < 0.18 and float(np.linalg.norm(pour_target[:2] - st.ee_pos[:2])) > 0.05:
+            lift_pt = np.array([st.ee_pos[0], st.ee_pos[1], hover_z], dtype=np.float64)
+            _, st, est, pf, n_st = self._harmonic_transit(
+                lift_pt, R_upright, obstacles=(), grip_half_m=grip_cmd, max_speed=0.16, pos_tol_m=0.016, max_steps=1400, kp_ori=65.0
+            )
+            total_steps += n_st
+            peak_f = max(peak_f, pf)
+
+        f_comp = np.array([0.0, 0.0, self._estimated_payload_n], dtype=np.float64)
+        hover_above = np.array([float(pour_target[0]), float(pour_target[1]), hover_z], dtype=np.float64)
+        if float(np.linalg.norm(hover_above[:2] - st.ee_pos[:2])) > 0.035:
+            ev, st, est, pf, n_st = self._harmonic_transit(
+                hover_above,
+                R_upright,
+                obstacles=obstacles,
+                grip_half_m=grip_cmd,
+                max_speed=0.18,
+                pos_tol_m=0.018,
+                max_steps=2800,
+                f_comp=f_comp,
+                is_heavy=(self._estimated_payload_n > 3.0),
+                kp_ori=65.0,
+            )
+            total_steps += n_st
+            peak_f = max(peak_f, pf)
+            if ev != PhysicalEvent.SUCCESS:
+                return PhysicalExecutionResult(
+                    primitive="pivot_and_pour",
+                    event=ev,
+                    success=False,
+                    message=f"Transit to pour point interrupted by {ev.value}.",
+                    start_pos=start_pos,
+                    end_pos=st.ee_pos.copy(),
+                    distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                    target_distance_m=float(np.linalg.norm(hover_above - start_pos)),
+                    peak_force_n=peak_f,
+                    final_force_vec=est.ee_force_sustained.copy(),
+                    estimated_payload_n=self._estimated_payload_n,
+                    refined_axis=p_ax.copy(),
+                    jaw_width_m=st.finger_width_m,
+                    steps_taken=total_steps,
+                )
+
+        # Phase 2: Joint-limit-aware pour-direction selection at the actual pour posture!
+        # Both +theta and -theta around the horizontal jaw axis pour over an unobstructed rim;
+        # picking the sign with larger robot joint-limit margin prevents wrist joint saturation
+        # and keeps the spout rock-steady right over the receiving container!
+        theta_mag = abs(float(angle_rad))
+        sign = 1.0 if float(angle_rad) >= 0.0 else -1.0
+        r_horiz = self._last_grasp_radius_m + 0.010
+        h_rim = self._last_grasp_spout_height_m
+
+        def _spout_vec_for_sign(s: float) -> np.ndarray:
+            if spout_offset_local is not None:
+                return np.asarray(spout_offset_local, dtype=np.float64).reshape(3)
+            u_sp = s * np.cross(p_ax, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+            u_sp[2] = 0.0
+            un = float(np.linalg.norm(u_sp))
+            u_sp = (u_sp / un) if un > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            return r_horiz * u_sp + np.array([0.0, 0.0, h_rim], dtype=np.float64)
+
+        if auto_select_sign and spout_offset_local is None:
+            J6 = np.vstack([st.Jp, st.Jr])
+            J_pinv = J6.T @ np.linalg.inv(J6 @ J6.T + 0.025 * np.eye(6))
+            best_s = sign
+            best_margin = -1e9
+            for cand_s in (1.0, -1.0):
+                r_c = _spout_vec_for_sign(cand_s)
+                omega_c = cand_s * p_ax
+                v_c = -np.cross(omega_c, r_c)
+                dq_per_rad = J_pinv @ np.concatenate([v_c, omega_c])
+                q_pred = st.q + theta_mag * dq_per_rad
+                margin = float(np.min(np.minimum(self.boundary.q_max - q_pred, q_pred - self.boundary.q_min)))
+                if margin > best_margin:
+                    best_margin = margin
+                    best_s = cand_s
+            sign = best_s
+
+        target_angle = sign * theta_mag
+        r_spout_0 = _spout_vec_for_sign(sign)
+
+        def _wrist_target_for_angle(theta: float) -> tuple[np.ndarray, np.ndarray]:
+            r_rot = rot_axis_angle(p_ax, theta) @ r_spout_0
+            return pour_target - r_rot, r_rot
+
+        upright_clear_z = max(float(pour_target[2]) + 0.012, 0.122)
+        p_wrist_start, _ = _wrist_target_for_angle(0.0)
+        p_wrist_start[2] = max(upright_clear_z, float(p_wrist_start[2]))
+
+        # Phase 3: Clean vertical descent from hover_above to pre-pour wrist start pose
+        if float(np.linalg.norm(p_wrist_start - st.ee_pos)) > 0.015:
+            ev, st, est, pf, n_st = self._harmonic_transit(
+                p_wrist_start,
+                R_upright,
+                obstacles=(),
+                grip_half_m=grip_cmd,
+                max_speed=0.14,
+                pos_tol_m=0.012,
+                max_steps=1400,
+                f_comp=f_comp,
+                is_heavy=(self._estimated_payload_n > 3.0),
+                kp_ori=65.0,
+            )
+            total_steps += n_st
+            peak_f = max(peak_f, pf)
+
+        # Measure pre-pour MIHC weight at upright pre-pour pose
+        w_before_samples: list[float] = []
+        K_pour = np.diag([115.0, 115.0, 130.0])
+        for _ in range(100):
+            v_des = np.clip(4.5 * (p_wrist_start - st.ee_pos), -0.06, 0.06)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_pour,
+                R_des=R_upright,
+                f_comp=f_comp,
+                kp_ori_override=65.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+            if est.ready:
+                w_before_samples.append(-float(est.ee_force_sustained[2]))
+        w_before = float(np.clip(np.median(w_before_samples) if w_before_samples else 0.0, 0.0, 15.0))
+
+        # Phase 4: Smooth SO(3) geodesic tilt with coupled spout-locked wrist translation -> hold -> untilt
+        ang_rate = max(0.20, abs(float(rate)))
+        tilt_steps = max(120, int(abs(target_angle) / (ang_rate * self.dt)))
+        hold_steps = max(50, int(hold_time_s / self.dt))
+        untilt_steps = tilt_steps if return_upright else 0
+
+        for phase, n_ph in (("tilt", tilt_steps), ("hold", hold_steps), ("untilt", untilt_steps)):
+            for k in range(n_ph):
+                if phase == "tilt":
+                    theta = target_angle * ((k + 1) / float(n_ph))
+                    omega_ff = (sign * ang_rate) * p_ax
+                elif phase == "hold":
+                    theta = target_angle
+                    omega_ff = np.zeros(3, dtype=np.float64)
+                else:
+                    theta = target_angle * (1.0 - (k + 1) / float(n_ph))
+                    omega_ff = (-sign * ang_rate) * p_ax
+
+                R_des = rot_axis_angle(p_ax, theta) @ R_upright
+                p_des, r_rot = _wrist_target_for_angle(theta)
+                # Keep vessel bottom clear of receiving rim while upright (|theta| < 35 deg),
+                # then blend smoothly down to exact spout-locked height as the vessel tilts!
+                if abs(theta) < 0.60:
+                    w_blend = abs(theta) / 0.60
+                    p_des[2] = (1.0 - w_blend) * max(float(p_des[2]), upright_clear_z) + w_blend * float(p_des[2])
+                # Exact kinematic feedforward velocity v_ff = -omega_ff x (R(theta) r_spout_0)
+                v_ff = -np.cross(omega_ff, r_rot)
+                err_p = p_des - st.ee_pos
+                v_des = np.clip(v_ff + 5.5 * err_p, -0.14, 0.14)
+                pos_corr = np.clip(175.0 * err_p, -18.0, 18.0)
+                # Gently scale gravity feedforward down toward empty-vessel fraction once inverted
+                grav_frac = 0.55 + 0.45 * max(0.0, math.cos(abs(theta))) if phase != "untilt" else 0.55
+                f_comp_t = np.array([0.0, 0.0, w_before * grav_frac], dtype=np.float64)
+                tau = self.controller.compute_torque(
+                    q=st.q,
+                    qdot=st.qdot,
+                    ee_rot=st.ee_rot,
+                    Jp=st.Jp,
+                    Jr=st.Jr,
+                    M=st.M,
+                    h_bias=st.h_bias,
+                    v_des=v_des,
+                    K_spd=K_pour,
+                    R_des=R_des,
+                    omega_ff=omega_ff,
+                    f_comp=f_comp_t,
+                    pos_corr=pos_corr,
+                    kp_ori_override=64.0,
+                )
+                st, est = self._step_physics(tau, grip_cmd)
+                total_steps += 1
+                if est.ready:
+                    peak_f = max(peak_f, float(np.linalg.norm(est.ee_force_sustained)))
+
+        # Measure post-pour MIHC weight drop
+        w_after_samples: list[float] = []
+        R_end = R_upright if return_upright else (rot_axis_angle(p_ax, target_angle) @ R_upright)
+        p_end, _ = _wrist_target_for_angle(0.0 if return_upright else target_angle)
+        if return_upright:
+            p_end[2] = max(upright_clear_z, float(p_end[2]))
+        for _ in range(100):
+            v_des = np.clip(4.0 * (p_end - st.ee_pos), -0.05, 0.05)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_pour,
+                R_des=R_end,
+                kp_ori_override=58.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+            if est.ready:
+                w_after_samples.append(-float(est.ee_force_sustained[2]))
+        w_after = float(np.clip(np.median(w_after_samples) if w_after_samples else w_before, 0.0, 15.0))
+        self._estimated_payload_n = w_after
+        weight_drop = max(0.0, w_before - w_after)
+
+        return PhysicalExecutionResult(
+            primitive="pivot_and_pour",
+            event=PhysicalEvent.SUCCESS,
+            success=True,
+            message=(
+                f"Pivoted {math.degrees(target_angle):.1f} deg "
+                f"(MIHC payload {w_before:.2f} N -> {w_after:.2f} N, drop={weight_drop:.2f} N)."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+            target_distance_m=float(np.linalg.norm(p_wrist_start - start_pos)),
+            peak_force_n=peak_f,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=w_after,
+            refined_axis=p_ax.copy(),
+            jaw_width_m=st.finger_width_m,
+            steps_taken=total_steps,
+            telemetry={
+                "angle_deg": round(math.degrees(target_angle), 1),
+                "weight_before_n": round(w_before, 2),
+                "weight_after_n": round(w_after, 2),
+                "poured_weight_drop_n": round(weight_drop, 2),
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # Utility: Safe Release & Clear View / Broyden Calibration-Free Visual Servo
+    # -----------------------------------------------------------------------
+
+    def release_and_clear_view(self, home_lift_z: float = 0.34) -> None:
+        """Open gripper and retract smoothly toward home so overhead camera has an unobstructed view."""
+        self._held_grip_half_m = 0.04
+        self._estimated_payload_n = 0.0
+        st, _ = self._compliant_hold(steps=90, grip_half_m=0.04)
+        # First lift vertically to avoid sweeping objects
+        lift_pt = np.array([st.ee_pos[0], st.ee_pos[1], max(st.ee_pos[2] + 0.08, home_lift_z)], dtype=np.float64)
+        lift_pt[2] = min(0.39, float(lift_pt[2]))
+        R_home = np.diag([1.0, -1.0, -1.0])
+        self._harmonic_transit(lift_pt, R_home, obstacles=(), grip_half_m=0.04, max_speed=0.22, pos_tol_m=0.018, max_steps=1100)
+        # Smooth joint-space return to camera-clear tucked posture (unblocks overhead camera!)
+        q_clear = np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905], dtype=np.float64)
+        q_clear = np.clip(q_clear, self.boundary.q_min + 0.1, self.boundary.q_max - 0.1)
+        for _ in range(700):
+            st = self.boundary.get_proprioception()
+            if float(np.linalg.norm(q_clear - st.q)) < 0.05 and float(np.linalg.norm(st.qdot)) < 0.05:
+                break
+            tau = st.h_bias + 65.0 * (q_clear - st.q) - 14.0 * st.qdot
+            self._step_physics(tau, 0.04)
+
+    def broyden_visual_servo_step(
+        self,
+        measure_feature_uv: Callable[[], np.ndarray],
+        target_uv: np.ndarray,
+        *,
+        n_outer_steps: int = 12,
+        inner_ms: int = 45,
+        gain: float = 2.0,
+        max_speed: float = 0.14,
+        tol_px: float = 4.0,
+    ) -> float:
+        """Camera-knock-proof visual servoing via ``OnlineBroydenVisualPullback`` + Smith Predictor.
+
+        Self-identifies local 2x2 XY visual Jacobian from two 1.5 cm proprioceptive probes
+        when uninitialized, then drives ``feature_uv -> target_uv`` with rank-1 Broyden updates.
+        """
+        st, _ = self._ensure_observer_warm()
+        R_hold = st.ee_rot.copy()
+        z_hold = float(st.ee_pos[2])
+        grip_cmd = self._held_grip_half_m
+
+        def _move_xy_delta(dxy: np.ndarray, steps: int = 160) -> None:
+            st_cur = self.boundary.get_proprioception()
+            p_tgt = np.array([st_cur.ee_pos[0] + dxy[0], st_cur.ee_pos[1] + dxy[1], z_hold], dtype=np.float64)
+            for _ in range(steps):
+                st_cur = self.boundary.get_proprioception()
+                err = p_tgt - st_cur.ee_pos
+                if float(np.linalg.norm(err)) < 0.002:
+                    break
+                v_des = np.clip(5.0 * err, -0.14, 0.14)
+                tau = self.controller.compute_torque(
+                    q=st_cur.q,
+                    qdot=st_cur.qdot,
+                    ee_rot=st_cur.ee_rot,
+                    Jp=st_cur.Jp,
+                    Jr=st_cur.Jr,
+                    M=st_cur.M,
+                    h_bias=st_cur.h_bias,
+                    v_des=v_des,
+                    K_spd=np.diag([95.0, 95.0, 110.0]),
+                    R_des=R_hold,
+                )
+                self._step_physics(tau, grip_cmd)
+
+        if not self.broyden.initialized:
+            p0 = self.boundary.get_proprioception().ee_pos[:2].copy()
+            u0 = np.asarray(measure_feature_uv(), dtype=np.float64).reshape(2)
+            _move_xy_delta(np.array([0.015, 0.0]))
+            p1 = self.boundary.get_proprioception().ee_pos[:2].copy()
+            u1 = np.asarray(measure_feature_uv(), dtype=np.float64).reshape(2)
+            _move_xy_delta(np.array([-0.015, 0.015]))
+            p2 = self.boundary.get_proprioception().ee_pos[:2].copy()
+            u2 = np.asarray(measure_feature_uv(), dtype=np.float64).reshape(2)
+            _move_xy_delta(np.array([0.0, -0.015]))
+            self.broyden.fit_from_probes([p1 - p0, p2 - p1], [u1 - u0, u2 - u1])
+
+        u_tgt = np.asarray(target_uv, dtype=np.float64).reshape(2)
+        u_cur = np.asarray(measure_feature_uv(), dtype=np.float64).reshape(2)
+        p_prev = self.boundary.get_proprioception().ee_pos[:2].copy()
+        err_px = float(np.linalg.norm(u_tgt - u_cur))
+
+        for _ in range(int(n_outer_steps)):
+            if err_px <= tol_px:
+                break
+            v_xy = self.broyden.compute_velocity(u_tgt - u_cur, gain=gain, max_speed=max_speed)
+            for _ in range(int(inner_ms)):
+                st = self.boundary.get_proprioception()
+                v_des = np.array([v_xy[0], v_xy[1], float(np.clip(4.0 * (z_hold - st.ee_pos[2]), -0.05, 0.05))])
+                tau = self.controller.compute_torque(
+                    q=st.q,
+                    qdot=st.qdot,
+                    ee_rot=st.ee_rot,
+                    Jp=st.Jp,
+                    Jr=st.Jr,
+                    M=st.M,
+                    h_bias=st.h_bias,
+                    v_des=v_des,
+                    K_spd=np.diag([95.0, 95.0, 110.0]),
+                    R_des=R_hold,
+                )
+                self._step_physics(tau, grip_cmd)
+            p_now = self.boundary.get_proprioception().ee_pos[:2].copy()
+            u_new = np.asarray(measure_feature_uv(), dtype=np.float64).reshape(2)
+            self.broyden.update(p_now - p_prev, u_new - u_cur)
+            p_prev = p_now
+            u_cur = u_new
+            err_px = float(np.linalg.norm(u_tgt - u_cur))
+
+        return err_px

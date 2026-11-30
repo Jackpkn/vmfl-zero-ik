@@ -1,17 +1,19 @@
 """VMFL v2 — Unified SE(3) Riemannian Harmonic-Admittance Manipulation Stack.
 
-100% standalone next-generation manipulation architecture (zero modifications to
-existing repo packages):
-  - 6-DoF Contact-Rich Physics: Real articulated sliding drawer (unknown slide
-    axis & friction), real hollow pitcher holding 12 physical free-body liquid
-    spheres, hollow catching bowl, fragile glass barrier, dual overhead + wrist
-    RGB-D cameras.
-  - Unified SE(3)-VMFL-MIHC Control: Differentiable 3D Harmonic PDE + coupled
-    SO(3) geodesic orientation + sensorless 7-DoF MIHC weak-form momentum
-    observer for unknown payload ID, live pouring weight-drop tracking, and
-    online articulated constraint-axis discovery.
-  - Closed-Loop Visual-Tactile Reflex + Zero-Hardcoding Live VLM v2 Brain.
-  - Standalone Hardware Abstraction Layer (HAL) + ROS 2 / RealSense / TCP Bridge.
+Zero-hardcode, sensor-boundary-enforced manipulation architecture:
+  - ``sensor_boundary.py``: Strict ``RealRobotSensorBoundary`` stripping ``geom_ids``
+    and blocking simulator ground-truth coordinates structurally.
+  - ``rgbd_affordance.py``: Pure raw RGB-D RANSAC plane estimation, raw-depth 3D
+    obstacle clustering, and PCA/surface-normal 6-DoF affordance synthesis.
+  - ``se3_field_net.py``: 3D Harmonic PDE + 3D Voxel ConvNet + 1 kHz MIHC Force
+    Observer + Online Constraint-Manifold Axis Discovery + Zero-IK RPFC + Broyden
+    Optical-Mechanical Pullback.
+  - ``universal_primitives.py``: 4 Universal Parametric SE(3) Force-Motion Primitives
+    (``approach_and_grasp``, ``constrained_slide``, ``guarded_transport_and_place``,
+    ``pivot_and_pour``) with 1 kHz MIHC physical interrupts.
+  - ``vlm_reasoner.py`` & ``closed_loop_agent.py``: Pluggable ``VLMReasonerBackend``
+    (Vertex AI, Gemini API, Local Qwen2.5-VL, Mock) + closed-loop VLM <-> MIHC
+    physical causal re-reasoning.
 """
 
 import os

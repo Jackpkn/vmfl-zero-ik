@@ -1,0 +1,725 @@
+"""General 6-DoF Grasp & Affordance Synthesis Purely from Raw RGB-D Point Clouds.
+
+Zero color thresholds, zero hardcoded Z-plane constants (``z > 0.015``), zero ``geom_ids``,
+and zero object-name assumptions:
+  1. ``estimate_table_plane_ransac`` — Recovers the dominant support plane ``n . p + d = 0``
+     and its noise scale ``plane_sigma`` directly from raw depth via deterministic RANSAC + SVD.
+  2. ``extract_scene_obstacles`` — Self-filters the robot arm using proprioceptive URDF FK
+     spheres, removes the RANSAC plane, clusters remaining 3D occupancy voxels via pure-NumPy
+     connected components, and returns tight 3D obstacle AABBs for ``SE3HarmonicPDE3D``.
+  3. ``synthesize_pose_from_2d_box`` — Takes ONLY a VLM-emitted normalized 2D bounding box
+     ``[ymin, xmin, ymax, xmax]`` (in ``[0, 1000]``) + ``affordance_type``
+     (``body_pinch``, ``handle_pull``, ``rim_grasp``, ``top_grasp``, ``flat_surface``) +
+     optional coarse direction hint, back-projects depth inside the box, isolates the core
+     3D foreground cluster, and runs PCA + surface normals to produce an exact millimeter
+     6-DoF pose ``GraspPose6D`` and adaptive jaw width.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Literal, Sequence
+
+import numpy as np
+
+from vmfl_v2.se3_field_net import ObstacleBox3D
+from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame
+
+AffordanceType = Literal["body_pinch", "handle_pull", "rim_grasp", "top_grasp", "flat_surface"]
+VALID_AFFORDANCES: frozenset[str] = frozenset(
+    {"body_pinch", "handle_pull", "rim_grasp", "top_grasp", "flat_surface"}
+)
+
+
+@dataclass(frozen=True)
+class TablePlane:
+    """Dominant support plane ``normal . p + offset = 0`` discovered via raw-depth RANSAC."""
+
+    normal: np.ndarray        # (3,) unit normal oriented upward (normal[2] > 0)
+    offset: float             # scalar d in n . p + d = 0
+    noise_sigma_m: float      # robust MAD plane thickness (m)
+    inlier_ratio: float       # fraction of valid non-arm points on plane
+
+    def signed_height(self, pts: np.ndarray) -> np.ndarray:
+        """Signed perpendicular height above the discovered support plane."""
+        return np.asarray(pts, dtype=np.float64) @ self.normal + self.offset
+
+
+@dataclass(frozen=True)
+class GraspPose6D:
+    """Exact millimeter 6-DoF grasp / placement pose synthesized from raw RGB-D geometry."""
+
+    position: np.ndarray          # (3,) world XYZ target for ee_tip (m)
+    rotation: np.ndarray          # (3, 3) desired ee_rot (col 1 = jaw axis, col 2 = approach axis)
+    approach_vector: np.ndarray   # (3,) unit vector along approach (col 2 of rotation)
+    gripper_width_m: float        # pre-grasp total jaw separation (m), in [0.025, 0.080]
+    affordance_type: str
+    object_extent_xyz: np.ndarray # (3,) [span_major, span_minor, span_height] (m)
+    object_top_z: float           # estimated upper elevation in world Z (m)
+    n_points: int
+    confidence: float
+
+
+def _non_arm_point_mask(
+    pts_hw3: np.ndarray,
+    valid_hw: np.ndarray,
+    arm_link_spheres: Sequence[tuple[np.ndarray, float]] | None,
+    inflate_m: float = 0.016,
+) -> np.ndarray:
+    """Purely geometric URDF self-filter removing the robot's own arm links from raw depth."""
+    mask = valid_hw.copy()
+    if not arm_link_spheres:
+        return mask
+    for center, radius in arm_link_spheres:
+        c = np.asarray(center, dtype=np.float64)
+        r2 = float(radius + inflate_m) ** 2
+        d2 = np.sum((pts_hw3 - c[None, None, :]) ** 2, axis=-1)
+        mask &= d2 > r2
+    return mask
+
+
+def _orthonormal_grasp_frame(
+    z_ee: np.ndarray,
+    y_hint: np.ndarray,
+    ref_ee_rot: np.ndarray | None = None,
+) -> np.ndarray:
+    """Construct right-handed ``R_grasp`` with col 2 = ``z_ee`` and col 1 aligned with ``y_hint``.
+
+    Resolves the 180-degree jaw symmetry using ``ref_ee_rot`` (or Panda home ``[0, -1, 0]``)
+    so the wrist never performs unnecessary 180-degree flips.
+    """
+    z = np.asarray(z_ee, dtype=np.float64)
+    z_n = float(np.linalg.norm(z))
+    z = z / z_n if z_n > 1e-8 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+    y_ref = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    if ref_ee_rot is not None:
+        y_ref = np.asarray(ref_ee_rot, dtype=np.float64)[:, 1]
+
+    y = np.asarray(y_hint, dtype=np.float64)
+    y = y - float(np.dot(y, z)) * z
+    y_n = float(np.linalg.norm(y))
+    if y_n < 1e-6:
+        y = y_ref - float(np.dot(y_ref, z)) * z
+        y_n = float(np.linalg.norm(y))
+        if y_n < 1e-6:
+            y = np.array([1.0, 0.0, 0.0], dtype=np.float64) - float(z[0]) * z
+            y_n = float(np.linalg.norm(y))
+    y = y / max(y_n, 1e-9)
+
+    # Pick jaw sign closest to current wrist Y axis to minimize joint motion
+    if float(np.dot(y, y_ref)) < 0.0:
+        y = -y
+
+    x = np.cross(y, z)
+    x /= max(float(np.linalg.norm(x)), 1e-9)
+    y = np.cross(z, x)
+    y /= max(float(np.linalg.norm(y)), 1e-9)
+    return np.column_stack([x, y, z])
+
+
+def parse_coarse_direction(direction: str | Sequence[float] | np.ndarray | None) -> np.ndarray | None:
+    """Convert a VLM coarse direction token ('+x', '-y', etc.) or 3-vector to a unit 3D vector."""
+    if direction is None:
+        return None
+    if isinstance(direction, str):
+        tok = direction.strip().lower().replace(" ", "")
+        mapping = {
+            "+x": np.array([1.0, 0.0, 0.0]),
+            "x": np.array([1.0, 0.0, 0.0]),
+            "-x": np.array([-1.0, 0.0, 0.0]),
+            "+y": np.array([0.0, 1.0, 0.0]),
+            "y": np.array([0.0, 1.0, 0.0]),
+            "-y": np.array([0.0, -1.0, 0.0]),
+            "+z": np.array([0.0, 0.0, 1.0]),
+            "z": np.array([0.0, 0.0, 1.0]),
+            "-z": np.array([0.0, 0.0, -1.0]),
+        }
+        if tok in mapping:
+            return mapping[tok].copy()
+        return None
+    vec = np.asarray(direction, dtype=np.float64).reshape(-1)
+    if vec.size != 3:
+        return None
+    n = float(np.linalg.norm(vec))
+    return (vec / n) if n > 1e-8 else None
+
+
+class RGBDAffordanceSynthesizer:
+    """Zero-hardcode geometric perception: RANSAC table plane + 3D obstacles + PCA 6-DoF grasps."""
+
+    def __init__(
+        self,
+        *,
+        ransac_iters: int = 120,
+        ransac_thresh_m: float = 0.008,
+        ransac_seed: int = 42,
+        workspace_xy_bounds: tuple[tuple[float, float], tuple[float, float]] = (
+            (0.18, 0.78),
+            (-0.38, 0.38),
+        ),
+    ) -> None:
+        self.ransac_iters = int(ransac_iters)
+        self.ransac_thresh_m = float(ransac_thresh_m)
+        self.ransac_seed = int(ransac_seed)
+        self.workspace_xy_bounds = workspace_xy_bounds
+
+    def estimate_table_plane_ransac(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        proprio: ProprioceptiveState | None = None,
+    ) -> TablePlane:
+        """Fit dominant support plane ``n . p + d = 0`` purely from raw depth via RANSAC + SVD."""
+        spheres = proprio.arm_link_spheres if proprio is not None else None
+        keep = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+        pts = rgbd.points_world[keep]
+        if pts.shape[0] < 30:
+            return TablePlane(
+                normal=np.array([0.0, 0.0, 1.0], dtype=np.float64),
+                offset=0.0,
+                noise_sigma_m=0.002,
+                inlier_ratio=0.0,
+            )
+
+        # Deterministic uniform subsample for fast (<2 ms) RANSAC
+        if pts.shape[0] > 1800:
+            stride = max(1, pts.shape[0] // 1800)
+            pts_sub = pts[::stride]
+        else:
+            pts_sub = pts
+
+        rng = np.random.default_rng(self.ransac_seed)
+        n_pts = pts_sub.shape[0]
+        best_count = -1
+        best_n = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        best_d = 0.0
+
+        for _ in range(self.ransac_iters):
+            idx = rng.choice(n_pts, size=3, replace=False)
+            p0, p1, p2 = pts_sub[idx[0]], pts_sub[idx[1]], pts_sub[idx[2]]
+            nrm = np.cross(p1 - p0, p2 - p0)
+            norm = float(np.linalg.norm(nrm))
+            if norm < 1e-6:
+                continue
+            nrm /= norm
+            if nrm[2] < 0.0:
+                nrm = -nrm
+            # Dominant tabletop/support surfaces face mostly upward toward +Z
+            if nrm[2] < 0.80:
+                continue
+            d = -float(np.dot(nrm, p0))
+            dist = np.abs(pts_sub @ nrm + d)
+            cnt = int(np.sum(dist <= self.ransac_thresh_m))
+            if cnt > best_count:
+                best_count = cnt
+                best_n = nrm
+                best_d = d
+
+        # Refine plane via SVD total least squares over all inliers
+        dists = np.abs(pts_sub @ best_n + best_d)
+        inliers = pts_sub[dists <= self.ransac_thresh_m]
+        if inliers.shape[0] >= 12:
+            mean_p = np.mean(inliers, axis=0)
+            centered = inliers - mean_p[None, :]
+            _, _, vt = np.linalg.svd(centered, full_matrices=False)
+            n_ref = vt[-1]
+            if n_ref[2] < 0.0:
+                n_ref = -n_ref
+            d_ref = -float(np.dot(n_ref, mean_p))
+            res = np.abs(inliers @ n_ref + d_ref)
+            sigma = float(max(1.4826 * np.median(res), 0.0015))
+            ratio = float(inliers.shape[0] / max(n_pts, 1))
+            return TablePlane(normal=n_ref, offset=d_ref, noise_sigma_m=sigma, inlier_ratio=ratio)
+
+        return TablePlane(normal=best_n, offset=best_d, noise_sigma_m=0.002, inlier_ratio=0.0)
+
+    def extract_scene_obstacles(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        proprio: ProprioceptiveState | None = None,
+        table_plane: TablePlane | None = None,
+        *,
+        exclude_centers: Sequence[np.ndarray] = (),
+        exclude_radius_m: float = 0.085,
+        voxel_size_m: float = 0.022,
+        min_cluster_points: int = 12,
+        inflate_xy_m: float = 0.014,
+        inflate_z_m: float = 0.012,
+    ) -> list[ObstacleBox3D]:
+        """Cluster above-plane raw-depth voxels into 3D obstacle AABBs for ``SE3HarmonicPDE3D``."""
+        plane = table_plane or self.estimate_table_plane_ransac(rgbd, proprio)
+        spheres = proprio.arm_link_spheres if proprio is not None else None
+        keep = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres, inflate_m=0.024)
+        pts = rgbd.points_world[keep]
+        if pts.shape[0] == 0:
+            return []
+
+        (x_lo, x_hi), (y_lo, y_hi) = self.workspace_xy_bounds
+        h = plane.signed_height(pts)
+        plane_margin = max(0.012, 4.5 * plane.noise_sigma_m)
+        fg = (
+            (h > plane_margin)
+            & (h < 0.42)
+            & (pts[:, 0] >= x_lo)
+            & (pts[:, 0] <= x_hi)
+            & (pts[:, 1] >= y_lo)
+            & (pts[:, 1] <= y_hi)
+        )
+        fg_pts = pts[fg]
+        if fg_pts.shape[0] < min_cluster_points:
+            return []
+
+        # Voxelize XY into a discrete occupancy map and run 8-connected BFS clustering
+        ix = np.floor((fg_pts[:, 0] - x_lo) / voxel_size_m).astype(np.int32)
+        iy = np.floor((fg_pts[:, 1] - y_lo) / voxel_size_m).astype(np.int32)
+        cell_to_indices: dict[tuple[int, int], list[int]] = {}
+        for idx_pt, (cx_i, cy_i) in enumerate(zip(ix.tolist(), iy.tolist())):
+            cell_to_indices.setdefault((cx_i, cy_i), []).append(idx_pt)
+
+        visited: set[tuple[int, int]] = set()
+        obstacles: list[ObstacleBox3D] = []
+        neighbors_8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+        for seed_cell in cell_to_indices:
+            if seed_cell in visited:
+                continue
+            q = deque([seed_cell])
+            visited.add(seed_cell)
+            comp_indices: list[int] = []
+            while q:
+                cc = q.popleft()
+                comp_indices.extend(cell_to_indices[cc])
+                for dx, dy in neighbors_8:
+                    nc = (cc[0] + dx, cc[1] + dy)
+                    if nc in cell_to_indices and nc not in visited:
+                        visited.add(nc)
+                        q.append(nc)
+
+            if len(comp_indices) < min_cluster_points:
+                continue
+            c_pts = fg_pts[comp_indices]
+            lo = np.percentile(c_pts, 4, axis=0)
+            hi = np.percentile(c_pts, 96, axis=0)
+            # Extend obstacle bottom smoothly to support plane so under-passing is disallowed
+            z_base = float(-plane.offset - plane.normal[0] * 0.5 * (lo[0] + hi[0]) - plane.normal[1] * 0.5 * (lo[1] + hi[1])) / max(float(plane.normal[2]), 0.5)
+            z_lo = min(float(lo[2]), z_base)
+            z_hi = float(hi[2])
+
+            center = np.array([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (z_lo + z_hi)], dtype=np.float64)
+            half = np.array(
+                [
+                    max(0.5 * (hi[0] - lo[0]), 0.012) + inflate_xy_m,
+                    max(0.5 * (hi[1] - lo[1]), 0.012) + inflate_xy_m,
+                    max(0.5 * (z_hi - z_lo), 0.015) + inflate_z_m,
+                ],
+                dtype=np.float64,
+            )
+
+            # Skip clusters that directly overlap excluded grasp/target zones
+            skip = False
+            for exc in exclude_centers:
+                exc_v = np.asarray(exc, dtype=np.float64)
+                if float(np.linalg.norm(center[:2] - exc_v[:2])) < exclude_radius_m:
+                    skip = True
+                    break
+            if skip:
+                continue
+
+            # Tag tall thin structures (like glass panels/dividers) as "fragile" purely by
+            # geometric aspect ratio (thin & tall) — zero color thresholds!
+            min_xy = min(float(hi[0] - lo[0]), float(hi[1] - lo[1]))
+            max_xy = max(float(hi[0] - lo[0]), float(hi[1] - lo[1]))
+            height_m = float(z_hi - z_lo)
+            tag = "fragile" if (height_m > 0.075 and min_xy < 0.040 and max_xy > 0.070) else "rigid"
+            obstacles.append(
+                (
+                    float(center[0]),
+                    float(center[1]),
+                    float(center[2]),
+                    float(half[0]),
+                    float(half[1]),
+                    float(half[2]),
+                    tag,
+                )
+            )
+        return obstacles
+
+    def _isolate_core_cluster(
+        self,
+        fg_pts: np.ndarray,
+        box_center_3d: np.ndarray | None,
+        *,
+        jump_radius_m: float = 0.032,
+        max_radius_m: float = 0.14,
+    ) -> np.ndarray:
+        """Isolate the primary foreground object cluster nearest the box center (rejects VLM box bleed)."""
+        if fg_pts.shape[0] <= 12:
+            return fg_pts
+        seed = box_center_3d if box_center_3d is not None else np.median(fg_pts, axis=0)
+        d_seed = np.linalg.norm(fg_pts - seed[None, :], axis=1)
+        seed_idx = int(np.argmin(d_seed))
+
+        # Fast 3D voxel region-growing from the seed point
+        step = max(jump_radius_m * 0.75, 0.012)
+        origin = fg_pts[seed_idx]
+        vox_keys = np.floor((fg_pts - origin[None, :]) / step).astype(np.int32)
+        cell_map: dict[tuple[int, int, int], list[int]] = {}
+        for i, key in enumerate(map(tuple, vox_keys.tolist())):
+            cell_map.setdefault(key, []).append(i)
+
+        seed_key = (0, 0, 0)
+        visited = {seed_key}
+        q = deque([seed_key])
+        keep_idx: list[int] = []
+        offsets = [
+            (dx, dy, dz)
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for dz in (-1, 0, 1)
+            if (dx, dy, dz) != (0, 0, 0)
+        ]
+        while q:
+            cur = q.popleft()
+            pts_in = cell_map.get(cur, ())
+            for i in pts_in:
+                if float(np.linalg.norm(fg_pts[i] - origin)) <= max_radius_m:
+                    keep_idx.append(i)
+            for dx, dy, dz in offsets:
+                nk = (cur[0] + dx, cur[1] + dy, cur[2] + dz)
+                if nk in cell_map and nk not in visited:
+                    visited.add(nk)
+                    q.append(nk)
+
+        if len(keep_idx) >= 6:
+            return fg_pts[keep_idx]
+        # Fallback: nearest half of foreground points to box center
+        order = np.argsort(d_seed)
+        return fg_pts[order[: max(6, len(order) // 2)]]
+
+    def _horizontal_pca(
+        self,
+        pts: np.ndarray,
+        n_table: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """Compute 2D PCA in the plane orthogonal to ``n_table``.
+
+        Returns ``(e_major_3d, e_minor_3d, span_major_m, span_minor_m)``.
+        """
+        # Orthonormal basis (u_ax, v_ax) spanning the support plane
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(np.dot(ref, n_table))) > 0.9:
+            ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        u_ax = ref - float(np.dot(ref, n_table)) * n_table
+        u_ax /= max(float(np.linalg.norm(u_ax)), 1e-9)
+        v_ax = np.cross(n_table, u_ax)
+        v_ax /= max(float(np.linalg.norm(v_ax)), 1e-9)
+
+        c = np.median(pts, axis=0)
+        rel = pts - c[None, :]
+        xy = np.column_stack([rel @ u_ax, rel @ v_ax])  # (N, 2)
+        if xy.shape[0] < 3:
+            return u_ax, v_ax, 0.04, 0.04
+
+        cov = (xy.T @ xy) / max(xy.shape[0] - 1, 1)
+        evals, evecs = np.linalg.eigh(cov)  # ascending: idx 0 = minor, idx 1 = major
+        ev_minor = evecs[:, 0]
+        ev_major = evecs[:, 1]
+
+        e_major = ev_major[0] * u_ax + ev_major[1] * v_ax
+        e_minor = ev_minor[0] * u_ax + ev_minor[1] * v_ax
+        e_major /= max(float(np.linalg.norm(e_major)), 1e-9)
+        e_minor /= max(float(np.linalg.norm(e_minor)), 1e-9)
+
+        proj_maj = rel @ e_major
+        proj_min = rel @ e_minor
+        span_major = float(np.percentile(proj_maj, 95) - np.percentile(proj_maj, 5))
+        span_minor = float(np.percentile(proj_min, 95) - np.percentile(proj_min, 5))
+        return e_major, e_minor, max(span_major, 0.005), max(span_minor, 0.005)
+
+    def synthesize_pose_from_2d_box(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        box_yxyx: Sequence[float],
+        affordance_type: str = "body_pinch",
+        *,
+        proprio: ProprioceptiveState | None = None,
+        table_plane: TablePlane | None = None,
+        direction_hint: str | Sequence[float] | np.ndarray | None = None,
+        coord_scale: float = 1000.0,
+    ) -> GraspPose6D:
+        """Synthesize an exact millimeter 6-DoF ``GraspPose6D`` from a VLM 2D box + affordance type.
+
+        Parameters
+        ----------
+        rgbd : SanitizedRGBDFrame
+            Raw RGB-D frame from ``RealRobotSensorBoundary``.
+        box_yxyx : (ymin, xmin, ymax, xmax)
+            Normalized bounding box in ``[0, coord_scale]`` (default ``[0, 1000]``).
+        affordance_type : str
+            One of ``body_pinch``, ``handle_pull``, ``rim_grasp``, ``top_grasp``, ``flat_surface``.
+        """
+        aff = str(affordance_type).strip().lower()
+        if aff not in VALID_AFFORDANCES:
+            aff = "body_pinch"
+
+        plane = table_plane or self.estimate_table_plane_ransac(rgbd, proprio)
+        ref_rot = proprio.ee_rot if proprio is not None else None
+        spheres = proprio.arm_link_spheres if proprio is not None else None
+        dir_vec = parse_coarse_direction(direction_hint)
+
+        h_img, w_img = rgbd.depth.shape
+        ymin, xmin, ymax, xmax = [float(v) for v in box_yxyx]
+        if ymin > ymax:
+            ymin, ymax = ymax, ymin
+        if xmin > xmax:
+            xmin, xmax = xmax, xmin
+
+        r0 = int(np.clip(np.floor(ymin / coord_scale * h_img), 0, h_img - 1))
+        r1 = int(np.clip(np.ceil(ymax / coord_scale * h_img), r0 + 1, h_img))
+        c0 = int(np.clip(np.floor(xmin / coord_scale * w_img), 0, w_img - 1))
+        c1 = int(np.clip(np.ceil(xmax / coord_scale * w_img), c0 + 1, w_img))
+
+        crop_pts = rgbd.points_world[r0:r1, c0:c1]
+        crop_val = _non_arm_point_mask(crop_pts, rgbd.valid_mask[r0:r1, c0:c1], spheres)
+        pts_all = crop_pts[crop_val]
+        if pts_all.shape[0] < 3:
+            raise ValueError(
+                f"No valid non-arm depth points inside 2D box {box_yxyx} (crop [{r0}:{r1}, {c0}:{c1}])."
+            )
+
+        # ---- Case 1: Flat placement / dropoff / interior surface ----
+        if aff == "flat_surface":
+            # Use inner 70% of box to avoid border bleed onto neighboring walls/rims
+            ch, cw = crop_pts.shape[:2]
+            mr, mc = max(0, int(0.15 * ch)), max(0, int(0.15 * cw))
+            inner_val = crop_val[mr : ch - mr or ch, mc : cw - mc or cw]
+            inner_pts = crop_pts[mr : ch - mr or ch, mc : cw - mc or cw][inner_val]
+            surf_pts = inner_pts if inner_pts.shape[0] >= 5 else pts_all
+
+            pos = np.median(surf_pts, axis=0)
+            # Estimate local surface normal from SVD of local patch
+            if surf_pts.shape[0] >= 6:
+                centered = surf_pts - pos[None, :]
+                _, _, vt = np.linalg.svd(centered, full_matrices=False)
+                n_surf = vt[-1]
+                if float(np.dot(n_surf, plane.normal)) < 0.0:
+                    n_surf = -n_surf
+                # Guard against degenerate nearly-vertical patches (e.g. bowl side wall bleed)
+                if float(np.dot(n_surf, plane.normal)) < 0.70:
+                    n_surf = plane.normal.copy()
+            else:
+                n_surf = plane.normal.copy()
+
+            z_ee = -n_surf
+            y_hint = dir_vec if dir_vec is not None else np.array([0.0, -1.0, 0.0])
+            R = _orthonormal_grasp_frame(z_ee, y_hint, ref_ee_rot=ref_rot)
+            e_maj, e_min, sp_maj, sp_min = self._horizontal_pca(surf_pts, plane.normal)
+            span_h = float(np.percentile(plane.signed_height(surf_pts), 90) - np.percentile(plane.signed_height(surf_pts), 10))
+            return GraspPose6D(
+                position=pos,
+                rotation=R,
+                approach_vector=R[:, 2].copy(),
+                gripper_width_m=0.076,
+                affordance_type=aff,
+                object_extent_xyz=np.array([sp_maj, sp_min, max(span_h, 0.004)], dtype=np.float64),
+                object_top_z=float(np.percentile(pts_all[:, 2], 95)),
+                n_points=int(surf_pts.shape[0]),
+                confidence=float(np.clip(surf_pts.shape[0] / 40.0, 0.25, 1.0)),
+            )
+
+        # ---- Case 2: Solid / Articulated / Rim Object Grasp ----
+        h_all = plane.signed_height(pts_all)
+        fg_thresh = max(0.008, 3.5 * plane.noise_sigma_m)
+        fg_mask = h_all > fg_thresh
+        fg_pts = pts_all[fg_mask]
+        if fg_pts.shape[0] < 4:
+            # Very thin flat object close to table -> take top 50% of points in the crop
+            order = np.argsort(h_all)
+            fg_pts = pts_all[order[len(order) // 2 :]]
+
+        # Find core anchor from the center 50% of the VLM box to reject neighboring objects
+        ch, cw = crop_pts.shape[:2]
+        mr, mc = max(0, int(0.25 * ch)), max(0, int(0.25 * cw))
+        sub_pts = crop_pts[mr : ch - mr or ch, mc : cw - mc or cw]
+        sub_val = crop_val[mr : ch - mr or ch, mc : cw - mc or cw]
+        sub_all = sub_pts[sub_val]
+        sub_fg = sub_all[plane.signed_height(sub_all) > fg_thresh] if sub_all.shape[0] > 0 else np.empty((0, 3))
+        box_center_3d = np.median(sub_fg, axis=0) if sub_fg.shape[0] >= 3 else np.median(fg_pts, axis=0)
+
+        jump_r = 0.016 if aff == "handle_pull" else 0.032
+        max_r = 0.048 if aff == "handle_pull" else 0.145
+        obj_pts = self._isolate_core_cluster(fg_pts, box_center_3d, jump_radius_m=jump_r, max_radius_m=max_r)
+
+        # General 3D Protruding-Ridge Extraction for ``handle_pull`` (ZERO color masks, ZERO hardcoding!):
+        # A handle protrudes outward from its parent body (cabinet/door/drawer/appliance) into free space.
+        # Computing the outward vector from the surrounding parent-body mass (within 18 cm) and slicing
+        # the outermost 18 mm ridge along that outward vector cleanly isolates the graspable bar itself
+        # (stripping mounting posts and cabinet walls even under +/-30 px VLM 2D box jitter!).
+        protrusion_out_3d: np.ndarray | None = None
+        if aff == "handle_pull" and obj_pts.shape[0] >= 6:
+            non_arm_full = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            all_valid_pts = rgbd.points_world[non_arm_full]
+            all_fg = all_valid_pts[plane.signed_height(all_valid_pts) > fg_thresh]
+            if all_fg.shape[0] >= 20:
+                seed_xy = np.median(obj_pts[:, :2], axis=0)
+                d_nb = np.linalg.norm(all_fg[:, :2] - seed_xy[None, :], axis=1)
+                nb_pts = all_fg[d_nb < 0.18]
+                if nb_pts.shape[0] >= 20:
+                    parent_xy = np.mean(nb_pts[:, :2], axis=0)
+                    out_xy = seed_xy - parent_xy
+                    out_n = float(np.linalg.norm(out_xy))
+                    if out_n > 0.025:
+                        out_xy = out_xy / out_n
+                        protrusion_out_3d = np.array([out_xy[0], out_xy[1], 0.0], dtype=np.float64)
+                        # Pad search window slightly so a slightly off-center VLM box still captures full bar
+                        pad_px = max(12, int(round(0.05 * max(h_img, w_img))))
+                        pr0, pr1 = max(0, r0 - pad_px), min(h_img, r1 + pad_px)
+                        pc0, pc1 = max(0, c0 - pad_px), min(w_img, c1 + pad_px)
+                        pad_pts = rgbd.points_world[pr0:pr1, pc0:pc1][non_arm_full[pr0:pr1, pc0:pc1]]
+                        pad_fg = pad_pts[plane.signed_height(pad_pts) > fg_thresh]
+                        near = pad_fg[np.linalg.norm(pad_fg[:, :2] - seed_xy[None, :], axis=1) < 0.065]
+                        if near.shape[0] >= 8:
+                            proj_out = near[:, :2] @ out_xy
+                            p_outer = float(np.percentile(proj_out, 98))
+                            ridge = near[proj_out >= (p_outer - 0.018)]
+                            if ridge.shape[0] >= 6:
+                                obj_pts = ridge
+
+        # Upper-cap isolation for solid objects (body_pinch / top_grasp):
+        # Keeps the top ~28 mm band of the foreground object so stacked objects (e.g. a box on
+        # top of another box or inside a drawer tray) are cleanly separated from support surfaces
+        # and lower walls underneath them — zero color masks, pure 3D geometry!
+        if aff in ("body_pinch", "top_grasp") and obj_pts.shape[0] >= 10:
+            h_tmp = plane.signed_height(obj_pts)
+            h_peak = float(np.percentile(h_tmp, 95))
+            cap_pts = obj_pts[h_tmp >= (h_peak - 0.028)]
+            if cap_pts.shape[0] >= 6:
+                obj_pts = cap_pts
+
+        h_obj = plane.signed_height(obj_pts)
+        h_min = float(np.percentile(h_obj, 5))
+        h_med = float(np.median(h_obj))
+        h_top = float(np.percentile(h_obj, 92))
+        top_z_world = float(np.percentile(obj_pts[:, 2], 92))
+        e_maj, e_min, sp_maj, sp_min = self._horizontal_pca(obj_pts, plane.normal)
+
+        # ---- Subcase 2a: Rim Grasp (hollow vessel: mug, cup, pitcher, bowl) ----
+        if aff == "rim_grasp":
+            rim_band = obj_pts[h_obj >= (h_top - 0.018)]
+            if rim_band.shape[0] < 4:
+                rim_band = obj_pts
+            c_xy = np.median(rim_band[:, :2], axis=0)
+            radii = np.linalg.norm(rim_band[:, :2] - c_xy[None, :], axis=1)
+            r_outer = float(np.percentile(radii, 92))
+            diam = 2.0 * r_outer
+
+            if diam <= 0.068:
+                # Vessel fits cleanly inside parallel jaws -> center pinch near upper body / rim
+                grasp_xy = c_xy
+                h_grasp = max(0.022, h_top - 0.022)
+                y_hint = e_min if (sp_maj / max(sp_min, 1e-4) > 1.22) else np.array([0.0, -1.0, 0.0])
+                width_m = float(np.clip(diam + 0.022, 0.036, 0.080))
+            else:
+                # Wide hollow vessel (e.g. bowl wider than 8 cm jaws) -> pinch radial rim wall!
+                # Pick rim point on the side closest to robot base (or along direction_hint)
+                if dir_vec is not None and float(np.linalg.norm(dir_vec[:2])) > 0.2:
+                    pref = dir_vec[:2] / float(np.linalg.norm(dir_vec[:2]))
+                else:
+                    pref = -c_xy / max(float(np.linalg.norm(c_xy)), 1e-6)
+                rel_xy = rim_band[:, :2] - c_xy[None, :]
+                scores = rel_xy @ pref
+                best_k = int(np.argmax(scores))
+                grasp_xy = rim_band[best_k, :2]
+                radial_dir = grasp_xy - c_xy
+                radial_dir_3d = np.array([radial_dir[0], radial_dir[1], 0.0], dtype=np.float64)
+                y_hint = radial_dir_3d
+                h_grasp = max(0.020, h_top - 0.014)
+                width_m = 0.040
+
+            # Project grasp_xy + h_grasp back into world XYZ using RANSAC support plane
+            z_plane_at_xy = -(plane.offset + plane.normal[0] * grasp_xy[0] + plane.normal[1] * grasp_xy[1]) / max(
+                float(plane.normal[2]), 0.5
+            )
+            grasp_pos = np.array([grasp_xy[0], grasp_xy[1], z_plane_at_xy + h_grasp], dtype=np.float64)
+            R = _orthonormal_grasp_frame(-plane.normal, y_hint, ref_ee_rot=ref_rot)
+            return GraspPose6D(
+                position=grasp_pos,
+                rotation=R,
+                approach_vector=R[:, 2].copy(),
+                gripper_width_m=width_m,
+                affordance_type=aff,
+                object_extent_xyz=np.array([sp_maj, sp_min, max(h_top, 0.01)], dtype=np.float64),
+                object_top_z=top_z_world,
+                n_points=int(obj_pts.shape[0]),
+                confidence=float(np.clip(obj_pts.shape[0] / 35.0, 0.25, 1.0)),
+            )
+
+        # ---- Subcase 2b: Handle Pull / Body Pinch / Top Grasp ----
+        # Robust XY center of the isolated object cluster (trimmed midpoint centers cleanly along a bar)
+        p_lo = np.percentile(obj_pts, 8, axis=0)
+        p_hi = np.percentile(obj_pts, 92, axis=0)
+        if aff == "handle_pull" and protrusion_out_3d is None:
+            center_xy = np.median(obj_pts[:, :2], axis=0)
+        else:
+            center_xy = 0.5 * (p_lo[:2] + p_hi[:2])
+
+        # General vertical grasp height rule (ZERO hardcoded object heights!):
+        # - Protruding handle bar (handle_pull): overhead camera sees top surface of thin bar,
+        #   so center finger pads slightly below the visible top median (h_med - 9 mm).
+        # - Elevated/stacked solid body (h_min > 0.028 m, e.g. stacked box or item in raised tray):
+        #   center finger pads 23 mm below the visible top surface so pads grip the body faces securely.
+        # - Tabletop/resting solid body (extends down near support plane): grasp at ~55% of top height,
+        #   keeping fingertips at least 20 mm above the support plane!
+        if aff == "handle_pull":
+            h_grasp = max(0.020, h_med - 0.009)
+        elif h_top >= 0.044:
+            # Center 36 mm finger pads cleanly ~23 mm below visible top face (works identically on
+            # tabletop objects, tall cans/bottles, shelves, and stacked objects inside trays!)
+            h_grasp = max(0.020, h_top - 0.023)
+        else:
+            h_grasp = max(0.020, 0.55 * h_top)
+
+        z_plane_at_xy = -(plane.offset + plane.normal[0] * center_xy[0] + plane.normal[1] * center_xy[1]) / max(
+            float(plane.normal[2]), 0.5
+        )
+        grasp_pos = np.array([center_xy[0], center_xy[1], z_plane_at_xy + h_grasp], dtype=np.float64)
+
+        # Jaw orientation from PCA minor axis (or exact 3D outward protrusion normal for handles)!
+        # For elongated objects (handle bar, bottle, book, pen), jaws MUST open across e_minor.
+        # For symmetric cubes/cylinders (aspect < 1.22), respect direction_hint if provided else natural wrist Y.
+        aspect = sp_maj / max(sp_min, 1e-4)
+        default_y = (
+            np.array([dir_vec[0], dir_vec[1], 0.0], dtype=np.float64)
+            if (dir_vec is not None and float(np.linalg.norm(dir_vec[:2])) > 0.2)
+            else np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        )
+        if aff == "handle_pull":
+            if protrusion_out_3d is not None:
+                y_hint = protrusion_out_3d
+            elif aspect > 1.18:
+                y_hint = e_min
+            else:
+                y_hint = default_y
+            # Protruding handles have tight clearance to the cabinet/door face behind them:
+            # straddle the bar's minor thickness with ~9 mm margin on each side!
+            width_m = float(np.clip(sp_min + 0.018, 0.036, 0.042))
+        elif aff == "body_pinch":
+            y_hint = e_min if aspect > 1.22 else default_y
+            width_m = float(np.clip(sp_min + 0.028, 0.040, 0.080))
+        else:  # top_grasp
+            y_hint = e_min if aspect > 1.25 else default_y
+            width_m = float(np.clip(sp_min + 0.026, 0.038, 0.080))
+
+        R = _orthonormal_grasp_frame(-plane.normal, y_hint, ref_ee_rot=ref_rot)
+        return GraspPose6D(
+            position=grasp_pos,
+            rotation=R,
+            approach_vector=R[:, 2].copy(),
+            gripper_width_m=width_m,
+            affordance_type=aff,
+            object_extent_xyz=np.array([sp_maj, sp_min, max(h_top - max(0.0, h_min), 0.008)], dtype=np.float64),
+            object_top_z=top_z_world,
+            n_points=int(obj_pts.shape[0]),
+            confidence=float(np.clip(obj_pts.shape[0] / 30.0, 0.25, 1.0)),
+        )

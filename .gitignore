@@ -19,3 +19,6 @@ ros2_ws/log/
 # Local API keys / secrets (never commit!)
 .env
 .env.*
+
+# Recorded rollout MP4 videos (generated locally)
+vmfl_v2/videos/

@@ -30,6 +30,10 @@ import numpy as np
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PANDA_ASSET_DIR = _REPO_ROOT / "learning" / "assets" / "franka_emika_panda" / "assets"
 
+# MuJoCo 3.3.x vs 3.4+/3.17.x C-API compatibility flags (checked once at import, zero 1 kHz overhead)
+_MJ_FULLM_TAKES_DATA = "d: mujoco" in (getattr(mujoco.mj_fullM, "__doc__", "") or "")
+_MJ_MULTIRAY_HAS_NORMAL = "normal:" in (getattr(mujoco.mj_multiRay, "__doc__", "") or "")
+
 
 @dataclass(frozen=True)
 class RGBDFrameV2:
@@ -262,6 +266,8 @@ def build_se3_kitchen_xml(config: SE3KitchenConfig) -> str:
 
     <camera name="overhead_cam" pos="0.72 0.00 1.28" mode="fixed" fovy="46"
             xyaxes="0 1 0 -0.985 0 0.172"/>
+    <camera name="front_cam" pos="1.060 -0.340 0.460" mode="fixed" fovy="44"
+            xyaxes="0.5204 0.8539 0.0000 -0.4021 0.2450 0.8822"/>
 
     <body name="link0" pos="0 0 0" childclass="panda">
       <inertial mass="0.629769" pos="-0.041018 -0.00014 0.049974"
@@ -423,7 +429,7 @@ def build_se3_kitchen_xml(config: SE3KitchenConfig) -> str:
             rgba="0.52 0.36 0.22 1.0" contype="1" conaffinity="1" group="1"/>
       <geom name="cab_right" type="box" pos="0.076 0.006 0.048" size="0.006 0.066 0.048"
             rgba="0.52 0.36 0.22 1.0" contype="1" conaffinity="1" group="1"/>
-      <geom name="cab_top" type="box" pos="0 0.022 0.094" size="0.082 0.054 0.005"
+      <geom name="cab_top" type="box" pos="0 0.011 0.094" size="0.082 0.065 0.005"
             rgba="0.46 0.31 0.18 1.0" contype="1" conaffinity="1" group="1"/>
 
       <!-- Sliding drawer carriage (inner cavity 118mm x 108mm, ceiling clearance 79mm -> single cube fits, stacked cubes JAM!) -->
@@ -434,7 +440,7 @@ def build_se3_kitchen_xml(config: SE3KitchenConfig) -> str:
         <!-- Drawer bottom & 4 walls -->
         <geom name="drawer_bottom" type="box" pos="0 0.002 0.006" size="0.064 0.058 0.004"
               rgba="0.72 0.56 0.38 1.0" friction="0.5 0.02 0.01" contype="1" conaffinity="1" group="1"/>
-        <geom name="drawer_front" type="box" pos="0 -0.058 0.036" size="0.066 0.005 0.034"
+        <geom name="drawer_front" type="box" pos="0 -0.058 0.044" size="0.068 0.005 0.042"
               rgba="0.68 0.50 0.32 1.0" contype="1" conaffinity="1" group="1"/>
         <geom name="drawer_back" type="box" pos="0 0.058 0.030" size="0.064 0.004 0.026"
               rgba="0.72 0.56 0.38 1.0" contype="1" conaffinity="1" group="1"/>
@@ -691,7 +697,10 @@ class SE3KitchenEnv:
         mujoco.mj_comPos(self.model, self.dyn_data)
         mujoco.mj_comVel(self.model, self.dyn_data)
         mujoco.mj_crb(self.model, self.dyn_data)
-        mujoco.mj_fullM(self.model, self.dyn_data, self._m_full_buf)
+        if _MJ_FULLM_TAKES_DATA:
+            mujoco.mj_fullM(self.model, self.dyn_data, self._m_full_buf)
+        else:
+            mujoco.mj_fullM(self.model, self._m_full_buf, self.dyn_data.qM)
         mujoco.mj_rne(self.model, self.dyn_data, 0, self._rne_buf)
         mujoco.mj_jacSite(self.model, self.dyn_data, self._jacp_buf, self._jacr_buf, self.ee_site_id)
         idx = self.arm_dof_adr
@@ -751,9 +760,14 @@ class SE3KitchenEnv:
         geomid = np.full(n_rays, -1, dtype=np.int32)
         dist = np.full(n_rays, -1.0, dtype=np.float64)
         geomgroup = np.array([1, 1, 1, 0, 0, 0], dtype=np.uint8)
-        mujoco.mj_multiRay(
-            self.model, self.data, cam_pos, dirs_world.ravel(), geomgroup, 1, -1, geomid, dist, None, n_rays, 4.0
-        )
+        if _MJ_MULTIRAY_HAS_NORMAL:
+            mujoco.mj_multiRay(
+                self.model, self.data, cam_pos, dirs_world.ravel(), geomgroup, 1, -1, geomid, dist, None, n_rays, 4.0
+            )
+        else:
+            mujoco.mj_multiRay(
+                self.model, self.data, cam_pos, dirs_world.ravel(), geomgroup, 1, -1, geomid, dist, n_rays, 4.0
+            )
 
         valid = (geomid >= 0) & (dist > 0.0)
         pts = np.zeros((n_rays, 3), dtype=np.float64)

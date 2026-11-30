@@ -144,6 +144,8 @@ class SE3HarmonicPDE3D:
         self.grid_pts = np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
 
         self._lap_base = self._build_laplacian()
+        self._grad_cache_ref: np.ndarray | None = None
+        self._grad_cache_xyz: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
     def _idx(self, i: int, j: int, k: int) -> int:
         return (i * self.ny + j) * self.nz + k
@@ -214,7 +216,15 @@ class SE3HarmonicPDE3D:
 
     def flow_direction(self, u_grid: np.ndarray, pt: np.ndarray) -> np.ndarray:
         """Unit navigation vector ``v = grad(log u) / ||grad(log u)||`` via trilinear interpolation."""
-        log_u = np.log(np.maximum(u_grid, 1e-12))
+        if self._grad_cache_ref is not u_grid or self._grad_cache_xyz is None:
+            log_u = np.log(np.maximum(u_grid, 1e-12))
+            self._grad_cache_xyz = (
+                np.gradient(log_u, self.dx, axis=0),
+                np.gradient(log_u, self.dy, axis=1),
+                np.gradient(log_u, self.dz, axis=2),
+            )
+            self._grad_cache_ref = u_grid
+        gx_arr, gy_arr, gz_arr = self._grad_cache_xyz
         fx = float(np.clip((pt[0] - self.xs[0]) / self.dx, 0.0, self.nx - 1.0001))
         fy = float(np.clip((pt[1] - self.ys[0]) / self.dy, 0.0, self.ny - 1.0001))
         fz = float(np.clip((pt[2] - self.zs[0]) / self.dz, 0.0, self.nz - 1.0001))
@@ -230,9 +240,6 @@ class SE3HarmonicPDE3D:
             c1 = c01 * (1 - ty) + c11 * ty
             return float(c0 * (1 - tz) + c1 * tz)
 
-        gx_arr = np.gradient(log_u, self.dx, axis=0)
-        gy_arr = np.gradient(log_u, self.dy, axis=1)
-        gz_arr = np.gradient(log_u, self.dz, axis=2)
         g = np.array([_interp(gx_arr), _interp(gy_arr), _interp(gz_arr)], dtype=np.float64)
         n = float(np.linalg.norm(g))
         return g / n if n > 1e-9 else np.zeros(3, dtype=np.float64)

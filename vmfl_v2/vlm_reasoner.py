@@ -1,0 +1,940 @@
+"""Pluggable VLM Physical Reasoning Backends (Vertex AI, Gemini API, Local Qwen2.5-VL, Mock).
+
+100% task-agnostic & zero object-name hardcoding:
+  - The VLM NEVER emits hardcoded skill names like ``open_drawer`` or simulator coordinates.
+  - It ONLY emits one of the 4 Universal Parametric Primitives (plus ``release_and_clear`` /
+    ``DONE`` / ``FAIL``), a normalized 2D bounding box ``[ymin, xmin, ymax, xmax]`` in
+    ``[0, 1000]``, a geometric ``affordance_type``, a coarse 3D direction, and continuous
+    physical parameters.
+  - On any 1 kHz MIHC physical interrupt (``EVENT_JAM``, ``EVENT_SLIP``,
+    ``EVENT_UNEXPECTED_CONTACT``, ``EVENT_GRASP_MISS``), the VLM receives a fresh raw RGB
+    frame + physical telemetry and performs causal recovery reasoning.
+
+Backends implementing ``VLMReasonerBackend``:
+  1. ``VertexAIGeminiBackend`` — Vertex AI API Key (Express) OR gcloud ADC OAuth2 Bearer.
+  2. ``GeminiVisionBackend``   — Google AI Studio REST API (``GEMINI_API_KEY``).
+  3. ``Qwen25VLBackend``       — Local zero-cost ``Qwen/Qwen2.5-VL-3B-Instruct`` (MPS/CUDA/CPU
+                                 via ``HF_TOKEN``) OR local Ollama fallback.
+  4. ``MockVLMBackend``        — Deterministic zero-API, zero-download backend for ``< 5s``
+                                 pytest / CI verification.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import base64
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+from typing import Any, Callable, Sequence
+import zlib
+
+import numpy as np
+import requests
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy/Stdlib PNG Encoder + Subtle 0..1000 Coordinate Grid Overlay
+# (Zero PIL / OpenCV dependency so it runs cleanly in minimal environments!)
+# ---------------------------------------------------------------------------
+
+_DIGITS_3X5: dict[str, tuple[str, ...]] = {
+    "0": ("111", "101", "101", "101", "111"),
+    "1": ("010", "110", "010", "010", "111"),
+    "2": ("111", "001", "111", "100", "111"),
+    "3": ("111", "001", "111", "001", "111"),
+    "4": ("101", "101", "111", "001", "001"),
+    "5": ("111", "100", "111", "001", "111"),
+    "6": ("111", "100", "111", "101", "111"),
+    "7": ("111", "001", "001", "010", "010"),
+    "8": ("111", "101", "111", "101", "111"),
+    "9": ("111", "101", "111", "001", "111"),
+}
+
+
+def _draw_text_3x5(
+    img: np.ndarray,
+    text: str,
+    r0: int,
+    c0: int,
+    color: tuple[int, int, int],
+    scale: int = 2,
+) -> None:
+    h, w, _ = img.shape
+    s = max(1, int(scale))
+    # Subtle light pill background for crisp legibility on any tabletop texture
+    text_w = len(text) * 4 * s
+    text_h = 5 * s
+    br0, br1 = max(0, r0 - 1), min(h, r0 + text_h + 1)
+    bc0, bc1 = max(0, c0 - 1), min(w, c0 + text_w + 1)
+    img[br0:br1, bc0:bc1] = (0.45 * img[br0:br1, bc0:bc1] + 0.55 * 255.0).astype(np.uint8)
+    col = c0
+    for ch in text:
+        glyph = _DIGITS_3X5.get(ch)
+        if glyph is None:
+            col += 4 * s
+            continue
+        for dr, row_bits in enumerate(glyph):
+            for dc, bit in enumerate(row_bits):
+                if bit == "1":
+                    rr0, rr1 = max(0, r0 + dr * s), min(h, r0 + (dr + 1) * s)
+                    cc0, cc1 = max(0, col + dc * s), min(w, col + (dc + 1) * s)
+                    img[rr0:rr1, cc0:cc1] = color
+        col += 4 * s
+
+
+def draw_coord_grid_overlay(rgb: np.ndarray, step: int = 100) -> np.ndarray:
+    """Draw a crisp 0..1000 coordinate ruler grid (every 100 units) for accurate VLM 2D pointing."""
+    out = np.ascontiguousarray(rgb, dtype=np.uint8).copy()
+    h, w, _ = out.shape
+    scale = 2 if min(h, w) >= 220 else 1
+    for val in range(step, 1000, step):
+        r = int(round(val / 1000.0 * h))
+        c = int(round(val / 1000.0 * w))
+        if 0 <= r < h:
+            out[r, :, :] = (0.72 * out[r, :, :] + 0.28 * np.array([255, 255, 255])).astype(np.uint8)
+            _draw_text_3x5(out, str(val), max(1, min(h - 6 * scale, r - 3 * scale)), 3, (15, 15, 15), scale=scale)
+        if 0 <= c < w:
+            out[:, c, :] = (0.72 * out[:, c, :] + 0.28 * np.array([255, 255, 255])).astype(np.uint8)
+            _draw_text_3x5(out, str(val), 3, max(1, min(w - 13 * scale, c - 5 * scale)), (15, 15, 15), scale=scale)
+    return out
+
+
+def rgb_to_png_bytes(rgb: np.ndarray) -> bytes:
+    """Encode an ``(H, W, 3)`` uint8 NumPy RGB array to valid PNG bytes using stdlib ``zlib``."""
+    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w, ch = arr.shape
+    if ch != 3:
+        raise ValueError(f"Expected (H, W, 3) RGB array, got shape {arr.shape}")
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", crc)
+
+    # Prepend filter byte 0 to each scanline
+    raw_rows = b"".join(b"\x00" + arr[r].tobytes() for r in range(h))
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw_rows, level=6))
+        + _chunk(b"IEND", b"")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Generic, Zero-Object-Name System Prompt & Structured Plan Schema
+# ---------------------------------------------------------------------------
+
+GENERIC_PHYSICAL_REASONER_PROMPT = """You are a closed-loop robotic physical reasoning controller.
+You control a 7-DoF torque-controlled robot arm using ONLY 4 Universal Parametric SE(3)
+Force-Motion Primitives plus release_and_clear, DONE, and FAIL.
+
+You NEVER output raw millimeter 3D coordinates for grasping — you emit a tight 2D bounding
+box [ymin, xmin, ymax, xmax] in normalized [0, 1000] image coordinates (top-left=[0,0],
+bottom-right=[1000,1000]) plus an affordance_type, and an onboard RGB-D PCA synthesizer
+computes the exact 6-DoF grasp or surface pose from depth.
+
+AVAILABLE PRIMITIVES:
+1. "approach_and_grasp":
+   Approach an object collision-free and grasp it.
+   Required: "box_yxyx": [ymin, xmin, ymax, xmax],
+             "affordance_type": one of ["body_pinch", "handle_pull", "rim_grasp", "top_grasp"]
+   Optional: "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z" or [dx,dy,dz],
+             "params": {"max_grip_force": 45.0}
+
+2. "constrained_slide":
+   Pull, push, or slide a grasped articulated mechanism (drawer, door, lid, wiper) along a
+   coarse world direction. Onboard force control refines the exact slide axis online after
+   5 mm of motion and halts safely on EVENT_JAM if resistance exceeds max_force.
+   Required: "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z" or [dx,dy,dz],
+             "params": {"distance": 0.14, "max_force": 22.0, "release_at_end": false}
+
+3. "guarded_transport_and_place":
+   Lift the currently held object, transport it collision-free, and place it gently on a
+   target surface with 2 N touch-down release.
+   Required: "box_yxyx": [ymin, xmin, ymax, xmax] (target placement surface),
+             "affordance_type": "flat_surface"
+   Optional: "params": {"upright_lock": true, "touchdown_force": 2.0, "release_on_place": true}
+
+4. "pivot_and_pour":
+   Move the currently held vessel above a target container and tilt in SO(3) to pour contents
+   cleanly over the open rim perpendicular to the gripper jaws.
+   Required: "box_yxyx": [ymin, xmin, ymax, xmax] (target receiving container),
+             "affordance_type": "flat_surface",
+             "params": {"angle_rad": 2.0, "rate": 0.70}
+
+5. "release_and_clear":
+   Open gripper and retract arm to home posture so the camera has a clear view.
+
+6. "DONE":
+   The user's goal is VISUALLY verified as complete in the CURRENT image (never assume
+   completion solely from a previous action message — inspect the current image!).
+
+7. "FAIL":
+   The goal is physically impossible to complete safely.
+
+CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
+- DUAL-VIEW INPUT: Image 1 is the calibrated OVERHEAD view with a 0..1000 coordinate grid.
+  ALWAYS output "box_yxyx" in Image 1's coordinates. When Image 2 is attached, it is a 3/4
+  PERSPECTIVE view showing true 3D height, whether containers are open or closed, and vertical jams.
+- SINGLE-ARM CONTAINER PRECONDITION: You only have ONE gripper — you CANNOT pull a handle to
+  open a closed container while holding an object! Whenever the goal requires placing an object
+  INSIDE (or taking an object OUT OF) an enclosed container/compartment, inspect Image 2 (3/4
+  perspective view) FIRST: if the front panel is flush/closed beneath a roof or lid, you MUST
+  open it FIRST while empty-handed (approach_and_grasp handle_pull -> constrained_slide ->
+  release_and_clear), and ONLY AFTER seeing the open tray extended out in Image 2 should you
+  grasp and place the target object inside! Placing on top of a closed roof does NOT satisfy
+  "inside".
+- PRECONDITION: "constrained_slide", "guarded_transport_and_place", and "pivot_and_pour"
+  ONLY move an object that is ALREADY held in the gripper ("holding_object_likely": true).
+  If "holding_object_likely" is false, you MUST call "approach_and_grasp" FIRST!
+- NO FALSE DONE AFTER INTERRUPTS: NEVER emit "DONE" if the last action ended with EVENT_JAM,
+  EVENT_SLIP, EVENT_UNEXPECTED_CONTACT, or EVENT_GRASP_MISS, or halted short of its target stroke.
+  Inspect Image 1 and Image 2 to find the physical obstruction and resolve it before retrying.
+- VESSEL RELEASE HYGIENE: After "pivot_and_pour" succeeds, either emit "DONE" directly or set the
+  held vessel gently down on a clear open table surface via "guarded_transport_and_place" — NEVER
+  call "release_and_clear" while hovering directly above the receiving container (that drops it inside!).
+- TIGHT BOXES: Draw "box_yxyx" tightly centered on the exact target part in Image 1 (e.g., tightly
+  around the protruding handle bar itself for "handle_pull", NOT the whole cabinet).
+
+PHYSICAL INTERRUPT RECOVERY RULE:
+If the previous action returned EVENT_JAM, EVENT_SLIP, EVENT_UNEXPECTED_CONTACT, or
+EVENT_GRASP_MISS:
+  - Examine the CURRENT image carefully to identify WHY the physical failure occurred
+    (e.g., an object blocking a sliding mechanism, an obstacle in the path, or a missed grasp).
+  - Explain the physical root cause explicitly in "reasoning".
+  - Emit the next primitive that resolves the root cause (e.g., release_and_clear -> grasp &
+    relocate the blocking object -> retry the original action).
+
+Respond with STRICT JSON ONLY (no markdown fences, no extra prose outside JSON):
+{
+  "reasoning": "<brief visual + physical explanation of current state and next step>",
+  "primitive": "<one of the 7 primitives above>",
+  "box_yxyx": [ymin, xmin, ymax, xmax] or null,
+  "affordance_type": "body_pinch"|"handle_pull"|"rim_grasp"|"top_grasp"|"flat_surface"|null,
+  "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z"|[dx,dy,dz]|null,
+  "params": {}
+}
+"""
+
+
+@dataclass(frozen=True)
+class VLMPlanDecision:
+    """Structured action decision emitted by any ``VLMReasonerBackend``."""
+
+    reasoning: str
+    primitive: str
+    box_yxyx: tuple[float, float, float, float] | None = None
+    affordance_type: str | None = None
+    direction: str | list[float] | None = None
+    params: dict[str, Any] = field(default_factory=dict)
+    raw_response: str = ""
+
+
+def parse_vlm_json_decision(raw_text: str) -> VLMPlanDecision:
+    """Robustly parse JSON (even if wrapped in markdown fences) into ``VLMPlanDecision``."""
+    text = raw_text.strip()
+    # Strip ```json ... ``` fences if present
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        json_str = fence.group(1)
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError(f"VLM output did not contain a valid JSON object: {text[:240]!r}")
+        json_str = text[start : end + 1]
+
+    data = json.loads(json_str)
+    box_raw = data.get("box_yxyx")
+    box: tuple[float, float, float, float] | None = None
+    if isinstance(box_raw, (list, tuple)) and len(box_raw) == 4:
+        box = tuple(float(v) for v in box_raw)  # type: ignore[assignment]
+
+    primitive = str(data.get("primitive", "FAIL")).strip()
+    aff = data.get("affordance_type")
+    aff_str = str(aff).strip() if aff is not None else None
+    direction = data.get("direction")
+    params = data.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
+    return VLMPlanDecision(
+        reasoning=str(data.get("reasoning", "")).strip(),
+        primitive=primitive,
+        box_yxyx=box,
+        affordance_type=aff_str,
+        direction=direction,
+        params=params,
+        raw_response=raw_text,
+    )
+
+
+def build_turn_user_prompt(
+    task_prompt: str,
+    image_axes: dict[str, str],
+    proprio_summary: dict[str, Any],
+    last_telemetry: dict[str, Any] | None,
+    history: Sequence[dict[str, Any]],
+) -> str:
+    """Build the clean, task-agnostic per-turn user prompt with physical telemetry."""
+    lines = [
+        f"USER GOAL: {task_prompt}",
+        "",
+        "CAMERA IMAGE-TO-WORLD AXIS COMPASS:",
+        f"  World +X moves: {image_axes.get('+X', 'unknown')}",
+        f"  World -X moves: {image_axes.get('-X', 'unknown')}",
+        f"  World +Y moves: {image_axes.get('+Y', 'unknown')}",
+        f"  World -Y moves: {image_axes.get('-Y', 'unknown')}",
+        f"  World +Z moves: {image_axes.get('+Z', 'UP')}",
+        "",
+        f"ROBOT PROPRIOCEPTION: {json.dumps(proprio_summary)}",
+    ]
+    if history:
+        lines.append("")
+        lines.append("EXECUTED ACTION HISTORY (FACTS ONLY — any planned step NOT listed here has NOT happened yet):")
+        for item in history[-8:]:
+            lines.append(f"  - {json.dumps(item)}")
+    if last_telemetry is not None:
+        ev = str(last_telemetry.get("event", ""))
+        lines.append("")
+        lines.append(f"LAST EXECUTION TELEMETRY: {json.dumps(last_telemetry)}")
+        if ev in ("EVENT_JAM", "EVENT_SLIP", "EVENT_UNEXPECTED_CONTACT", "EVENT_GRASP_MISS"):
+            lines.append(
+                f"PHYSICAL INTERRUPT ({ev}): The arm has halted in compliant hold. "
+                "Look at the CURRENT image, explain WHY this physical anomaly happened, "
+                "and output the next primitive to resolve it."
+            )
+    lines.append("")
+    lines.append("Inspect the attached current camera image and return STRICT JSON for the SINGLE next action.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Abstract Base Class
+# ---------------------------------------------------------------------------
+
+class VLMReasonerBackend(ABC):
+    """Pluggable interface for all VLM physical reasoning backends."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        ...
+
+    @abstractmethod
+    def decide_next_action(
+        self,
+        *,
+        rgb: np.ndarray,
+        task_prompt: str,
+        image_axes: dict[str, str],
+        proprio_summary: dict[str, Any],
+        last_telemetry: dict[str, Any] | None = None,
+        history: Sequence[dict[str, Any]] = (),
+        step_index: int = 0,
+        aux_rgb: np.ndarray | None = None,
+    ) -> VLMPlanDecision:
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Safe Credential Discovery Helper (NEVER logs or prints secret values!)
+# ---------------------------------------------------------------------------
+
+def _load_env_file_vars(path: Path) -> dict[str, str]:
+    vals: dict[str, str] = {}
+    try:
+        if not path.is_file():
+            return vals
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and v:
+                vals[k] = v
+    except OSError:
+        return vals
+    return vals
+
+
+def _lookup_secret(keys: Sequence[str]) -> str | None:
+    for k in keys:
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    repo_env = Path(__file__).resolve().parent.parent / ".env"
+    home_tori_env = Path.home() / ".tori" / ".env"
+    for p in (repo_env, home_tori_env):
+        parsed = _load_env_file_vars(p)
+        for k in keys:
+            if k in parsed and parsed[k]:
+                return parsed[k]
+    return None
+
+
+def _adc_credentials_path() -> Path:
+    return Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+
+
+def _read_adc_json() -> dict[str, Any] | None:
+    path = _adc_credentials_path()
+    try:
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _get_gcloud_adc_token() -> tuple[str | None, str | None]:
+    """Return ``(bearer_token, gcp_project)`` from ADC JSON OAuth2 refresh or ``gcloud`` CLI."""
+    adc = _read_adc_json()
+    project = _lookup_secret(("GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT", "GCLOUD_PROJECT"))
+    if not project and isinstance(adc, dict):
+        project = str(adc.get("quota_project_id") or "").strip() or None
+    if not project:
+        try:
+            r = subprocess.run(
+                ["gcloud", "config", "get-value", "project"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip() and r.stdout.strip() != "(unset)":
+                project = r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            project = None
+
+    if isinstance(adc, dict) and all(k in adc for k in ("client_id", "client_secret", "refresh_token")):
+        try:
+            resp = requests.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "client_id": adc["client_id"],
+                    "client_secret": adc["client_secret"],
+                    "refresh_token": adc["refresh_token"],
+                    "grant_type": "refresh_token",
+                },
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                tok = str(resp.json().get("access_token") or "").strip()
+                if tok:
+                    return tok, project
+        except requests.RequestException:
+            pass
+
+    for cmd in (
+        ["gcloud", "auth", "application-default", "print-access-token"],
+        ["gcloud", "auth", "print-access-token"],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=6, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip(), project
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None, project
+
+
+def _extract_non_thought_text(response_body: dict[str, Any]) -> str:
+    """Skip Gemini 4 thinking parts (``thought: true``) and return the final answer text."""
+    parts = response_body["candidates"][0]["content"]["parts"]
+    for part in reversed(parts):
+        if isinstance(part, dict) and not part.get("thought") and part.get("text"):
+            return str(part["text"])
+    return str(parts[-1]["text"])
+
+
+# ---------------------------------------------------------------------------
+# Backend 1: Vertex AI Gemini 4 Vision (ADC v1beta1 + x-goog-user-project OR Express Key)
+# ---------------------------------------------------------------------------
+
+class VertexAIGeminiBackend(VLMReasonerBackend):
+    """Primary Heavy Reasoning Backend via Google Cloud Vertex AI ``v1beta1`` (``gemini-4-argon``)."""
+
+    DEFAULT_MODELS: tuple[str, ...] = (
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    )
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        api_key: str | None = None,
+        project: str | None = None,
+        location: str | None = None,
+        thinking_level: str = "MEDIUM",
+        draw_grid: bool = True,
+        timeout_s: float = 60.0,
+    ) -> None:
+        self.model = model or _lookup_secret(("VERTEX_MODEL", "GEMINI_MODEL")) or self.DEFAULT_MODELS[0]
+        self._api_key = api_key or _lookup_secret(("VERTEX_API_KEY", "GOOGLE_CLOUD_API_KEY"))
+        adc = _read_adc_json()
+        adc_proj = str(adc.get("quota_project_id") or "").strip() if isinstance(adc, dict) else ""
+        self._project = (
+            project
+            or _lookup_secret(("GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT", "GCLOUD_PROJECT"))
+            or adc_proj
+            or None
+        )
+        self._location = location or _lookup_secret(("GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION")) or "global"
+        self.thinking_level = str(thinking_level)
+        self.draw_grid = bool(draw_grid)
+        self.timeout_s = float(timeout_s)
+        self._cached_token: str = ""
+        self._token_expires_at: float = 0.0
+        self._last_served_model: str = self.model
+
+    @property
+    def name(self) -> str:
+        mode = "adc" if _read_adc_json() is not None or not self._api_key else "api_key"
+        return f"vertex_ai:{self._last_served_model}({mode})"
+
+    @classmethod
+    def is_available(cls) -> bool:
+        if _read_adc_json() is not None:
+            return True
+        if _lookup_secret(("VERTEX_API_KEY", "GOOGLE_CLOUD_API_KEY")):
+            return True
+        token, proj = _get_gcloud_adc_token()
+        return bool(token and proj)
+
+    def _get_token_and_project(self) -> tuple[str | None, str | None]:
+        import time
+
+        now = time.time()
+        if self._cached_token and now < self._token_expires_at and self._project:
+            return self._cached_token, self._project
+        tok, detected_proj = _get_gcloud_adc_token()
+        proj = self._project or detected_proj
+        if tok:
+            self._cached_token = tok
+            self._token_expires_at = now + 3000.0
+        if proj:
+            self._project = proj
+        return tok, proj
+
+    def _generation_config(self, target_model: str) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "temperature": 0.1,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+        }
+        m_low = target_model.lower()
+        if any(k in m_low for k in ("gemini-4", "gemini-3", "argon", "hydrogen", "carbon")):
+            cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        elif "2.5" in m_low:
+            cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        return cfg
+
+    def decide_next_action(
+        self,
+        *,
+        rgb: np.ndarray,
+        task_prompt: str,
+        image_axes: dict[str, str],
+        proprio_summary: dict[str, Any],
+        last_telemetry: dict[str, Any] | None = None,
+        history: Sequence[dict[str, Any]] = (),
+        step_index: int = 0,
+        aux_rgb: np.ndarray | None = None,
+    ) -> VLMPlanDecision:
+        img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
+        b64_png = base64.b64encode(rgb_to_png_bytes(img)).decode("ascii")
+        user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
+
+        user_parts: list[dict[str, Any]] = [
+            {"text": "Image 1 (OVERHEAD calibrated view with 0..1000 coordinate grid — ALWAYS output box_yxyx in Image 1 coordinates):"},
+            {"inlineData": {"mimeType": "image/png", "data": b64_png}},
+        ]
+        if aux_rgb is not None:
+            b64_aux = base64.b64encode(rgb_to_png_bytes(aux_rgb)).decode("ascii")
+            user_parts.extend(
+                [
+                    {"text": "Image 2 (3/4 PERSPECTIVE view — inspect 3D height, open/closed containers, and physical obstructions):"},
+                    {"inlineData": {"mimeType": "image/png", "data": b64_aux}},
+                ]
+            )
+        user_parts.append({"text": user_text})
+
+        candidates = [self.model] + [m for m in self.DEFAULT_MODELS if m != self.model]
+        token, proj = self._get_token_and_project()
+        use_adc = bool(token and proj)
+        if not use_adc and not self._api_key:
+            raise RuntimeError(
+                "VertexAIGeminiBackend requires active Vertex ADC (~/.config/gcloud/application_default_credentials.json + "
+                "GOOGLE_CLOUD_PROJECT) or VERTEX_API_KEY."
+            )
+
+        import time
+
+        last_err = ""
+        for cand_model in candidates:
+            payload = {
+                "systemInstruction": {"parts": [{"text": GENERIC_PHYSICAL_REASONER_PROMPT}]},
+                "contents": [{"role": "user", "parts": user_parts}],
+                "generationConfig": self._generation_config(cand_model),
+            }
+            headers = {"Content-Type": "application/json"}
+            if use_adc:
+                loc = self._location
+                host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+                url = (
+                    f"https://{host}/v1beta1/projects/{proj}/locations/{loc}/publishers/google/"
+                    f"models/{cand_model}:generateContent"
+                )
+                headers["Authorization"] = f"Bearer {token}"
+                headers["x-goog-user-project"] = str(proj)
+                params: dict[str, str] = {}
+            else:
+                url = (
+                    f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
+                    f"{cand_model}:generateContent"
+                )
+                params = {"key": str(self._api_key)}
+
+            # Retry once briefly on primary model for transient 429/503, then fail over quickly
+            resp = None
+            max_attempts = 2 if cand_model == candidates[0] else 1
+            for attempt in range(max_attempts):
+                resp = requests.post(url, headers=headers, params=params, json=payload, timeout=self.timeout_s)
+                if resp.status_code == 200:
+                    self._last_served_model = cand_model
+                    raw_text = _extract_non_thought_text(resp.json())
+                    return parse_vlm_json_decision(raw_text)
+                last_err = f"model={cand_model} HTTP {resp.status_code}: {resp.text[:240]}"
+                if resp.status_code in (429, 503) and attempt + 1 < max_attempts:
+                    time.sleep(1.5)
+                    continue
+                break
+            if resp is not None and resp.status_code not in (404, 429, 503):
+                break
+        raise RuntimeError(f"Vertex AI request failed ({last_err})")
+
+
+# ---------------------------------------------------------------------------
+# Backend 2: Gemini Vision API (Google AI Studio — GEMINI_API_KEY)
+# ---------------------------------------------------------------------------
+
+class GeminiVisionBackend(VLMReasonerBackend):
+    """Heavy Reasoning Backend via Google AI Studio REST API (``GEMINI_API_KEY``)."""
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        api_key: str | None = None,
+        draw_grid: bool = True,
+        timeout_s: float = 45.0,
+    ) -> None:
+        self.model = model or _lookup_secret(("GEMINI_MODEL",)) or "gemini-4-argon"
+        self._api_key = api_key or _lookup_secret(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+        self.draw_grid = bool(draw_grid)
+        self.timeout_s = float(timeout_s)
+
+    @property
+    def name(self) -> str:
+        return f"gemini_vision:{self.model}"
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return bool(_lookup_secret(("GEMINI_API_KEY", "GOOGLE_API_KEY")))
+
+    def decide_next_action(
+        self,
+        *,
+        rgb: np.ndarray,
+        task_prompt: str,
+        image_axes: dict[str, str],
+        proprio_summary: dict[str, Any],
+        last_telemetry: dict[str, Any] | None = None,
+        history: Sequence[dict[str, Any]] = (),
+        step_index: int = 0,
+        aux_rgb: np.ndarray | None = None,
+    ) -> VLMPlanDecision:
+        if not self._api_key:
+            raise RuntimeError("GeminiVisionBackend requires GEMINI_API_KEY in environment or .env.")
+        img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
+        b64_png = base64.b64encode(rgb_to_png_bytes(img)).decode("ascii")
+        user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
+
+        parts: list[dict[str, Any]] = [
+            {"text": "Image 1 (OVERHEAD calibrated view with 0..1000 coordinate grid — use this image for box_yxyx):"},
+            {"inline_data": {"mime_type": "image/png", "data": b64_png}},
+        ]
+        if aux_rgb is not None:
+            b64_aux = base64.b64encode(rgb_to_png_bytes(aux_rgb)).decode("ascii")
+            parts.extend(
+                [
+                    {"text": "Image 2 (3/4 PERSPECTIVE view — inspect 3D height, open/closed containers, and obstructions):"},
+                    {"inline_data": {"mime_type": "image/png", "data": b64_aux}},
+                ]
+            )
+        parts.append({"text": user_text})
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": GENERIC_PHYSICAL_REASONER_PROMPT}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 2048,
+                "responseMimeType": "application/json",
+            },
+        }
+        resp = requests.post(url, params={"key": self._api_key}, json=payload, timeout=self.timeout_s)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Gemini Vision API failed (HTTP {resp.status_code}): {resp.text[:320]}")
+        raw_text = _extract_non_thought_text(resp.json())
+        return parse_vlm_json_decision(raw_text)
+
+
+# ---------------------------------------------------------------------------
+# Backend 3: Offline / Zero-Cost Local Qwen2.5-VL (Apple M4 MPS / HF or Ollama)
+# ---------------------------------------------------------------------------
+
+class Qwen25VLBackend(VLMReasonerBackend):
+    """Offline/Zero-Cost Local Default: ``Qwen/Qwen2.5-VL-3B-Instruct`` (MPS/HF) or Ollama."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "Qwen/Qwen2.5-VL-3B-Instruct",
+        ollama_model: str = "qwen2.5vl:3b",
+        ollama_url: str = "http://127.0.0.1:11434",
+        prefer_ollama: bool = False,
+        draw_grid: bool = True,
+        timeout_s: float = 90.0,
+    ) -> None:
+        self.model_id = str(model_id)
+        self.ollama_model = str(ollama_model)
+        self.ollama_url = ollama_url.rstrip("/")
+        self.prefer_ollama = bool(prefer_ollama)
+        self.draw_grid = bool(draw_grid)
+        self.timeout_s = float(timeout_s)
+        self._hf_model: Any = None
+        self._hf_processor: Any = None
+        self._hf_device: str = "cpu"
+
+    @property
+    def name(self) -> str:
+        return f"qwen25vl:{self.ollama_model if self.prefer_ollama else self.model_id}"
+
+    def _ollama_reachable(self) -> bool:
+        try:
+            r = requests.get(f"{self.ollama_url}/api/tags", timeout=1.5)
+            return r.status_code == 200
+        except requests.RequestException:
+            return False
+
+    def _decide_via_ollama(
+        self, img: np.ndarray, user_text: str, aux_img: np.ndarray | None = None
+    ) -> VLMPlanDecision:
+        imgs = [base64.b64encode(rgb_to_png_bytes(img)).decode("ascii")]
+        if aux_img is not None:
+            imgs.append(base64.b64encode(rgb_to_png_bytes(aux_img)).decode("ascii"))
+        payload = {
+            "model": self.ollama_model,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.1},
+            "messages": [
+                {"role": "system", "content": GENERIC_PHYSICAL_REASONER_PROMPT},
+                {"role": "user", "content": user_text, "images": imgs},
+            ],
+        }
+        resp = requests.post(f"{self.ollama_url}/api/chat", json=payload, timeout=self.timeout_s)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Ollama Qwen2.5-VL failed (HTTP {resp.status_code}): {resp.text[:300]}")
+        raw_text = resp.json()["message"]["content"]
+        return parse_vlm_json_decision(raw_text)
+
+    def _ensure_hf_loaded(self) -> None:
+        if self._hf_model is not None:
+            return
+        try:
+            import torch
+            from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+        except ImportError as exc:
+            raise RuntimeError(
+                "Qwen25VLBackend local HF inference requires `torch`, `transformers`, and `Pillow` "
+                "(or run a local Ollama server with `qwen2.5vl:3b`)."
+            ) from exc
+
+        token = _lookup_secret(("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"))
+        if torch.backends.mps.is_available():
+            self._hf_device = "mps"
+            dtype = torch.float16
+        elif torch.cuda.is_available():
+            self._hf_device = "cuda"
+            dtype = torch.bfloat16
+        else:
+            self._hf_device = "cpu"
+            dtype = torch.float32
+
+        self._hf_processor = AutoProcessor.from_pretrained(self.model_id, token=token)
+        self._hf_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            self.model_id,
+            torch_dtype=dtype,
+            token=token,
+        ).to(self._hf_device)
+        self._hf_model.eval()
+
+    def _decide_via_hf(
+        self, img: np.ndarray, user_text: str, aux_img: np.ndarray | None = None
+    ) -> VLMPlanDecision:
+        self._ensure_hf_loaded()
+        import torch
+        from PIL import Image
+
+        pil_img = Image.fromarray(img, mode="RGB")
+        pil_list = [pil_img]
+        content: list[dict[str, Any]] = [{"type": "image", "image": pil_img}]
+        if aux_img is not None:
+            pil_aux = Image.fromarray(aux_img, mode="RGB")
+            pil_list.append(pil_aux)
+            content.append({"type": "image", "image": pil_aux})
+        content.append({"type": "text", "text": user_text})
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": GENERIC_PHYSICAL_REASONER_PROMPT}]},
+            {"role": "user", "content": content},
+        ]
+        prompt_text = self._hf_processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self._hf_processor(text=[prompt_text], images=pil_list, return_tensors="pt").to(
+            self._hf_device
+        )
+        with torch.no_grad():
+            out_ids = self._hf_model.generate(**inputs, max_new_tokens=384, do_sample=False)
+        gen_ids = out_ids[:, inputs["input_ids"].shape[1] :]
+        raw_text = self._hf_processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
+        return parse_vlm_json_decision(raw_text)
+
+    def decide_next_action(
+        self,
+        *,
+        rgb: np.ndarray,
+        task_prompt: str,
+        image_axes: dict[str, str],
+        proprio_summary: dict[str, Any],
+        last_telemetry: dict[str, Any] | None = None,
+        history: Sequence[dict[str, Any]] = (),
+        step_index: int = 0,
+        aux_rgb: np.ndarray | None = None,
+    ) -> VLMPlanDecision:
+        img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
+        user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
+        if self.prefer_ollama or self._ollama_reachable():
+            return self._decide_via_ollama(img, user_text, aux_img=aux_rgb)
+        return self._decide_via_hf(img, user_text, aux_img=aux_rgb)
+
+
+# ---------------------------------------------------------------------------
+# Backend 4: Deterministic Mock / Dry-Run Backend (< 5s CI/pytest verification)
+# ---------------------------------------------------------------------------
+
+MockPlannerFn = Callable[
+    [int, np.ndarray, str, dict[str, Any] | None, Sequence[dict[str, Any]]],
+    VLMPlanDecision,
+]
+
+
+class MockVLMBackend(VLMReasonerBackend):
+    """Deterministic zero-API, zero-download backend for fast CI/pytest verification."""
+
+    def __init__(
+        self,
+        plan: Sequence[VLMPlanDecision] | None = None,
+        *,
+        planner_fn: MockPlannerFn | None = None,
+    ) -> None:
+        if plan is None and planner_fn is None:
+            raise ValueError("MockVLMBackend requires either `plan` sequence or `planner_fn`.")
+        self._plan = list(plan) if plan is not None else []
+        self._planner_fn = planner_fn
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def name(self) -> str:
+        return "mock_vlm"
+
+    def decide_next_action(
+        self,
+        *,
+        rgb: np.ndarray,
+        task_prompt: str,
+        image_axes: dict[str, str],
+        proprio_summary: dict[str, Any],
+        last_telemetry: dict[str, Any] | None = None,
+        history: Sequence[dict[str, Any]] = (),
+        step_index: int = 0,
+        aux_rgb: np.ndarray | None = None,
+    ) -> VLMPlanDecision:
+        self.calls.append(
+            {
+                "step_index": step_index,
+                "rgb_shape": tuple(rgb.shape),
+                "aux_rgb_shape": tuple(aux_rgb.shape) if aux_rgb is not None else None,
+                "task_prompt": task_prompt,
+                "image_axes": dict(image_axes),
+                "proprio_summary": dict(proprio_summary),
+                "last_telemetry": dict(last_telemetry) if last_telemetry is not None else None,
+            }
+        )
+        if self._planner_fn is not None:
+            return self._planner_fn(step_index, rgb, task_prompt, last_telemetry, history)
+        if step_index < len(self._plan):
+            return self._plan[step_index]
+        return VLMPlanDecision(reasoning="Scripted mock plan exhausted.", primitive="DONE")
+
+
+# ---------------------------------------------------------------------------
+# Factory: Pluggable Auto-Selection
+# ---------------------------------------------------------------------------
+
+def create_vlm_backend(
+    mode: str = "auto",
+    *,
+    model: str | None = None,
+    thinking_level: str = "MEDIUM",
+    mock_plan: Sequence[VLMPlanDecision] | None = None,
+    mock_fn: MockPlannerFn | None = None,
+) -> VLMReasonerBackend:
+    """Create a pluggable ``VLMReasonerBackend`` cleanly.
+
+    Modes:
+      - ``"vertex"``: ``VertexAIGeminiBackend`` (Vertex API Key or gcloud ADC)
+      - ``"gemini"``: ``GeminiVisionBackend`` (``GEMINI_API_KEY``)
+      - ``"qwen"``:   ``Qwen25VLBackend`` (local M4 MPS / Ollama)
+      - ``"mock"``:   ``MockVLMBackend`` (deterministic tests)
+      - ``"auto"``:   Vertex AI -> Gemini API -> Local Qwen2.5-VL
+    """
+    m = mode.strip().lower()
+    if m == "mock":
+        return MockVLMBackend(plan=mock_plan, planner_fn=mock_fn)
+    if m == "vertex":
+        return VertexAIGeminiBackend(model=model, thinking_level=thinking_level)
+    if m == "gemini":
+        return GeminiVisionBackend(model=model)
+    if m == "qwen":
+        return Qwen25VLBackend(model_id=model or "Qwen/Qwen2.5-VL-3B-Instruct")
+    if m == "auto":
+        if VertexAIGeminiBackend.is_available():
+            return VertexAIGeminiBackend(model=model, thinking_level=thinking_level)
+        if GeminiVisionBackend.is_available():
+            return GeminiVisionBackend(model=model)
+        return Qwen25VLBackend(model_id=model or "Qwen/Qwen2.5-VL-3B-Instruct")
+    raise ValueError(f"Unknown VLM backend mode: {mode!r}")

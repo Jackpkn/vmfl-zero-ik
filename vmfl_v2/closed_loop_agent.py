@@ -1,0 +1,330 @@
+"""True Closed-Loop Physical Reasoning & Recovery Orchestrator (VLM <-> MIHC Bridge).
+
+Connects:
+  - ``RealRobotSensorBoundary``  (raw RGB-D + robot-only proprioception; blocks sim cheats)
+  - ``VLMReasonerBackend``       (pluggable Vertex AI / Gemini / Qwen2.5-VL / Mock)
+  - ``RGBDAffordanceSynthesizer``(RANSAC plane + raw-depth obstacles + PCA 6-DoF grasp poses)
+  - ``UniversalSE3Primitives``   (4 universal force-motion primitives + 1 kHz MIHC interrupts)
+
+Closed-Loop Cycle:
+  1. Capture strictly fresh raw RGB-D frame + proprioception from ``RealRobotSensorBoundary``.
+  2. Ask ``VLMReasonerBackend`` for the single next universal primitive + (2D box, affordance,
+     coarse direction, continuous params).
+  3. Synthesize exact millimeter 6-DoF pose & live 3D obstacle map purely from raw RGB-D.
+  4. Execute on the 1 kHz Physics/Safety Cerebellum (3D Harmonic PDE + MIHC + Zero-IK RPFC).
+  5. If ANY physical interrupt fires (``EVENT_JAM``, ``EVENT_SLIP``, ``EVENT_UNEXPECTED_CONTACT``,
+     ``EVENT_GRASP_MISS``), hold compliantly, capture a NEW RGB-D frame, and send BOTH the new
+     image and physical telemetry back to the VLM to diagnose WHY it failed and re-plan!
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from vmfl_v2.rgbd_affordance import (
+    GraspPose6D,
+    RGBDAffordanceSynthesizer,
+    parse_coarse_direction,
+)
+from vmfl_v2.sensor_boundary import (
+    RealRobotSensorBoundary,
+    describe_image_world_axes,
+)
+from vmfl_v2.universal_primitives import (
+    PhysicalEvent,
+    PhysicalExecutionResult,
+    UniversalSE3Primitives,
+)
+from vmfl_v2.vlm_reasoner import VLMPlanDecision, VLMReasonerBackend
+
+
+@dataclass(frozen=True)
+class TurnRecord:
+    """Complete audit record of one closed-loop See -> Reason -> Synthesize -> Execute turn."""
+
+    turn_index: int
+    decision: VLMPlanDecision
+    synthesized_pose: GraspPose6D | None
+    n_obstacles_detected: int
+    execution: PhysicalExecutionResult | None
+
+
+@dataclass(frozen=True)
+class EpisodeTrace:
+    """Full trace of a closed-loop physical reasoning episode."""
+
+    task_prompt: str
+    backend_name: str
+    status: str  # "DONE" | "FAIL" | "MAX_TURNS"
+    turns: list[TurnRecord] = field(default_factory=list)
+    interrupts_encountered: list[str] = field(default_factory=list)
+    total_sim_steps: int = 0
+
+
+class ClosedLoopPhysicalReasoner:
+    """Zero-hardcode closed-loop VLM <-> RGB-D PCA <-> Universal SE(3) MIHC agent."""
+
+    def __init__(
+        self,
+        boundary: RealRobotSensorBoundary,
+        backend: VLMReasonerBackend,
+        *,
+        synthesizer: RGBDAffordanceSynthesizer | None = None,
+        primitives: UniversalSE3Primitives | None = None,
+        camera_name: str = "overhead_cam",
+        aux_camera_name: str | None = "front_cam",
+        img_width: int = 320,
+        img_height: int = 240,
+    ) -> None:
+        if not isinstance(boundary, RealRobotSensorBoundary):
+            raise TypeError(
+                "ClosedLoopPhysicalReasoner strictly requires a RealRobotSensorBoundary."
+            )
+        self.boundary = boundary
+        self.backend = backend
+        self.synthesizer = synthesizer or RGBDAffordanceSynthesizer()
+        self.primitives = primitives or UniversalSE3Primitives(boundary)
+        self.camera_name = str(camera_name)
+        self.aux_camera_name = str(aux_camera_name) if aux_camera_name else None
+        self.img_width = int(img_width)
+        self.img_height = int(img_height)
+
+    def run_task(
+        self,
+        task_prompt: str,
+        *,
+        max_turns: int = 12,
+        clear_view_on_interrupt: bool = False,
+        on_turn_status: Any | None = None,
+    ) -> EpisodeTrace:
+        """Execute an open-ended task closed-loop until VLM verifies DONE or max_turns."""
+        turns: list[TurnRecord] = []
+        history: list[dict[str, Any]] = []
+        interrupts: list[str] = []
+        last_telemetry: dict[str, Any] | None = None
+        total_steps = 0
+        status = "MAX_TURNS"
+
+        for turn in range(int(max_turns)):
+            # 1. Capture fresh sanitized Dual-View RGB-D (overhead + optional 3/4 perspective) + proprioception
+            rgbd = self.boundary.capture_rgbd(
+                camera_name=self.camera_name,
+                width=self.img_width,
+                height=self.img_height,
+            )
+            aux_rgb: np.ndarray | None = None
+            if self.aux_camera_name:
+                try:
+                    aux_frame = self.boundary.capture_rgbd(
+                        camera_name=self.aux_camera_name,
+                        width=self.img_width,
+                        height=self.img_height,
+                    )
+                    aux_rgb = aux_frame.rgb
+                except Exception:
+                    aux_rgb = None
+            proprio = self.boundary.get_proprioception()
+            image_axes = describe_image_world_axes(rgbd)
+            proprio_summary = {
+                "ee_pos_m": [round(float(x), 3) for x in proprio.ee_pos],
+                "jaw_width_mm": round(float(proprio.finger_width_m) * 1000.0, 1),
+                "holding_object_likely": bool(0.004 < proprio.finger_width_m < 0.072),
+            }
+
+            # 2. Ask pluggable VLM backend for next universal primitive (Dual-View!)
+            decision = self.backend.decide_next_action(
+                rgb=rgbd.rgb,
+                task_prompt=task_prompt,
+                image_axes=image_axes,
+                proprio_summary=proprio_summary,
+                last_telemetry=last_telemetry,
+                history=history,
+                step_index=turn,
+                aux_rgb=aux_rgb,
+            )
+
+            prim = decision.primitive.strip()
+            if on_turn_status is not None:
+                on_turn_status(turn, prim, "RUNNING", decision.reasoning[:80])
+            if prim == "DONE":
+                turns.append(TurnRecord(turn, decision, None, 0, None))
+                status = "DONE"
+                if on_turn_status is not None:
+                    on_turn_status(turn, prim, "DONE", decision.reasoning[:80])
+                break
+            if prim == "FAIL":
+                turns.append(TurnRecord(turn, decision, None, 0, None))
+                status = "FAIL"
+                if on_turn_status is not None:
+                    on_turn_status(turn, prim, "FAIL", decision.reasoning[:80])
+                break
+
+            # 3. Raw-depth RANSAC tabletop plane + PCA pose synthesis + 3D obstacles
+            table_plane = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
+            pose_6d: GraspPose6D | None = None
+            obstacles = []
+            exec_result: PhysicalExecutionResult | None = None
+
+            if prim == "release_and_clear":
+                self.primitives.release_and_clear_view()
+                st_after = self.boundary.get_proprioception()
+                exec_result = PhysicalExecutionResult(
+                    primitive="release_and_clear",
+                    event=PhysicalEvent.SUCCESS,
+                    success=True,
+                    message="Released gripper and cleared camera view at home posture.",
+                    start_pos=proprio.ee_pos.copy(),
+                    end_pos=st_after.ee_pos.copy(),
+                    distance_moved_m=float(np.linalg.norm(st_after.ee_pos - proprio.ee_pos)),
+                    target_distance_m=0.0,
+                    peak_force_n=0.0,
+                    final_force_vec=np.zeros(3),
+                    estimated_payload_n=0.0,
+                    refined_axis=None,
+                    jaw_width_m=st_after.finger_width_m,
+                    steps_taken=0,
+                )
+
+            elif prim == "approach_and_grasp":
+                if decision.box_yxyx is None:
+                    raise ValueError("approach_and_grasp requires a 2D box_yxyx from the VLM.")
+                aff = decision.affordance_type or "body_pinch"
+                pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                    rgbd,
+                    decision.box_yxyx,
+                    affordance_type=aff,
+                    proprio=proprio,
+                    table_plane=table_plane,
+                    direction_hint=decision.direction,
+                )
+                obstacles = self.synthesizer.extract_scene_obstacles(
+                    rgbd,
+                    proprio,
+                    table_plane,
+                    exclude_centers=[pose_6d.position, proprio.ee_pos],
+                )
+                # Always trust metric RGB-D PCA gripper_width_m (never let a 2D VLM guess shrink
+                # pre-grasp jaw opening below the measured 3D object span!).
+                exec_result = self.primitives.approach_and_grasp(
+                    pose_6d,
+                    width=None,
+                    max_grip_force=float(decision.params.get("max_grip_force", 45.0)),
+                    obstacles=obstacles,
+                )
+
+            elif prim == "constrained_slide":
+                axis_vec = parse_coarse_direction(decision.direction)
+                if axis_vec is None:
+                    axis_vec = parse_coarse_direction(decision.params.get("axis_vec"))
+                if axis_vec is None:
+                    raise ValueError("constrained_slide requires a 3D `direction` or `params.axis_vec`.")
+                comp_ax = parse_coarse_direction(decision.params.get("compliance_axis"))
+                exec_result = self.primitives.constrained_slide(
+                    axis_vec=axis_vec,
+                    distance=float(decision.params.get("distance", 0.14)),
+                    max_force=float(decision.params.get("max_force", 22.0)),
+                    compliance_axis=comp_ax,
+                    pull_speed=float(decision.params.get("pull_speed", 0.085)),
+                    release_at_end=bool(decision.params.get("release_at_end", False)),
+                )
+
+            elif prim == "guarded_transport_and_place":
+                if decision.box_yxyx is None:
+                    raise ValueError("guarded_transport_and_place requires a target `box_yxyx`.")
+                pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                    rgbd,
+                    decision.box_yxyx,
+                    affordance_type=decision.affordance_type or "flat_surface",
+                    proprio=proprio,
+                    table_plane=table_plane,
+                    direction_hint=decision.direction,
+                )
+                obstacles = self.synthesizer.extract_scene_obstacles(
+                    rgbd,
+                    proprio,
+                    table_plane,
+                    exclude_centers=[pose_6d.position, proprio.ee_pos],
+                )
+                exec_result = self.primitives.guarded_transport_and_place(
+                    pose_6d,
+                    upright_lock=bool(decision.params.get("upright_lock", True)),
+                    touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
+                    obstacles=obstacles,
+                    release_on_place=bool(decision.params.get("release_on_place", True)),
+                )
+
+            elif prim == "pivot_and_pour":
+                if decision.box_yxyx is None:
+                    raise ValueError("pivot_and_pour requires a target container `box_yxyx`.")
+                pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                    rgbd,
+                    decision.box_yxyx,
+                    affordance_type=decision.affordance_type or "flat_surface",
+                    proprio=proprio,
+                    table_plane=table_plane,
+                    direction_hint=decision.direction,
+                )
+                obstacles = self.synthesizer.extract_scene_obstacles(
+                    rgbd,
+                    proprio,
+                    table_plane,
+                    exclude_centers=[pose_6d.position, proprio.ee_pos],
+                )
+                # Target spout pouring point cleanly centered ~6.2 cm above receiving container rim
+                pour_pt = pose_6d.position.copy()
+                pour_pt[2] = max(float(pose_6d.object_top_z) + 0.062, 0.110)
+                pour_axis = parse_coarse_direction(decision.params.get("pour_axis") or decision.direction)
+                exec_result = self.primitives.pivot_and_pour(
+                    axis_point=pour_pt,
+                    angle_rad=float(decision.params.get("angle_rad", 2.15)),
+                    rate=float(decision.params.get("rate", 0.70)),
+                    pour_axis=pour_axis,
+                    obstacles=obstacles,
+                )
+
+            else:
+                raise ValueError(f"Unsupported primitive emitted by VLM: {prim!r}")
+
+            turns.append(TurnRecord(turn, decision, pose_6d, len(obstacles), exec_result))
+            assert exec_result is not None
+            total_steps += exec_result.steps_taken
+            last_telemetry = exec_result.to_vlm_telemetry()
+            st_post = self.boundary.get_proprioception()
+            holding_after = bool(0.004 < st_post.finger_width_m < 0.072)
+            # Store strictly FACTUAL executed outcomes (never unexecuted future-plan prose!)
+            # plus brief grasp context only for what was actually grasped, so the model remembers
+            # why it picked up an object without confusing planned slides with executed slides.
+            entry: dict[str, Any] = {
+                "turn": turn,
+                "executed_primitive": prim,
+                "direction": decision.direction,
+                "event": exec_result.event.value,
+                "moved_m": round(float(exec_result.distance_moved_m), 3),
+                "peak_force_n": round(float(exec_result.peak_force_n), 1),
+                "holding_after": holding_after,
+                "result": exec_result.message[:120],
+            }
+            if prim == "approach_and_grasp" and holding_after:
+                entry["grasped_for"] = decision.affordance_type or "object"
+            history.append(entry)
+            if on_turn_status is not None:
+                on_turn_status(turn, prim, exec_result.event.value, exec_result.message[:80])
+
+            # 4. Physical Interrupt Bridge -> retract arm out of camera line-of-sight on empty-hand
+            #    grasp misses so the fresh RGB frame for VLM re-reasoning is completely unobstructed!
+            if exec_result.event != PhysicalEvent.SUCCESS:
+                interrupts.append(exec_result.event.value)
+                if clear_view_on_interrupt or exec_result.event == PhysicalEvent.EVENT_GRASP_MISS:
+                    self.primitives.release_and_clear_view()
+
+        return EpisodeTrace(
+            task_prompt=task_prompt,
+            backend_name=self.backend.name,
+            status=status,
+            turns=turns,
+            interrupts_encountered=interrupts,
+            total_sim_steps=total_steps,
+        )
