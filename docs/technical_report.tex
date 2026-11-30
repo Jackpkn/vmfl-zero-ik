@@ -4,6 +4,7 @@
 \usepackage{amsmath,amssymb,amsfonts,bm}
 \usepackage{booktabs}
 \usepackage{graphicx}
+\graphicspath{{assets/}{../assets/}{./}}
 \usepackage{xcolor}
 \usepackage{hyperref}
 \usepackage{algorithm}
@@ -303,8 +304,10 @@ All experiments execute strictly through \texttt{LiberoSensorBoundary} (Official
 
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\textwidth]{../assets/libero_6proof_preview.jpg}
-    \caption{3$\times$2 summary wall of six Official MuJoCo LIBERO zero-shot runs (\texttt{agentview} + wrist camera), executed with zero LIBERO demonstrations and zero simulator ground-truth access. Top row: \texttt{libero\_spatial[0]} bowl-on-plate (PASS), \texttt{libero\_goal[6]} cream-cheese-in-bowl (PASS), \texttt{libero\_goal[4]} bowl-on-cabinet-top via 3D Harmonic PDE (PASS). Bottom row: \texttt{libero\_goal[6]} under calibrated-mount \texttt{R1\_CamBump} $-15^\circ$ yaw knock (PASS), \texttt{libero\_goal[0]} frontal articulated drawer pull ($14.5\text{ cm}$ @ $6.1\text{ N}$, top drawer boxed by VLM), and \texttt{libero\_goal[8]} bowl-on-plate (PASS).}
+    \href{https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4}{%
+        \includegraphics[width=\textwidth]{libero_6proof_preview.jpg}%
+    }
+    \caption{3$\times$2 summary wall of six Official MuJoCo LIBERO zero-shot runs (\texttt{agentview} + wrist camera), executed with zero LIBERO demonstrations and zero simulator ground-truth access. \textbf{Click image to watch the 32s HD MP4 reel} (\url{https://github.com/Jackpkn/vmfl-zero-ik}). Top row: \texttt{libero\_spatial[0]} bowl-on-plate (PASS), \texttt{libero\_goal[6]} cream-cheese-in-bowl (PASS), \texttt{libero\_goal[4]} bowl-on-cabinet-top via 3D Harmonic PDE (PASS). Bottom row: \texttt{libero\_goal[6]} under calibrated-mount \texttt{R1\_CamBump} $-15^\circ$ yaw knock (PASS), \texttt{libero\_goal[0]} frontal articulated drawer pull ($14.5\text{ cm}$ @ $6.1\text{ N}$, top drawer boxed by VLM), and \texttt{libero\_goal[8]} bowl-on-plate (PASS).}
     \label{fig:libero_wall}
 \end{figure}
 
@@ -314,7 +317,7 @@ Figure~\ref{fig:libero_wall} visualizes our six dual-view showcase proofs, Figur
 
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\textwidth]{../assets/fig_libero_benchmark.png}
+    \includegraphics[width=\textwidth]{fig_libero_benchmark.png}
     \caption{(a) Official LIBERO-PhysOOD evaluation of trained SOTA VLA \texttt{lerobot/xvla-libero} (0.9B, $n=6$/regime), showing $100\% \to 0\%$ collapse under viewpoint knock (\texttt{R1\_CamBump}) and mid-flight target shifts (\texttt{R4\_MidShift}). (b) Honest per-task evaluation of zero-training \texttt{vmfl\_v2} (0 LIBERO demos, 0 ground truth), highlighting 5 three-turn zero-interrupt passes alongside every observed failure mode.}
     \label{fig:libero_bench}
 \end{figure}
@@ -348,7 +351,7 @@ Figure~\ref{fig:physics_tel} plots live 1\,kHz sensorless MIHC telemetry recorde
 
 \begin{figure}[t]
     \centering
-    \includegraphics[width=\textwidth]{../assets/fig_physics_telemetry.png}
+    \includegraphics[width=\textwidth]{fig_physics_telemetry.png}
     \caption{Real 1\,kHz sensorless physics telemetry through \texttt{RealRobotSensorBoundary} (zero wrist F/T sensor, zero numerical $\ddot{\ve{q}}$). (a) Axial MIHC opposing force crossing the $22.0\text{ N}$ safety ceiling on a mechanically blocked drawer, triggering immediate \texttt{EVENT\_JAM} compliant hold and $5\text{ mm}$ strain relief. (b) Online articulated manifold convergence on an unknown $+15^\circ$ yaw drawer: heading error drops from $15.0^\circ \to 0.09^\circ$ within $2\text{ cm}$ while lateral force relaxes to $<0.1\text{ N}$.}
     \label{fig:physics_tel}
 \end{figure}
