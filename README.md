@@ -122,6 +122,14 @@ $$
 
 ## Verified Results (Zero Training, Zero Ground Truth)
 
+### Benchmark & Live 1 kHz Physics Telemetry Figures
+
+![Official LIBERO Benchmark Breakdown](assets/fig_libero_benchmark.png)
+
+![Live 1 kHz MIHC Force Interrupt and Online Manifold Convergence](assets/fig_physics_telemetry.png)
+
+> Regenerate both `300 DPI` figures directly from live 1 kHz MuJoCo physics & saved LIBERO logs via `python vmfl_v2/generate_report_figures.py`.
+
 ### 1. Official MuJoCo LIBERO Zero-Shot Proof (`LiberoSensorBoundary`, `agentview + wrist`)
 
 Run directly on unmodified official LIBERO tasks with **0 LIBERO demonstrations** and **0 fine-tuning**, evaluated by official `env.check_success()`:
