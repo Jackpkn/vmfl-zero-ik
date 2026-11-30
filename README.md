@@ -1,5 +1,7 @@
 # Zero-Training Closed-Loop Manipulation (`vmfl_v2`)
 
+**📄 [Read the Full Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf)** &nbsp;|&nbsp; **📝 [LaTeX Source](docs/technical_report.tex)** &nbsp;|&nbsp; **▶ [32s HD 6-Proof Video (MP4)](https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4)**
+
 **A hardware-equivalent, zero-IK, zero-demonstration robotic manipulation stack** combining a pluggable VLM semantic planner, metric RGB-D PCA 6-DoF affordance synthesis, 3D Harmonic PDE obstacle-free motion fields, and a 500–1000 Hz sensorless Generalized-Momentum Interaction Force Observer (**MIHC**).
 
 **Zero policy training. Zero LIBERO demonstrations. Zero simulator ground-truth access.** Every run consumes strictly calibrated RGB-D pixels + robot-only joint encoders (`q`, `qdot`, jaw width) behind a strict `RobotSensorBoundary` that blocks `sim`, `data`, `body_xpos`, and `geom_ids` with `PermissionError`.
@@ -48,7 +50,7 @@ flowchart LR
 
 ## Mathematical Formulation
 
-> **Full arXiv-style Technical Report (LaTeX):** [`docs/technical_report.tex`](docs/technical_report.tex) — covers full derivations, explicit modeling assumptions, Algorithm 1, five real geometric failure modes diagnosed & solved, experimental tables, and limitations (compiles directly on Overleaf / `pdflatex`).
+> **Full Technical Report:** [**`Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf`**](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf) ([LaTeX source](docs/technical_report.tex)) — covers full derivations, explicit modeling assumptions, Algorithm 1, five real geometric failure modes diagnosed & solved, 300 DPI benchmark & 1 kHz MIHC telemetry figures, and honest limitations.
 
 All equations below correspond directly to the live implementation in [`vmfl_v2/se3_field_net.py`](vmfl_v2/se3_field_net.py), [`vmfl_v2/rgbd_affordance.py`](vmfl_v2/rgbd_affordance.py), and [`vmfl_v2/universal_primitives.py`](vmfl_v2/universal_primitives.py).
 
