@@ -59,6 +59,7 @@ class GraspPose6D:
     object_top_z: float           # estimated upper elevation in world Z (m)
     n_points: int
     confidence: float
+    object_center_offset_world: np.ndarray | None = None  # (3,) world vector from grasp point -> object geometric center
 
 
 def _non_arm_point_mask(
@@ -563,28 +564,68 @@ class RGBDAffordanceSynthesizer:
             all_fg = all_valid_pts[plane.signed_height(all_valid_pts) > fg_thresh]
             if all_fg.shape[0] >= 20:
                 seed_xy = np.median(obj_pts[:, :2], axis=0)
+                seed_z = float(np.median(obj_pts[:, 2]))
                 d_nb = np.linalg.norm(all_fg[:, :2] - seed_xy[None, :], axis=1)
                 nb_pts = all_fg[d_nb < 0.18]
                 if nb_pts.shape[0] >= 20:
                     parent_xy = np.mean(nb_pts[:, :2], axis=0)
-                    out_xy = seed_xy - parent_xy
-                    out_n = float(np.linalg.norm(out_xy))
-                    if out_n > 0.025:
-                        out_xy = out_xy / out_n
-                        protrusion_out_3d = np.array([out_xy[0], out_xy[1], 0.0], dtype=np.float64)
-                        # Pad search window slightly so a slightly off-center VLM box still captures full bar
-                        pad_px = max(12, int(round(0.05 * max(h_img, w_img))))
+                    raw_out_xy = seed_xy - parent_xy
+                    raw_out_n = float(np.linalg.norm(raw_out_xy))
+                    if raw_out_n > 0.025:
+                        out_xy = raw_out_xy / raw_out_n
+                        is_oblique_view = abs(float(rgbd.cam_mat[2, 2])) <= 0.85
+                        # Pad search window to capture full bar even under VLM box jitter;
+                        # on oblique single-view cameras (e.g. front-angled cabinets), restrict to
+                        # the handle's own vertical band |z - seed_z| < 30 mm so stacked drawers
+                        # never bleed into each other.
+                        pad_frac = 0.10 if is_oblique_view else 0.05
+                        pad_px = max(24 if is_oblique_view else 12, int(round(pad_frac * max(h_img, w_img))))
                         pr0, pr1 = max(0, r0 - pad_px), min(h_img, r1 + pad_px)
                         pc0, pc1 = max(0, c0 - pad_px), min(w_img, c1 + pad_px)
                         pad_pts = rgbd.points_world[pr0:pr1, pc0:pc1][non_arm_full[pr0:pr1, pc0:pc1]]
                         pad_fg = pad_pts[plane.signed_height(pad_pts) > fg_thresh]
-                        near = pad_fg[np.linalg.norm(pad_fg[:, :2] - seed_xy[None, :], axis=1) < 0.065]
+                        if is_oblique_view:
+                            near = pad_fg[
+                                (np.linalg.norm(pad_fg[:, :2] - seed_xy[None, :], axis=1) < 0.085)
+                                & (np.abs(pad_fg[:, 2] - seed_z) < 0.030)
+                            ]
+                            # Oblique single-view cameras often see only one side of a cabinet,
+                            # skewing `seed_xy - parent_xy` by 20-40 deg -> local strip PCA `e_min`
+                            # gives the occlusion-invariant cabinet front-face normal!
+                            pca_src = near if near.shape[0] >= 12 else obj_pts
+                            _, e_min_loc, sp_maj_loc, sp_min_loc = self._horizontal_pca(pca_src, plane.normal)
+                            if (sp_maj_loc / max(sp_min_loc, 1e-4)) > 1.35:
+                                cand = e_min_loc[:2].copy()
+                                cn = float(np.linalg.norm(cand))
+                                if cn > 1e-6:
+                                    cand /= cn
+                                    if float(np.dot(cand, out_xy)) < 0.0:
+                                        cand = -cand
+                                    if float(np.dot(cand, out_xy)) > 0.35:
+                                        out_xy = cand
+                        else:
+                            near = pad_fg[np.linalg.norm(pad_fg[:, :2] - seed_xy[None, :], axis=1) < 0.065]
+                        protrusion_out_3d = np.array([out_xy[0], out_xy[1], 0.0], dtype=np.float64)
                         if near.shape[0] >= 8:
                             proj_out = near[:, :2] @ out_xy
                             p_outer = float(np.percentile(proj_out, 98))
                             ridge = near[proj_out >= (p_outer - 0.018)]
                             if ridge.shape[0] >= 6:
                                 obj_pts = ridge
+                                if is_oblique_view:
+                                    _, e_min_r, sp_maj_r, sp_min_r = self._horizontal_pca(ridge, plane.normal)
+                                    if (sp_maj_r / max(sp_min_r, 1e-4)) > 1.40:
+                                        cand_r = e_min_r[:2].copy()
+                                        crn = float(np.linalg.norm(cand_r))
+                                        if crn > 1e-6:
+                                            cand_r /= crn
+                                            if float(np.dot(cand_r, out_xy)) < 0.0:
+                                                cand_r = -cand_r
+                                            if float(np.dot(cand_r, out_xy)) > 0.55:
+                                                out_xy = cand_r
+                                                protrusion_out_3d = np.array(
+                                                    [out_xy[0], out_xy[1], 0.0], dtype=np.float64
+                                                )
 
         # Upper-cap isolation for solid objects (body_pinch / top_grasp):
         # Keeps the top ~28 mm band of the foreground object so stacked objects (e.g. a box on
@@ -629,13 +670,19 @@ class RGBDAffordanceSynthesizer:
                     pref = -c_xy / max(float(np.linalg.norm(c_xy)), 1e-6)
                 rel_xy = rim_band[:, :2] - c_xy[None, :]
                 scores = rel_xy @ pref
-                best_k = int(np.argmax(scores))
-                grasp_xy = rim_band[best_k, :2]
+                # Robust top-12% rim sector median (rejects single-pixel depth outliers on curved bowls!)
+                k_top = max(3, int(round(0.12 * len(scores))))
+                top_idx = np.argsort(scores)[-k_top:]
+                grasp_xy = np.median(rim_band[top_idx, :2], axis=0)
                 radial_dir = grasp_xy - c_xy
+                rn = float(np.linalg.norm(radial_dir))
+                if rn > 1e-4:
+                    # Shift 5 mm inward from outermost camera-visible rim pixels to center jaws on solid wall
+                    grasp_xy = grasp_xy - 0.005 * (radial_dir / rn)
                 radial_dir_3d = np.array([radial_dir[0], radial_dir[1], 0.0], dtype=np.float64)
                 y_hint = radial_dir_3d
-                h_grasp = max(0.020, h_top - 0.014)
-                width_m = 0.040
+                h_grasp = max(0.016, h_top - 0.024)
+                width_m = 0.056
 
             # Project grasp_xy + h_grasp back into world XYZ using RANSAC support plane
             z_plane_at_xy = -(plane.offset + plane.normal[0] * grasp_xy[0] + plane.normal[1] * grasp_xy[1]) / max(
@@ -643,6 +690,7 @@ class RGBDAffordanceSynthesizer:
             )
             grasp_pos = np.array([grasp_xy[0], grasp_xy[1], z_plane_at_xy + h_grasp], dtype=np.float64)
             R = _orthonormal_grasp_frame(-plane.normal, y_hint, ref_ee_rot=ref_rot)
+            center_offset_w = np.array([c_xy[0] - grasp_xy[0], c_xy[1] - grasp_xy[1], 0.0], dtype=np.float64)
             return GraspPose6D(
                 position=grasp_pos,
                 rotation=R,
@@ -653,6 +701,7 @@ class RGBDAffordanceSynthesizer:
                 object_top_z=top_z_world,
                 n_points=int(obj_pts.shape[0]),
                 confidence=float(np.clip(obj_pts.shape[0] / 35.0, 0.25, 1.0)),
+                object_center_offset_world=center_offset_w,
             )
 
         # ---- Subcase 2b: Handle Pull / Body Pinch / Top Grasp ----
@@ -664,54 +713,85 @@ class RGBDAffordanceSynthesizer:
         else:
             center_xy = 0.5 * (p_lo[:2] + p_hi[:2])
 
+        # Check if solid overhead geometry (e.g. upper drawer / cabinet roof / shelf) hangs directly
+        # above a protruding handle -> automatically switch from top-down (-Z) to a horizontal frontal
+        # approach along -protrusion_out_3d so fingers never collide with upper drawers!
+        stacked_handle_frontal = False
+        if aff == "handle_pull" and protrusion_out_3d is not None:
+            non_arm_full = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            all_valid_pts = rgbd.points_world[non_arm_full]
+            if all_valid_pts.shape[0] >= 20:
+                rel_xy = all_valid_pts[:, :2] - center_xy[None, :]
+                d_above_xy = np.linalg.norm(rel_xy, axis=1)
+                fwd_proj = rel_xy @ protrusion_out_3d[:2]
+                h_all_pts = plane.signed_height(all_valid_pts)
+                n_overhang = int(
+                    np.sum((d_above_xy < 0.08) & (fwd_proj > -0.025) & (h_all_pts > h_med + 0.030))
+                )
+                if n_overhang >= 12:
+                    stacked_handle_frontal = True
+
         # General vertical grasp height rule (ZERO hardcoded object heights!):
-        # - Protruding handle bar (handle_pull): overhead camera sees top surface of thin bar,
-        #   so center finger pads slightly below the visible top median (h_med - 9 mm).
-        # - Elevated/stacked solid body (h_min > 0.028 m, e.g. stacked box or item in raised tray):
-        #   center finger pads 23 mm below the visible top surface so pads grip the body faces securely.
-        # - Tabletop/resting solid body (extends down near support plane): grasp at ~55% of top height,
-        #   keeping fingertips at least 20 mm above the support plane!
+        # - Stacked/under-overhang handle bar: center jaws directly on bar vertical median (frontal pinch).
+        # - Open-top protruding handle bar: center pads slightly below visible top median (h_med - 9 mm).
+        # - Tall/stacked solid body (h_top >= 44 mm): center 36 mm pads ~23 mm below visible top face.
+        # - Thin/flat solid body (h_top < 44 mm, e.g. 19 mm cream cheese / book): grip at 50% height
+        #   down to 9 mm above support plane so finger pads engage the full side walls instead of skimming top!
         if aff == "handle_pull":
-            h_grasp = max(0.020, h_med - 0.009)
+            h_grasp = max(0.015, h_med) if stacked_handle_frontal else max(0.020, h_med - 0.009)
         elif h_top >= 0.044:
-            # Center 36 mm finger pads cleanly ~23 mm below visible top face (works identically on
-            # tabletop objects, tall cans/bottles, shelves, and stacked objects inside trays!)
             h_grasp = max(0.020, h_top - 0.023)
         else:
-            h_grasp = max(0.020, 0.55 * h_top)
+            h_grasp = max(0.009, 0.50 * h_top)
 
         z_plane_at_xy = -(plane.offset + plane.normal[0] * center_xy[0] + plane.normal[1] * center_xy[1]) / max(
             float(plane.normal[2]), 0.5
         )
         grasp_pos = np.array([center_xy[0], center_xy[1], z_plane_at_xy + h_grasp], dtype=np.float64)
+        if stacked_handle_frontal and protrusion_out_3d is not None:
+            # Visible depth sits on the front outer skin of the bar -> advance 7 mm inward along
+            # -protrusion_out_3d so parallel finger pads fully wrap the solid bar thickness!
+            grasp_pos = grasp_pos - 0.007 * protrusion_out_3d
 
         # Jaw orientation from PCA minor axis (or exact 3D outward protrusion normal for handles)!
-        # For elongated objects (handle bar, bottle, book, pen), jaws MUST open across e_minor.
-        # For symmetric cubes/cylinders (aspect < 1.22), respect direction_hint if provided else natural wrist Y.
         aspect = sp_maj / max(sp_min, 1e-4)
         default_y = (
             np.array([dir_vec[0], dir_vec[1], 0.0], dtype=np.float64)
             if (dir_vec is not None and float(np.linalg.norm(dir_vec[:2])) > 0.2)
             else np.array([0.0, -1.0, 0.0], dtype=np.float64)
         )
+        approach_axis = -plane.normal
         if aff == "handle_pull":
-            if protrusion_out_3d is not None:
-                y_hint = protrusion_out_3d
-            elif aspect > 1.18:
-                y_hint = e_min
+            if stacked_handle_frontal and protrusion_out_3d is not None:
+                # Frontal angled approach from free space in front of cabinet, jaws straddling bar vertically!
+                approach_axis = -0.90 * protrusion_out_3d - 0.43 * plane.normal
+                approach_axis /= max(float(np.linalg.norm(approach_axis)), 1e-9)
+                y_hint = plane.normal.copy()
+                width_m = 0.048
             else:
-                y_hint = default_y
-            # Protruding handles have tight clearance to the cabinet/door face behind them:
-            # straddle the bar's minor thickness with ~9 mm margin on each side!
-            width_m = float(np.clip(sp_min + 0.018, 0.036, 0.042))
+                if protrusion_out_3d is not None:
+                    y_hint = protrusion_out_3d
+                elif aspect > 1.18:
+                    y_hint = e_min
+                else:
+                    y_hint = default_y
+                # Protruding handles have tight clearance to the cabinet/door face behind them:
+                # straddle the bar's minor thickness with ~9 mm margin on each side!
+                width_m = float(np.clip(sp_min + 0.018, 0.036, 0.042))
         elif aff == "body_pinch":
-            y_hint = e_min if aspect > 1.22 else default_y
-            width_m = float(np.clip(sp_min + 0.028, 0.040, 0.080))
+            y_hint = e_min if aspect > 1.08 else default_y
+            y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
+            proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
+            span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
+            width_m = float(np.clip(max(sp_min, span_jaw) + 0.028, 0.042, 0.080))
         else:  # top_grasp
-            y_hint = e_min if aspect > 1.25 else default_y
-            width_m = float(np.clip(sp_min + 0.026, 0.038, 0.080))
+            y_hint = e_min if aspect > 1.08 else default_y
+            y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
+            proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
+            span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
+            width_m = float(np.clip(max(sp_min, span_jaw) + 0.026, 0.040, 0.080))
 
-        R = _orthonormal_grasp_frame(-plane.normal, y_hint, ref_ee_rot=ref_rot)
+        R = _orthonormal_grasp_frame(approach_axis, y_hint, ref_ee_rot=ref_rot)
         return GraspPose6D(
             position=grasp_pos,
             rotation=R,

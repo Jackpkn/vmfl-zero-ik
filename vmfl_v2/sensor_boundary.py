@@ -99,11 +99,47 @@ class ProprioceptiveState:
     arm_link_spheres: tuple[tuple[np.ndarray, float], ...]  # robot-only URDF link spheres
 
 
-class RealRobotSensorBoundary:
+class RobotSensorBoundary:
+    """Common hardware-equivalent interface for all robot sensor boundaries (Sim, LIBERO, Real)."""
+
+    q_min: np.ndarray
+    q_max: np.ndarray
+    q_home: np.ndarray
+    q_clear: np.ndarray
+    torque_limit: np.ndarray
+    dt: float
+    nominal_table_z: float = 0.0
+    workspace_bounds: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] = (
+        (0.24, 0.74),
+        (-0.34, 0.34),
+        (0.03, 0.42),
+    )
+    default_camera_name: str = "overhead_cam"
+    default_aux_camera_name: str | None = "front_cam"
+
+    def get_proprioception(self) -> ProprioceptiveState:
+        raise NotImplementedError
+
+    def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
+        raise NotImplementedError
+
+    def capture_rgbd(
+        self,
+        camera_name: str = "overhead_cam",
+        width: int = 320,
+        height: int = 240,
+    ) -> SanitizedRGBDFrame:
+        raise NotImplementedError
+
+    def step_torque(self, tau_arm: np.ndarray, gripper_half_m: float) -> None:
+        raise NotImplementedError
+
+
+class RealRobotSensorBoundary(RobotSensorBoundary):
     """Strict hardware-equivalent sensor boundary around ``SE3KitchenEnv``.
 
     Perception, universal primitives, and VLM agents MUST take ONLY an instance of
-    ``RealRobotSensorBoundary`` — never the underlying simulator environment.
+    ``RobotSensorBoundary`` — never the underlying simulator environment.
     """
 
     def __init__(
@@ -124,8 +160,13 @@ class RealRobotSensorBoundary:
         self.q_min: np.ndarray = env.q_min.copy()
         self.q_max: np.ndarray = env.q_max.copy()
         self.q_home: np.ndarray = env.HOME_Q.copy()
+        self.q_clear: np.ndarray = np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905], dtype=np.float64)
         self.torque_limit: np.ndarray = env.torque_limit.copy()
         self.dt: float = float(env.dt)
+        self.nominal_table_z: float = 0.0
+        self.workspace_bounds = ((0.24, 0.74), (-0.34, 0.34), (0.03, 0.42))
+        self.default_camera_name = "overhead_cam"
+        self.default_aux_camera_name = "front_cam"
 
         # Pre-resolve ONLY robot-own body IDs for URDF self-filter FK
         robot_body_specs: list[tuple[int, float]] = []

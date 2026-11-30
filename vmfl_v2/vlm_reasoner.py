@@ -179,9 +179,10 @@ AVAILABLE PRIMITIVES:
    The goal is physically impossible to complete safely.
 
 CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
-- DUAL-VIEW INPUT: Image 1 is the calibrated OVERHEAD view with a 0..1000 coordinate grid.
-  ALWAYS output "box_yxyx" in Image 1's coordinates. When Image 2 is attached, it is a 3/4
-  PERSPECTIVE view showing true 3D height, whether containers are open or closed, and vertical jams.
+- DUAL-VIEW INPUT: Image 1 is the calibrated PRIMARY view with a 0..1000 coordinate grid.
+  ALWAYS output "box_yxyx" in Image 1's coordinates. When Image 2 is attached, it is a secondary
+  camera view (3/4 perspective or wrist close-up) showing true 3D height, whether containers are
+  open or closed, and vertical jams.
 - SINGLE-ARM CONTAINER PRECONDITION: You only have ONE gripper — you CANNOT pull a handle to
   open a closed container while holding an object! Whenever the goal requires placing an object
   INSIDE (or taking an object OUT OF) an enclosed container/compartment, inspect Image 2 (3/4
@@ -250,6 +251,8 @@ def parse_vlm_json_decision(raw_text: str) -> VLMPlanDecision:
             raise ValueError(f"VLM output did not contain a valid JSON object: {text[:240]!r}")
         json_str = text[start : end + 1]
 
+    # Tolerate occasional trailing commas emitted by smaller/faster VLMs
+    json_str = re.sub(r",\s*([}\]])", r"\1", json_str)
     data = json.loads(json_str)
     box_raw = data.get("box_yxyx")
     box: tuple[float, float, float, float] | None = None
@@ -556,14 +559,14 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
         user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
 
         user_parts: list[dict[str, Any]] = [
-            {"text": "Image 1 (OVERHEAD calibrated view with 0..1000 coordinate grid — ALWAYS output box_yxyx in Image 1 coordinates):"},
+            {"text": "Image 1 (PRIMARY calibrated view with 0..1000 coordinate grid — ALWAYS output box_yxyx in Image 1 coordinates):"},
             {"inlineData": {"mimeType": "image/png", "data": b64_png}},
         ]
         if aux_rgb is not None:
             b64_aux = base64.b64encode(rgb_to_png_bytes(aux_rgb)).decode("ascii")
             user_parts.extend(
                 [
-                    {"text": "Image 2 (3/4 PERSPECTIVE view — inspect 3D height, open/closed containers, and physical obstructions):"},
+                    {"text": "Image 2 (AUXILIARY view — inspect 3D height, open/closed containers, gripper alignment, and physical obstructions):"},
                     {"inlineData": {"mimeType": "image/png", "data": b64_aux}},
                 ]
             )

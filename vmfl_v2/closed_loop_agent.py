@@ -30,7 +30,7 @@ from vmfl_v2.rgbd_affordance import (
     parse_coarse_direction,
 )
 from vmfl_v2.sensor_boundary import (
-    RealRobotSensorBoundary,
+    RobotSensorBoundary,
     describe_image_world_axes,
 )
 from vmfl_v2.universal_primitives import (
@@ -69,26 +69,31 @@ class ClosedLoopPhysicalReasoner:
 
     def __init__(
         self,
-        boundary: RealRobotSensorBoundary,
+        boundary: RobotSensorBoundary,
         backend: VLMReasonerBackend,
         *,
         synthesizer: RGBDAffordanceSynthesizer | None = None,
         primitives: UniversalSE3Primitives | None = None,
-        camera_name: str = "overhead_cam",
-        aux_camera_name: str | None = "front_cam",
+        camera_name: str | None = None,
+        aux_camera_name: str | None = "AUTO",
         img_width: int = 320,
         img_height: int = 240,
     ) -> None:
-        if not isinstance(boundary, RealRobotSensorBoundary):
+        if not isinstance(boundary, RobotSensorBoundary):
             raise TypeError(
-                "ClosedLoopPhysicalReasoner strictly requires a RealRobotSensorBoundary."
+                "ClosedLoopPhysicalReasoner strictly requires a RobotSensorBoundary."
             )
         self.boundary = boundary
         self.backend = backend
-        self.synthesizer = synthesizer or RGBDAffordanceSynthesizer()
+        self.synthesizer = synthesizer or RGBDAffordanceSynthesizer(
+            workspace_xy_bounds=boundary.workspace_bounds[:2],
+        )
         self.primitives = primitives or UniversalSE3Primitives(boundary)
-        self.camera_name = str(camera_name)
-        self.aux_camera_name = str(aux_camera_name) if aux_camera_name else None
+        self.camera_name = str(camera_name or boundary.default_camera_name)
+        if aux_camera_name == "AUTO":
+            self.aux_camera_name = boundary.default_aux_camera_name
+        else:
+            self.aux_camera_name = str(aux_camera_name) if aux_camera_name else None
         self.img_width = int(img_width)
         self.img_height = int(img_height)
 
@@ -164,6 +169,8 @@ class ClosedLoopPhysicalReasoner:
 
             # 3. Raw-depth RANSAC tabletop plane + PCA pose synthesis + 3D obstacles
             table_plane = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
+            est_table_z = -float(table_plane.offset) / max(float(table_plane.normal[2]), 0.5)
+            self.primitives.set_table_z(est_table_z)
             pose_6d: GraspPose6D | None = None
             obstacles = []
             exec_result: PhysicalExecutionResult | None = None
@@ -275,7 +282,7 @@ class ClosedLoopPhysicalReasoner:
                 )
                 # Target spout pouring point cleanly centered ~6.2 cm above receiving container rim
                 pour_pt = pose_6d.position.copy()
-                pour_pt[2] = max(float(pose_6d.object_top_z) + 0.062, 0.110)
+                pour_pt[2] = max(float(pose_6d.object_top_z) + 0.062, est_table_z + 0.110)
                 pour_axis = parse_coarse_direction(decision.params.get("pour_axis") or decision.direction)
                 exec_result = self.primitives.pivot_and_pour(
                     axis_point=pour_pt,
