@@ -495,8 +495,9 @@ class UniversalSE3Primitives:
             if est.ready and step > 35:
                 f_mag = float(np.linalg.norm(est.ee_force_sustained))
                 peak_f = max(peak_f, f_mag)
-                # Gentle touch-down close to target -> stop cleanly and grasp
-                if dist < 0.014 and float(est.ee_force_sustained[2]) > touchdown_force:
+                # Gentle tabletop touch-down guard (vertical top-down grasps only; frontal handle
+                # approaches slide jaws past light fingertip brush around the bar to full wrap!)
+                if approach_dir[2] < -0.75 and dist < 0.014 and float(est.ee_force_sustained[2]) > touchdown_force:
                     touchdown_triggered = True
                     break
                 # Hard unexpected obstruction high above target

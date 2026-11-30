@@ -317,11 +317,14 @@ class RGBDAffordanceSynthesizer:
                 dtype=np.float64,
             )
 
-            # Skip clusters that directly overlap excluded grasp/target zones
+            # Skip clusters whose XY footprint directly contains/touches an excluded grasp or
+            # target zone (handles both small cubes AND large articulated cabinets / baskets!)
             skip = False
+            exc_margin = min(0.045, exclude_radius_m)
             for exc in exclude_centers:
                 exc_v = np.asarray(exc, dtype=np.float64)
-                if float(np.linalg.norm(center[:2] - exc_v[:2])) < exclude_radius_m:
+                d_box_xy = np.maximum(0.0, np.abs(exc_v[:2] - center[:2]) - half[:2])
+                if float(np.linalg.norm(d_box_xy)) < exc_margin:
                     skip = True
                     break
             if skip:

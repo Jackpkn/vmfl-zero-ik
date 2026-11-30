@@ -1,0 +1,251 @@
+[
+  {
+    "suite": "libero_goal",
+    "task_id": 3,
+    "task_name": "open_the_top_drawer_and_put_the_bowl_inside",
+    "task_language": "open the top drawer and put the bowl inside",
+    "episode": 0,
+    "regime": "R0_Nominal",
+    "freeze_extrinsics": false,
+    "mid_shift_triggered": false,
+    "ood_info": {
+      "regime": "R0_Nominal",
+      "bowl_body": "akita_black_bowl_1_main",
+      "plate_body": "plate_1_main"
+    },
+    "backend": "vertex_ai:gemini-3.5-flash-lite(adc)",
+    "agent_status": "MAX_TURNS",
+    "official_libero_success": false,
+    "interrupts": [
+      "EVENT_UNEXPECTED_CONTACT",
+      "EVENT_UNEXPECTED_CONTACT",
+      "EVENT_UNEXPECTED_CONTACT"
+    ],
+    "total_sim_steps": 12339,
+    "video_path": "/Users/pawankumar/Projects/teleop-lab/vmfl_v2/videos/libero_case5_open_top_drawer_put_bowl.mp4",
+    "video_frames": 409,
+    "turns": [
+      {
+        "turn": 0,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The top drawer is closed. To put the bowl inside, we must first open the top drawer. We approach and grasp the top drawer handle.",
+        "box_yxyx": [
+          450.0,
+          332.0,
+          510.0,
+          368.0
+        ],
+        "affordance": "handle_pull",
+        "direction": null,
+        "synthesized_xyz": [
+          0.016,
+          -0.141,
+          1.095
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=22.1 mm, touchdown=False).",
+        "peak_force_n": 114.28
+      },
+      {
+        "turn": 1,
+        "primitive": "constrained_slide",
+        "reasoning": "The top drawer handle was successfully grasped. Now we must pull the drawer open using constrained_slide along the +y direction to open the top drawer so we can place the bowl inside.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": "+y",
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Completed constrained slide (14.5 / 15.0 cm, peak force 5.8 N).",
+        "peak_force_n": 5.78
+      },
+      {
+        "turn": 2,
+        "primitive": "release_and_clear",
+        "reasoning": "The top drawer has been successfully opened. We are currently holding the drawer handle, so we must release and clear to let go of the handle before grasping the bowl to place it inside.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Released gripper and cleared camera view at home posture.",
+        "peak_force_n": 0.0
+      },
+      {
+        "turn": 3,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The top drawer is now fully open. The next step to satisfy the user goal is to grasp the bowl and place it inside the open drawer. We first approach and grasp the bowl using a rim grasp.",
+        "box_yxyx": [
+          500.0,
+          450.0,
+          600.0,
+          550.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          0.067,
+          -0.011,
+          1.101
+        ],
+        "event": "EVENT_UNEXPECTED_CONTACT",
+        "message": "Guarded descent blocked 4.5 cm above target (38.4 N contact).",
+        "peak_force_n": 64.6
+      },
+      {
+        "turn": 4,
+        "primitive": "release_and_clear",
+        "reasoning": "The previous approach_and_grasp on the bowl resulted in an unexpected contact due to proximity to the open drawer structure. We must clear the arm via release_and_clear to reset posture before attempting a safer approach.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Released gripper and cleared camera view at home posture.",
+        "peak_force_n": 0.0
+      },
+      {
+        "turn": 5,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The top drawer is successfully opened. The previous attempt to grasp the bowl encountered an unexpected contact; we will retry grasping the bowl with a precise rim grasp to lift and place it inside the open drawer.",
+        "box_yxyx": [
+          480.0,
+          470.0,
+          600.0,
+          566.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": "+z",
+        "synthesized_xyz": [
+          0.045,
+          -0.011,
+          1.101
+        ],
+        "event": "EVENT_UNEXPECTED_CONTACT",
+        "message": "Guarded descent blocked 3.1 cm above target (44.8 N contact).",
+        "peak_force_n": 70.9
+      },
+      {
+        "turn": 6,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "The robot is already holding the bowl (holding_object_likely is true). Previous unexpected contacts were caused by redundant grasp attempts while already holding the object. We can now directly transport and place the bowl inside the open drawer.",
+        "box_yxyx": [
+          520.0,
+          350.0,
+          670.0,
+          480.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          0.141,
+          -0.072,
+          1.08
+        ],
+        "event": "SUCCESS",
+        "message": "Transported & placed object (payload=0.00 N, touchdown=True at 2.22 N).",
+        "peak_force_n": 3.09
+      },
+      {
+        "turn": 7,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The top drawer is already open. The bowl needs to be placed inside it. Currently not holding any object (holding_object_likely: false), so we must first approach and grasp the bowl.",
+        "box_yxyx": [
+          520.0,
+          470.0,
+          610.0,
+          560.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          0.083,
+          -0.011,
+          1.101
+        ],
+        "event": "EVENT_UNEXPECTED_CONTACT",
+        "message": "Guarded descent blocked 3.1 cm above target (54.9 N contact).",
+        "peak_force_n": 77.47
+      }
+    ],
+    "wall_s": 255.1
+  },
+  {
+    "suite": "libero_goal",
+    "task_id": 6,
+    "task_name": "put_the_cream_cheese_in_the_bowl",
+    "task_language": "put the cream cheese in the bowl",
+    "episode": 0,
+    "regime": "R1_CamBump",
+    "freeze_extrinsics": false,
+    "mid_shift_triggered": false,
+    "ood_info": {
+      "regime": "R1_CamBump",
+      "bowl_body": "cream_cheese_1_main",
+      "plate_body": "akita_black_bowl_1_main"
+    },
+    "backend": "vertex_ai:gemini-3.5-flash-lite(adc)",
+    "agent_status": "DONE",
+    "official_libero_success": true,
+    "interrupts": [],
+    "total_sim_steps": 6292,
+    "video_path": "/Users/pawankumar/Projects/teleop-lab/vmfl_v2/videos/libero_case6_cream_cheese_R1_CamBump.mp4",
+    "video_frames": 189,
+    "turns": [
+      {
+        "turn": 0,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The cream cheese is located on the table at [700, 390, 770, 446]. Since we are not holding anything, we must first grasp the cream cheese before placing it in the bowl.",
+        "box_yxyx": [
+          700.0,
+          390.0,
+          770.0,
+          446.0
+        ],
+        "affordance": "top_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.021,
+          0.142,
+          0.912
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=42.1 mm, touchdown=True).",
+        "peak_force_n": 16.68
+      },
+      {
+        "turn": 1,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "We are currently holding the cream cheese object in the gripper. The user's goal is to put the cream cheese in the bowl. We will use guarded_transport_and_place targeting the bowl surface.",
+        "box_yxyx": [
+          630.0,
+          230.0,
+          740.0,
+          330.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.115,
+          -0.006,
+          0.924
+        ],
+        "event": "SUCCESS",
+        "message": "Transported & placed object (payload=0.32 N, touchdown=True at 2.18 N).",
+        "peak_force_n": 2.89
+      },
+      {
+        "turn": 2,
+        "primitive": "DONE",
+        "reasoning": "The cream cheese has been successfully transported and placed inside the bowl as verified visually in the current images. The goal is complete.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": null,
+        "message": null,
+        "peak_force_n": null
+      }
+    ],
+    "wall_s": 94.5
+  }
+]

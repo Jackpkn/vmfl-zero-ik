@@ -1,0 +1,463 @@
+[
+  {
+    "suite": "libero_goal",
+    "task_id": 0,
+    "task_name": "open_the_middle_drawer_of_the_cabinet",
+    "task_language": "open the middle drawer of the cabinet",
+    "episode": 0,
+    "regime": "R0_Nominal",
+    "freeze_extrinsics": false,
+    "mid_shift_triggered": false,
+    "ood_info": {
+      "regime": "R0_Nominal",
+      "bowl_body": "akita_black_bowl_1_main",
+      "plate_body": "plate_1_main"
+    },
+    "backend": "vertex_ai:gemini-3.5-flash-lite(adc)",
+    "agent_status": "DONE",
+    "official_libero_success": false,
+    "interrupts": [],
+    "total_sim_steps": 3717,
+    "video_path": "/Users/pawankumar/Projects/teleop-lab/vmfl_v2/videos/libero_case3_open_middle_drawer.mp4",
+    "video_frames": 128,
+    "turns": [
+      {
+        "turn": 0,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The user wants to open the middle drawer of the cabinet. The robot is currently empty-handed and must first approach and grasp the handle of the middle drawer using handle_pull affordance.",
+        "box_yxyx": [
+          530.0,
+          330.0,
+          595.0,
+          365.0
+        ],
+        "affordance": "handle_pull",
+        "direction": null,
+        "synthesized_xyz": [
+          0.046,
+          -0.139,
+          1.097
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=22.1 mm, touchdown=False).",
+        "peak_force_n": 68.39
+      },
+      {
+        "turn": 1,
+        "primitive": "constrained_slide",
+        "reasoning": "The robot has successfully grasped the handle of the middle drawer. Now, execute a constrained slide in the +y direction (outwards from the cabinet) to pull and open the middle drawer.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": "+y",
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Completed constrained slide (14.5 / 15.0 cm, peak force 6.1 N).",
+        "peak_force_n": 6.15
+      },
+      {
+        "turn": 2,
+        "primitive": "DONE",
+        "reasoning": "The middle drawer has been successfully pulled open as verified by Image 1 and Image 2. The user's goal is complete.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": null,
+        "message": null,
+        "peak_force_n": null
+      }
+    ],
+    "wall_s": 96.6
+  },
+  {
+    "suite": "libero_goal",
+    "task_id": 4,
+    "task_name": "put_the_bowl_on_top_of_the_cabinet",
+    "task_language": "put the bowl on top of the cabinet",
+    "episode": 0,
+    "regime": "R0_Nominal",
+    "freeze_extrinsics": false,
+    "mid_shift_triggered": false,
+    "ood_info": {
+      "regime": "R0_Nominal",
+      "bowl_body": "akita_black_bowl_1_main",
+      "plate_body": "plate_1_main"
+    },
+    "backend": "vertex_ai:gemini-3.5-flash-lite(adc)",
+    "agent_status": "DONE",
+    "official_libero_success": true,
+    "interrupts": [],
+    "total_sim_steps": 6417,
+    "video_path": "/Users/pawankumar/Projects/teleop-lab/vmfl_v2/videos/libero_case4_bowl_on_cabinet.mp4",
+    "video_frames": 193,
+    "turns": [
+      {
+        "turn": 0,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The bowl must be picked up first before placing it on top of the cabinet. We approach and grasp the bowl using a rim_grasp.",
+        "box_yxyx": [
+          500.0,
+          450.0,
+          600.0,
+          560.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.056,
+          0.007,
+          0.927
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=10.6 mm, touchdown=True).",
+        "peak_force_n": 60.01
+      },
+      {
+        "turn": 1,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "The bowl is currently held in the gripper. We will use guarded_transport_and_place to lift and place the bowl on top of the black cabinet on the left.",
+        "box_yxyx": [
+          390.0,
+          60.0,
+          480.0,
+          350.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.015,
+          -0.27,
+          1.128
+        ],
+        "event": "SUCCESS",
+        "message": "Transported & placed object (payload=0.00 N, touchdown=True at 2.04 N).",
+        "peak_force_n": 2.64
+      },
+      {
+        "turn": 2,
+        "primitive": "DONE",
+        "reasoning": "The bowl has been successfully transported and placed on top of the cabinet as verified in the current image. The user goal is complete.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": null,
+        "message": null,
+        "peak_force_n": null
+      }
+    ],
+    "wall_s": 94.6
+  },
+  {
+    "suite": "libero_object",
+    "task_id": 1,
+    "task_name": "pick_up_the_cream_cheese_and_place_it_in_the_basket",
+    "task_language": "pick up the cream cheese and place it in the basket",
+    "episode": 0,
+    "regime": "R0_Nominal",
+    "freeze_extrinsics": false,
+    "mid_shift_triggered": false,
+    "ood_info": {
+      "regime": "R0_Nominal",
+      "bowl_body": null,
+      "plate_body": null
+    },
+    "backend": "vertex_ai:gemini-3.5-flash-lite(adc)",
+    "agent_status": "DONE",
+    "official_libero_success": false,
+    "interrupts": [],
+    "total_sim_steps": 11491,
+    "video_path": "/Users/pawankumar/Projects/teleop-lab/vmfl_v2/videos/libero_case5_object_cream_cheese_basket.mp4",
+    "video_frames": 350,
+    "turns": [
+      {
+        "turn": 0,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The cream cheese (yellow package) is located on the table. To fulfill the user goal, we must first approach and grasp it using a top grasp.",
+        "box_yxyx": [
+          350.0,
+          415.0,
+          485.0,
+          465.0
+        ],
+        "affordance": "top_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.189,
+          -0.081,
+          0.119
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=55.4 mm, touchdown=True).",
+        "peak_force_n": 27.87
+      },
+      {
+        "turn": 1,
+        "primitive": "release_and_clear",
+        "reasoning": "The robot currently holds the orange juice box by mistake, but the user goal is to pick up the cream cheese and place it in the basket. We must release the current object first before grasping the cream cheese.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Released gripper and cleared camera view at home posture.",
+        "peak_force_n": 0.0
+      },
+      {
+        "turn": 2,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The cream cheese is located at [590, 386, 646, 434] in Image 1. Since the robot is currently empty-handed (holding_object_likely: false), we must approach and grasp the cream cheese using a top grasp before transporting it to the basket.",
+        "box_yxyx": [
+          590.0,
+          386.0,
+          646.0,
+          434.0
+        ],
+        "affordance": "top_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          0.062,
+          -0.103,
+          0.012
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=42.5 mm, touchdown=True).",
+        "peak_force_n": 98.02
+      },
+      {
+        "turn": 3,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "The cream cheese is currently grasped in the gripper as confirmed by proprioception and Image 2. The next step is to transport and place it into the basket.",
+        "box_yxyx": [
+          410.0,
+          640.0,
+          625.0,
+          825.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          0.061,
+          0.262,
+          0.094
+        ],
+        "event": "SUCCESS",
+        "message": "Transported & placed object (payload=0.23 N, touchdown=True at 2.58 N).",
+        "peak_force_n": 2.98
+      },
+      {
+        "turn": 4,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The cream cheese is currently on the table at [650, 500, 720, 550]. Since holding_object_likely is false, we must approach and grasp it using a top grasp before we can place it into the basket.",
+        "box_yxyx": [
+          650.0,
+          500.0,
+          720.0,
+          550.0
+        ],
+        "affordance": "top_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          0.156,
+          0.026,
+          0.011
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=38.9 mm, touchdown=True).",
+        "peak_force_n": 9.22
+      },
+      {
+        "turn": 5,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "The cream cheese is currently held in the gripper. The next step is to transport and place it inside the basket using guarded_transport_and_place.",
+        "box_yxyx": [
+          420.0,
+          640.0,
+          620.0,
+          810.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          0.062,
+          0.253,
+          0.093
+        ],
+        "event": "SUCCESS",
+        "message": "Transported & placed object (payload=0.00 N, touchdown=True at 2.35 N).",
+        "peak_force_n": 2.79
+      },
+      {
+        "turn": 6,
+        "primitive": "DONE",
+        "reasoning": "The cream cheese and other items have been successfully picked up and placed inside the basket as verified by the current images.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": null,
+        "message": null,
+        "peak_force_n": null
+      }
+    ],
+    "wall_s": 228.1
+  },
+  {
+    "suite": "libero_spatial",
+    "task_id": 0,
+    "task_name": "pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate",
+    "task_language": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+    "episode": 0,
+    "regime": "R2_MassStiction",
+    "freeze_extrinsics": false,
+    "mid_shift_triggered": false,
+    "ood_info": {
+      "regime": "R2_MassStiction",
+      "bowl_body": "akita_black_bowl_1_main",
+      "plate_body": "plate_1_main"
+    },
+    "backend": "vertex_ai:gemini-3.5-flash-lite(adc)",
+    "agent_status": "MAX_TURNS",
+    "official_libero_success": false,
+    "interrupts": [
+      "EVENT_SLIP",
+      "EVENT_SLIP",
+      "EVENT_UNEXPECTED_CONTACT"
+    ],
+    "total_sim_steps": 6316,
+    "video_path": "/Users/pawankumar/Projects/teleop-lab/vmfl_v2/videos/libero_case6_spatial_R2_MassStiction.mp4",
+    "video_frames": 252,
+    "turns": [
+      {
+        "turn": 0,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The goal is to pick up the black bowl located between the plate and the ramekins and place it on the plate. Since holding_object_likely is false, we must first approach and grasp the black bowl using a rim grasp.",
+        "box_yxyx": [
+          560.0,
+          630.0,
+          635.0,
+          740.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.051,
+          0.157,
+          0.927
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=11.1 mm, touchdown=True).",
+        "peak_force_n": 10.77
+      },
+      {
+        "turn": 1,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "The black bowl has been successfully grasped and lifted. Now, using guarded_transport_and_place, the bowl will be transported and placed gently onto the plate surface.",
+        "box_yxyx": [
+          630.0,
+          620.0,
+          780.0,
+          780.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          0.039,
+          0.202,
+          0.91
+        ],
+        "event": "EVENT_SLIP",
+        "message": "Guarded transport interrupted by EVENT_SLIP (peak 9.3 N).",
+        "peak_force_n": 9.27
+      },
+      {
+        "turn": 2,
+        "primitive": "guarded_transport_and_place",
+        "reasoning": "The previous guarded transport was interrupted by EVENT_SLIP, but the bowl is still held in the gripper (holding_object_likely: true). We will retry the guarded transport and place action targeting the plate surface.",
+        "box_yxyx": [
+          640.0,
+          620.0,
+          800.0,
+          780.0
+        ],
+        "affordance": "flat_surface",
+        "direction": null,
+        "synthesized_xyz": [
+          0.051,
+          0.2,
+          0.91
+        ],
+        "event": "EVENT_SLIP",
+        "message": "Guarded transport interrupted by EVENT_SLIP (peak 6.7 N).",
+        "peak_force_n": 6.67
+      },
+      {
+        "turn": 3,
+        "primitive": "release_and_clear",
+        "reasoning": "Guarded transport resulted in EVENT_SLIP because the bowl slipped from the gripper during transit. Releasing and clearing to re-approach and re-grasp the bowl with a secure grip before retrying transport.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Released gripper and cleared camera view at home posture.",
+        "peak_force_n": 0.0
+      },
+      {
+        "turn": 4,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The previous transport attempt resulted in a slip, and the robot released and cleared. To fulfill the goal of placing the bowl on the plate, we must grasp the bowl again using a rim grasp before transporting it.",
+        "box_yxyx": [
+          530.0,
+          630.0,
+          640.0,
+          740.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.032,
+          0.159,
+          0.931
+        ],
+        "event": "EVENT_UNEXPECTED_CONTACT",
+        "message": "Harmonic approach to pre-grasp interrupted by EVENT_UNEXPECTED_CONTACT (peak 21.2 N).",
+        "peak_force_n": 21.18
+      },
+      {
+        "turn": 5,
+        "primitive": "release_and_clear",
+        "reasoning": "The previous approach to the black bowl resulted in EVENT_UNEXPECTED_CONTACT because the arm collided during the pre-grasp phase. We must emit release_and_clear to retract the arm to home posture and clear the contact state before attempting a new approach.",
+        "box_yxyx": null,
+        "affordance": null,
+        "direction": null,
+        "synthesized_xyz": null,
+        "event": "SUCCESS",
+        "message": "Released gripper and cleared camera view at home posture.",
+        "peak_force_n": 0.0
+      },
+      {
+        "turn": 6,
+        "primitive": "approach_and_grasp",
+        "reasoning": "The robot is currently empty-handed after clearing the view. To fulfill the goal of picking up the bowl between the plate and the ramekin and placing it on the plate, we must grasp the bowl again using a secure rim grasp.",
+        "box_yxyx": [
+          530.0,
+          620.0,
+          640.0,
+          740.0
+        ],
+        "affordance": "rim_grasp",
+        "direction": null,
+        "synthesized_xyz": [
+          -0.032,
+          0.159,
+          0.931
+        ],
+        "event": "SUCCESS",
+        "message": "Grasped object cleanly (jaw_width=15.7 mm, touchdown=True).",
+        "peak_force_n": 20.67
+      }
+    ],
+    "wall_s": 237.6
+  }
+]
