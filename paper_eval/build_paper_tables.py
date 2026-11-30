@@ -12,7 +12,6 @@ def build_summary() -> dict:
     xvla_path = _OUT_DIR / "xvla_physood.json"
     xvla_r1_path = _OUT_DIR / "xvla_r1_fair.json"
     xvla_r4_path = _OUT_DIR / "xvla_r4_fair.json"
-    ours_path = _OUT_DIR / "ours_physood.json"
 
     xvla_data = json.loads(xvla_path.read_text(encoding="utf-8"))
     if xvla_r1_path.is_file():
@@ -30,9 +29,6 @@ def build_summary() -> dict:
             xvla_data["r4_mid_shift_spec"] = "+8.9 cm (+8 cm X, -4 cm Y) collision-free plate slide"
 
     models = [xvla_data["models"][0]]
-    if ours_path.is_file():
-        ours_data = json.loads(ours_path.read_text(encoding="utf-8"))
-        models.append(ours_data["models"][0])
 
     regimes = ["R0_Nominal", "R1_CamBump", "R2_MassStiction", "R3_LatencyCAD", "R4_MidShift"]
     summary = {

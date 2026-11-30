@@ -590,3 +590,97 @@ class SE3RiemannianController:
         tau_null = N @ (self.k_null_pos * (self.q_home - q) - self.k_null_vel * qdot + tau_lim)
         tau = h_bias + tau_task + tau_null
         return np.clip(tau, -self.torque_limit, self.torque_limit)
+
+
+# ---------------------------------------------------------------------------
+# 6. Online Broyden Optical-Mechanical Pullback & Visual Smith Predictor
+# ---------------------------------------------------------------------------
+
+class OnlineBroydenVisualPullback:
+    """Sensor-agnostic, zero-calibration Online Broyden Visual-Jacobian Pullback Controller.
+
+    Learns and continuously tracks the local 2xD camera visual Jacobian ``J_vis = du / dp``
+    purely from matched ``(Δp_ee, Δu_feature)`` observations — ZERO camera calibration matrix,
+    ZERO hardcoded color thresholds, and ZERO object-class assumptions:
+      - Pullback Metric: ``G_vis = J_vis^T J_vis + reg * I``
+      - Pullback Law:    ``v_cmd = G_vis^{-1} J_vis^T (k_v * err_uv)``
+      - Rank-1 Broyden:  ``J <- J + beta * ((du - J dp) dp^T) / (||dp||^2 + eps)``
+      - Smith Predictor: ``y_hat(t) = y(t - tau_v) + J_vis (p(t) - p(t - tau_v))``
+    """
+
+    def __init__(
+        self,
+        action_dim: int = 2,
+        *,
+        reg: float = 25.0,
+        broyden_beta: float = 0.25,
+        min_dp_norm: float = 1e-3,
+        max_du_norm: float = 120.0,
+    ) -> None:
+        self.action_dim = int(action_dim)
+        self.reg = float(reg)
+        self.broyden_beta = float(broyden_beta)
+        self.min_dp_norm = float(min_dp_norm)
+        self.max_du_norm = float(max_du_norm)
+        self.J_hat = np.zeros((2, self.action_dim), dtype=np.float64)
+        self.initialized = False
+
+    def fit_from_probes(self, delta_ps: Sequence[np.ndarray], delta_us: Sequence[np.ndarray]) -> np.ndarray:
+        """Identify initial 2xD visual Jacobian ``J_hat`` via least squares over probe displacements."""
+        DP = np.asarray(delta_ps, dtype=np.float64)  # (N, D)
+        DU = np.asarray(delta_us, dtype=np.float64)  # (N, 2)
+        if DP.ndim != 2 or DP.shape[1] != self.action_dim or DP.shape[0] < self.action_dim:
+            raise ValueError(f"Need at least {self.action_dim} probes of shape (N, {self.action_dim}).")
+        # Regularized ridge fit: J_hat^T = (DP^T DP + 1e-9 I)^{-1} DP^T DU
+        gram = DP.T @ DP + 1e-9 * np.eye(self.action_dim, dtype=np.float64)
+        self.J_hat = (np.linalg.solve(gram, DP.T @ DU)).T
+        self.initialized = True
+        return self.J_hat.copy()
+
+    def update(self, dp: np.ndarray, du: np.ndarray) -> np.ndarray:
+        """Online rank-1 Broyden Jacobian update with persistent-excitation and outlier gating."""
+        dp_v = np.asarray(dp, dtype=np.float64).reshape(self.action_dim)
+        du_v = np.asarray(du, dtype=np.float64).reshape(2)
+        dp_n = float(np.linalg.norm(dp_v))
+        du_n = float(np.linalg.norm(du_v))
+        if (not self.initialized) or dp_n < self.min_dp_norm or du_n > self.max_du_norm:
+            return self.J_hat.copy()
+        resid = du_v - self.J_hat @ dp_v
+        self.J_hat = self.J_hat + self.broyden_beta * np.outer(resid, dp_v) / (dp_n * dp_n + 1e-6)
+        return self.J_hat.copy()
+
+    def pullback_metric(self) -> np.ndarray:
+        """Damped Optical-Mechanical Pullback Metric ``G_vis = J_hat^T J_hat + reg * I``."""
+        return self.J_hat.T @ self.J_hat + self.reg * np.eye(self.action_dim, dtype=np.float64)
+
+    def compute_velocity(
+        self,
+        err_uv: np.ndarray,
+        *,
+        gain: float = 2.0,
+        max_speed: float = 0.25,
+    ) -> np.ndarray:
+        """Compute minimum-norm Cartesian velocity minimizing 2D visual error under ``G_vis``."""
+        if not self.initialized:
+            return np.zeros(self.action_dim, dtype=np.float64)
+        e_uv = np.asarray(err_uv, dtype=np.float64).reshape(2)
+        v = np.linalg.solve(self.pullback_metric(), self.J_hat.T @ (float(gain) * e_uv))
+        spd = float(np.linalg.norm(v))
+        if spd > max_speed:
+            v = v * (max_speed / spd)
+        return v
+
+    def predict_visual_feature(
+        self,
+        y_delayed: np.ndarray,
+        p_now: np.ndarray,
+        p_at_capture: np.ndarray,
+    ) -> np.ndarray:
+        """Exact Visual Smith Predictor compensating camera/VLM inference latency ``tau_v``."""
+        y_d = np.asarray(y_delayed, dtype=np.float64).reshape(2)
+        if not self.initialized:
+            return y_d.copy()
+        dp = np.asarray(p_now, dtype=np.float64).reshape(self.action_dim) - np.asarray(
+            p_at_capture, dtype=np.float64
+        ).reshape(self.action_dim)
+        return y_d + self.J_hat @ dp

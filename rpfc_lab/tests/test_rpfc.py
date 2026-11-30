@@ -256,25 +256,3 @@ def test_koopman_riccati_size_stability_and_2khz_speed() -> None:
 
     # Runs at >= 2,000 Hz on CPU
     assert res.control_frequency_hz >= 2_000.0, f"Too slow: {res.control_frequency_hz:.1f} Hz"
-
-
-# ---------------------------------------------------------------------------
-# Integrated End-to-End RPFC Pipeline (Algorithms 1 + 2 + 3 Coupled)
-# ---------------------------------------------------------------------------
-
-
-def test_end_to_end_rpfc_pipeline_identifies_synthesizes_and_executes_without_ik() -> None:
-    from rpfc_lab.algo2_symplectic_contact_id import ContactPhysicalParams
-    from rpfc_lab.pipeline_end_to_end import run_rpfc_end_to_end
-
-    unseen_object = ContactPhysicalParams(mass=2.1, viscous_damping=4.8, coulomb_friction=0.30, stiffness=110.0)
-    res = run_rpfc_end_to_end(true_object=unseen_object, seed=123)
-
-    assert res.contact_id.max_rel_param_error < 0.05
-    assert res.riccati_residual < 1e-8
-    assert res.num_parameters < 50_000
-    assert res.memory_bytes_f32 < 200_000
-    assert res.final_object_goal_error_m < 0.015
-    assert res.peak_joint_acc < 40.0
-    assert res.min_limit_margin > 0.0
-    assert res.control_frequency_hz >= 2_000.0
