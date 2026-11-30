@@ -48,6 +48,8 @@ flowchart LR
 
 ## Mathematical Formulation
 
+> **Full arXiv-style Technical Report (LaTeX):** [`docs/technical_report.tex`](docs/technical_report.tex) — covers full derivations, explicit modeling assumptions, Algorithm 1, five real geometric failure modes diagnosed & solved, experimental tables, and limitations (compiles directly on Overleaf / `pdflatex`).
+
 All equations below correspond directly to the live implementation in [`vmfl_v2/se3_field_net.py`](vmfl_v2/se3_field_net.py), [`vmfl_v2/rgbd_affordance.py`](vmfl_v2/rgbd_affordance.py), and [`vmfl_v2/universal_primitives.py`](vmfl_v2/universal_primitives.py).
 
 ### 1. Screened-Poisson 3D Harmonic Motion Field (`SE3HarmonicPDE3D`)
