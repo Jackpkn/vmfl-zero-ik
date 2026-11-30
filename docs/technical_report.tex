@@ -11,6 +11,9 @@
 \usepackage{algpseudocode}
 \usepackage{microtype}
 \usepackage{array}
+\usepackage[section]{placeins}
+
+\setlength{\emergencystretch}{1.5em}
 
 \hypersetup{
     colorlinks=true,
@@ -72,12 +75,14 @@ The control stack is organized into four decoupled layers operating at two time 
 
 To maintain complete scientific transparency, Table~\ref{tab:assumptions} enumerates every modeling assumption made by \texttt{vmfl\_v2} and the exact consequence when each assumption is violated.
 
-\begin{table}[t]
+\begin{table}[htbp]
 \centering
+\small
+\setlength{\tabcolsep}{5pt}
 \caption{Explicit engineering and mathematical assumptions of \texttt{vmfl\_v2} and their failure modes when violated.}
 \label{tab:assumptions}
-\renewcommand{\arraystretch}{1.18}
-\begin{tabular}{@{}p{0.26\textwidth}p{0.34\textwidth}p{0.34\textwidth}@{}}
+\renewcommand{\arraystretch}{1.22}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.26\textwidth}>{\raggedright\arraybackslash}p{0.34\textwidth}>{\raggedright\arraybackslash}p{0.35\textwidth}@{}}
 \toprule
 \textbf{Assumption} & \textbf{Where Used} & \textbf{Effect When Violated} \\
 \midrule
@@ -122,12 +127,12 @@ Inside the VLM 2D crop, foreground points $h(\ve{x}) > \max(8\text{ mm},\, 3.5\s
 \end{equation}
 Orienting the gripper jaw-opening axis along $\ve{e}_{\mathrm{min}}$ automatically aligns parallel fingers across the narrowest graspable dimension of arbitrary rotated objects without knowing their class or CAD mesh.
 
-For wide hollow vessels whose diameter exceeds the $80\text{ mm}$ parallel-jaw stroke (e.g., LIBERO ceramic bowls), \texttt{rim\_grasp} selects a robust top-$12\%$ rim sector median point $\ve{p}_{\mathrm{rim}}$, shifts $5\text{ mm}$ radially inward onto the solid ceramic wall, aligns the jaw axis radially, and records the rigid-body offset from grasp point to vessel center $\ve{r}_{\mathrm{center}}^{\mathrm{world}} = \ve{c}_{\mathrm{vessel}} - \ve{p}_{\mathrm{rim}}$. Upon grasp completion, this offset is stored in the end-effector frame,
-\begin{equation}
-    \ve{r}_{\mathrm{center}}^{\mathrm{local}} = R_{\mathrm{ee,grasp}}^\top\,\ve{r}_{\mathrm{center}}^{\mathrm{world}}, \qquad
-    \ve{p}_{\mathrm{ee,place}} = \ve{p}_{\mathrm{target}} - R_{\mathrm{carry}}\,\ve{r}_{\mathrm{center}}^{\mathrm{local}},
+For wide hollow vessels whose diameter exceeds the $80\text{ mm}$ parallel-jaw stroke (e.g., LIBERO ceramic bowls), \texttt{rim\_grasp} selects a robust top-$12\%$ rim sector median point $\ve{p}_{\mathrm{rim}}$, shifts $5\text{ mm}$ radially inward onto the solid ceramic wall, aligns the jaw axis radially, and records the rigid-body offset from grasp point to vessel center $\ve{r}_{\mathrm{center}}^{\mathrm{world}} = \ve{c}_{\mathrm{vessel}} - \ve{p}_{\mathrm{rim}}$. Upon grasp completion, this offset is stored in the end-effector frame and compensated at placement:
+\begin{align}
+    \ve{r}_{\mathrm{center}}^{\mathrm{local}} &= R_{\mathrm{ee,grasp}}^\top\,\ve{r}_{\mathrm{center}}^{\mathrm{world}}, \\
+    \ve{p}_{\mathrm{ee,place}} &= \ve{p}_{\mathrm{target}} - R_{\mathrm{carry}}\,\ve{r}_{\mathrm{center}}^{\mathrm{local}},
     \label{eq:rim_offset}
-\end{equation}
+\end{align}
 guaranteeing that a bowl grasped off-center by its rim lands dead-center on a target plate or cabinet roof even after arbitrary carry rotations.
 
 % ---------------------------------------------------------------------------
@@ -220,11 +225,12 @@ We evaluate Eq.~\eqref{eq:mihc_tau} simultaneously over a sustained window ($T_{
     \ve{f}_{\perp} = \hat{\ve{f}}_{\mathrm{ext}} - \ve{f}_{\parallel},
 \end{equation}
 the controller adds immediate lateral admittance relief while geodesically rotating $\hat{\ve{d}}$ toward the physical low-resistance motion chord $\Delta\ve{x}_{xy} = \ve{x}_{xy}(t) - \ve{x}_{xy}(0)$ and lateral push-back force:
-\begin{equation}
-    \ve{v}_{\mathrm{des}} = v_{\mathrm{pull}}\,\hat{\ve{d}} + \alpha_{\mathrm{lat}}\,\ve{f}_{\perp}, \qquad
-    \hat{\ve{d}} \leftarrow \frac{\hat{\ve{d}} + \eta_{\mathrm{chord}}\,\frac{\Delta\ve{x}_{xy}}{\norm{\Delta\ve{x}_{xy}}_2} + \eta_f\,\Delta t\,\ve{f}_{\perp}}{\norm{\hat{\ve{d}} + \eta_{\mathrm{chord}}\,\frac{\Delta\ve{x}_{xy}}{\norm{\Delta\ve{x}_{xy}}_2} + \eta_f\,\Delta t\,\ve{f}_{\perp}}_2}.
+\begin{align}
+    \ve{v}_{\mathrm{des}} &= v_{\mathrm{pull}}\,\hat{\ve{d}} + \alpha_{\mathrm{lat}}\,\ve{f}_{\perp}, \\
+    \tilde{\ve{d}} &= \hat{\ve{d}} + \eta_{\mathrm{chord}}\,\frac{\Delta\ve{x}_{xy}}{\norm{\Delta\ve{x}_{xy}}_2} + \eta_f\,\Delta t\,\ve{f}_{\perp}, \qquad
+    \hat{\ve{d}} \leftarrow \frac{\tilde{\ve{d}}}{\norm{\tilde{\ve{d}}}_2}.
     \label{eq:manifold}
-\end{equation}
+\end{align}
 Stiffness is kept anisotropic: $K_{\mathrm{spd}} = k_\parallel \hat{\ve{d}}\hat{\ve{d}}^\top + k_\perp (I_3 - \hat{\ve{d}}\hat{\ve{d}}^\top)$ with $k_\parallel = 135 > k_\perp = 42$.
 
 \paragraph{Why It Solves the Problem.} Even with a $15^\circ$ initial heading error, the drawer smoothly aligns within $5\text{ mm}$ of motion, keeping peak lateral force low and distinguishing true axial mechanical jams ($-\hat{\ve{f}}_{\mathrm{ext}} \cdot \hat{\ve{d}} > F_{\max}$) from harmless rail misalignment.
@@ -248,24 +254,25 @@ holding the spout tip locked directly above the receiving container center throu
 
 Algorithm~\ref{alg:loop} summarizes the complete closed-loop reasoning cycle executed by \texttt{ClosedLoopPhysicalReasoner}.
 
-\begin{algorithm}[t]
+\begin{algorithm}[htbp]
 \caption{Closed-Loop Zero-Training Physical Reasoning (\texttt{vmfl\_v2})}
 \label{alg:loop}
+\small
 \begin{algorithmic}[1]
 \Require Strict \texttt{RobotSensorBoundary} $\mathcal{B}$, VLM backend $\mathcal{V}$, task prompt $L$, budget $T_{\max}$
-\State Initialize history $\mathcal{H} \leftarrow \emptyset$, telemetry $\mathcal{T}_{\mathrm{last}} \leftarrow \texttt{None}$
+\State Initialize history $\mathcal{H} \leftarrow \emptyset$ and telemetry $\mathcal{T}_{\mathrm{last}} \leftarrow \texttt{None}$
 \For{$t = 0, \dots, T_{\max}-1$}
-    \State Capture calibrated dual-view RGB-D frames $(I_1, D_1, \ve{X}_1), I_2 \leftarrow \mathcal{B}.\texttt{capture\_rgbd}()$
-    \State Read robot-only proprioception $\mathcal{S} = (\ve{q}, \dot{\ve{q}}, w_{\mathrm{jaw}}, \ve{p}_{\mathrm{ee}}, R_{\mathrm{ee}}) \leftarrow \mathcal{B}.\texttt{get\_proprioception}()$
-    \State Fit support plane $(\ve{n}_t, d_t) \leftarrow \texttt{RANSAC}(\ve{X}_1, \mathcal{S})$ and update controller table elevation $z_t$
+    \State Capture dual-view RGB-D: $(I_1, D_1, \ve{X}_1), I_2 \leftarrow \mathcal{B}.\texttt{capture\_rgbd}()$
+    \State Read proprioception: $\mathcal{S} = (\ve{q}, \dot{\ve{q}}, w_{\mathrm{jaw}}, \ve{p}_{\mathrm{ee}}, R_{\mathrm{ee}}) \leftarrow \mathcal{B}.\texttt{get\_proprioception}()$
+    \State Fit support plane $(\ve{n}_t, d_t) \leftarrow \texttt{RANSAC}(\ve{X}_1, \mathcal{S})$ and update table elevation $z_t$
     \State Query VLM: $(\texttt{prim}, \texttt{box}, \texttt{aff}, \ve{d}_0, \texttt{params}) \leftarrow \mathcal{V}(I_1, I_2, L, \mathcal{S}, \mathcal{T}_{\mathrm{last}}, \mathcal{H})$
     \If{$\texttt{prim} \in \{\texttt{DONE}, \texttt{FAIL}\}$} \Return trace \EndIf
     \If{\texttt{box} is provided}
-        \State Synthesize metric 6-DoF pose $\texttt{pose}_{6D} \leftarrow \texttt{RGBD\_PCA}(\ve{X}_1, \texttt{box}, \texttt{aff}, \ve{n}_t, d_t, \mathcal{S})$
-        \State Cluster raw-depth obstacles $\mathcal{O} \leftarrow \texttt{ExtractObstacles}(\ve{X}_1, \mathcal{S}, \text{exclude}=\{\texttt{pose}_{6D}, \ve{p}_{\mathrm{ee}}\})$
+        \State Synthesize 6-DoF pose: $\texttt{pose}_{6D} \leftarrow \texttt{RGBD\_PCA}(\ve{X}_1, \texttt{box}, \texttt{aff}, \ve{n}_t, d_t, \mathcal{S})$
+        \State Extract obstacles: $\mathcal{O} \leftarrow \texttt{ExtractObstacles}(\ve{X}_1, \mathcal{S}, \text{exclude}=\{\texttt{pose}_{6D}, \ve{p}_{\mathrm{ee}}\})$
     \EndIf
-    \State Execute torque primitive at 500--1000\,Hz with 3D Harmonic PDE + MIHC guards $\to \mathcal{T}_{\mathrm{last}}$
-    \State Append factual outcome $(\texttt{prim}, \mathcal{T}_{\mathrm{last}}.\texttt{event}, \mathcal{T}_{\mathrm{last}}.\texttt{peak\_force}, w_{\mathrm{jaw}})$ to $\mathcal{H}$
+    \State Execute torque primitive (500--1000\,Hz, 3D PDE + MIHC guards) $\to \mathcal{T}_{\mathrm{last}}$
+    \State Append $(\texttt{prim}, \mathcal{T}_{\mathrm{last}}.\texttt{event}, \mathcal{T}_{\mathrm{last}}.\texttt{peak\_force}, w_{\mathrm{jaw}})$ to $\mathcal{H}$
 \EndFor
 \end{algorithmic}
 \end{algorithm}
@@ -277,12 +284,14 @@ Algorithm~\ref{alg:loop} summarizes the complete closed-loop reasoning cycle exe
 
 Transferring \texttt{vmfl\_v2} from our tabletop MuJoCo kitchen directly onto Official LIBERO exposed five subtle, 100\% general geometric bugs. Each was diagnosed strictly from physical telemetry and resolved via first-principles geometry rather than task-specific tuning (Table~\ref{tab:fixes}).
 
-\begin{table}[t]
+\begin{table}[htbp]
 \centering
+\small
+\setlength{\tabcolsep}{4.5pt}
 \caption{Five real geometric/physics failure modes discovered during cross-environment transfer and their general mathematical resolutions.}
 \label{tab:fixes}
-\renewcommand{\arraystretch}{1.18}
-\begin{tabular}{@{}p{0.22\textwidth}p{0.28\textwidth}p{0.24\textwidth}p{0.19\textwidth}@{}}
+\renewcommand{\arraystretch}{1.22}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.21\textwidth}>{\raggedright\arraybackslash}p{0.29\textwidth}>{\raggedright\arraybackslash}p{0.25\textwidth}>{\raggedright\arraybackslash}p{0.20\textwidth}@{}}
 \toprule
 \textbf{Observed Failure} & \textbf{Physical Root Cause} & \textbf{General Mathematical Fix} & \textbf{Verified Impact} \\
 \midrule
@@ -302,7 +311,7 @@ Liquid beans spilled sideways during pour & $106^\circ$ tilt swings pitcher spou
 
 All experiments execute strictly through \texttt{LiberoSensorBoundary} (Official MuJoCo LIBERO~\cite{liu2023libero}, 500\,Hz \texttt{JOINT\_TORQUE}, dual-view \texttt{agentview} + \texttt{robot0\_eye\_in\_hand}) or \texttt{RealRobotSensorBoundary} (\texttt{SE3KitchenEnv}, 1000\,Hz, \texttt{overhead\_cam} + \texttt{front\_cam}), using zero LIBERO training demonstrations and zero ground-truth state reads.
 
-\begin{figure}[t]
+\begin{figure}[htbp]
     \centering
     \href{https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4}{%
         \includegraphics[width=\textwidth]{libero_6proof_preview.jpg}%
@@ -315,19 +324,21 @@ All experiments execute strictly through \texttt{LiberoSensorBoundary} (Official
 
 Figure~\ref{fig:libero_wall} visualizes our six dual-view showcase proofs, Figure~\ref{fig:libero_bench} contrasts the OOD failure cliff of a trained 0.9B SOTA VLA (\texttt{lerobot/xvla-libero}, evaluated across $n=6$ episodes/regime) against the turn-by-turn breakdown of our zero-training \texttt{vmfl\_v2} stack, and Table~\ref{tab:libero} details every Official LIBERO evaluation run under \texttt{env.check\_success()}.
 
-\begin{figure}[t]
+\begin{figure}[htbp]
     \centering
     \includegraphics[width=\textwidth]{fig_libero_benchmark.png}
     \caption{(a) Official LIBERO-PhysOOD evaluation of trained SOTA VLA \texttt{lerobot/xvla-libero} (0.9B, $n=6$/regime), showing $100\% \to 0\%$ collapse under viewpoint knock (\texttt{R1\_CamBump}) and mid-flight target shifts (\texttt{R4\_MidShift}). (b) Honest per-task evaluation of zero-training \texttt{vmfl\_v2} (0 LIBERO demos, 0 ground truth), highlighting 5 three-turn zero-interrupt passes alongside every observed failure mode.}
     \label{fig:libero_bench}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[htbp]
 \centering
+\small
+\setlength{\tabcolsep}{4.5pt}
 \caption{Zero-shot evaluation on Official MuJoCo LIBERO (\texttt{LiberoSensorBoundary}, 0 demonstrations, 0 fine-tuning). Both successes and failure modes are reported verbatim.}
 \label{tab:libero}
-\renewcommand{\arraystretch}{1.15}
-\begin{tabular}{@{}p{0.28\textwidth}llcp{0.31\textwidth}@{}}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.26\textwidth}llc>{\raggedright\arraybackslash}p{0.31\textwidth}@{}}
 \toprule
 \textbf{Official LIBERO Task} & \textbf{Suite} & \textbf{Regime} & \textbf{Success} & \textbf{Turns / Observed Telemetry} \\
 \midrule
@@ -341,15 +352,17 @@ Alphabet soup $\to$ basket & \texttt{object[0]} & Nominal & FAIL & Recovered fro
 Black bowl $\to$ plate (mid-flight shift) & \texttt{spatial[0]} & \texttt{R4\_MidShift} & FAIL & Plate slid $+8.9\text{ cm}$ mid-carry; landed at pre-shift pose \\
 Cream cheese $\to$ bowl (5$\times$ mass + stiction) & \texttt{goal[6]} & \texttt{R2\_MassStiction} & FAIL & Carried $2.99\text{ N}$ payload cleanly on Turn 1; VLM failed to emit \texttt{DONE} and re-grasped bowl \\
 \bottomrule
-\multicolumn{5}{@{}l@{}}{\footnotesize $^\dagger$Calibrated camera-mount update (\texttt{freeze\_extrinsics=False}). $^\ddagger$Deterministic middle-handle box passes (\texttt{check\_success=True}, $13.5\text{ cm}$ @ $6.0\text{ N}$).}
+\multicolumn{5}{@{}p{0.97\textwidth}@{}}{\footnotesize $^\dagger$Calibrated camera-mount update (\texttt{freeze\_extrinsics=False}). $^\ddagger$Deterministic middle-handle box passes (\texttt{check\_success=True}, $13.5\text{ cm}$ @ $6.0\text{ N}$).}
 \end{tabular}
 \end{table}
+
+\FloatBarrier
 
 \subsection{Unseen Kitchen Scenarios, 1\,kHz Telemetry, and Automated Regression Suite}
 
 Figure~\ref{fig:physics_tel} plots live 1\,kHz sensorless MIHC telemetry recorded strictly through \texttt{RealRobotSensorBoundary} during (a) a real blocked-drawer jam (\texttt{EVENT\_JAM} halt at $t = 0.52\text{ s}$, peak $26.4\text{ N}$, followed by immediate $5\text{ mm}$ compliant relief) and (b) an unknown $+15^\circ$ yaw drawer pull commanded along a $15^\circ$-erroneous cardinal axis, where Eq.~\eqref{eq:manifold} converges from $15.0^\circ$ to $0.09^\circ$ within $2\text{ cm}$ of slide while keeping lateral constraint force below $0.7\text{ N}$.
 
-\begin{figure}[t]
+\begin{figure}[htbp]
     \centering
     \includegraphics[width=\textwidth]{fig_physics_telemetry.png}
     \caption{Real 1\,kHz sensorless physics telemetry through \texttt{RealRobotSensorBoundary} (zero wrist F/T sensor, zero numerical $\ddot{\ve{q}}$). (a) Axial MIHC opposing force crossing the $22.0\text{ N}$ safety ceiling on a mechanically blocked drawer, triggering immediate \texttt{EVENT\_JAM} compliant hold and $5\text{ mm}$ strain relief. (b) Online articulated manifold convergence on an unknown $+15^\circ$ yaw drawer: heading error drops from $15.0^\circ \to 0.09^\circ$ within $2\text{ cm}$ while lateral force relaxes to $<0.1\text{ N}$.}
@@ -365,6 +378,8 @@ In \texttt{SE3KitchenEnv} (\texttt{RealRobotSensorBoundary}), the exact same unm
     \item \textbf{Automated Verification:} All 8 unit and physics integration tests in \texttt{vmfl\_v2/tests/} pass in $39.6\text{ s}$ (sensor boundary security, tilted-plane RANSAC, 3D PDE implicit adjoint accuracy, RealSense depth filtering, Broyden visual pullback, and live \texttt{EVENT\_JAM} recovery).
 \end{itemize}
 
+\FloatBarrier
+
 % ===========================================================================
 \section{Limitations and Future Work}
 \label{sec:limitations}
@@ -378,6 +393,8 @@ A candid accounting of failure modes defines the exact research roadmap ahead:
     \item \textbf{Extreme Unmodeled Friction (\texttt{R2\_MassStiction}):} Adding online weak-form system identification (\texttt{OnlineWFSysID}) to estimate joint Coulomb friction online will tighten MIHC residuals and eliminate false \texttt{EVENT\_SLIP} triggers on thin ceramic rims.
     \item \textbf{Sim-to-Real Hardware Validation:} While \texttt{RobotSensorBoundary}, RealSense depth denoising (\texttt{denoise\_depth=True}), and 500--1000\,Hz torque control are designed for physical Franka Panda hardware, deployment on a physical arm remains future work.
 \end{enumerate}
+
+\FloatBarrier
 
 % ===========================================================================
 \begin{thebibliography}{9}
