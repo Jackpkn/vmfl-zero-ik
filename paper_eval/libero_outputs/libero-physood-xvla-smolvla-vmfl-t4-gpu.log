@@ -1,0 +1,66 @@
+[{"stream_name":"stdout","time":1.566458134,"data":"[Setup] Running: /usr/bin/python3 -m pip install -q --upgrade pip\n"}
+,{"stream_name":"stderr","time":34.716364104,"data":"WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/pip/\n"}
+,{"stream_name":"stderr","time":67.228300093,"data":"WARNING: Retrying (Retry(total=3, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/pip/\n"}
+,{"stream_name":"stderr","time":100.24070325,"data":"WARNING: Retrying (Retry(total=2, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/pip/\n"}
+,{"stream_name":"stderr","time":134.253998293,"data":"WARNING: Retrying (Retry(total=1, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/pip/\n"}
+,{"stream_name":"stderr","time":170.266999659,"data":"WARNING: Retrying (Retry(total=0, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/pip/\n"}
+,{"stream_name":"stdout","time":205.441192349,"data":"[Setup] Running: /usr/bin/python3 -m pip install -q lerobot[xvla,smolvla,libero] num2words einops\n"}
+,{"stream_name":"stderr","time":238.024549421,"data":"WARNING: Retrying (Retry(total=4, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/num2words/\n"}
+,{"stream_name":"stderr","time":270.537976441,"data":"WARNING: Retrying (Retry(total=3, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/num2words/\n"}
+,{"stream_name":"stderr","time":303.549180221,"data":"WARNING: Retrying (Retry(total=2, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/num2words/\n"}
+,{"stream_name":"stderr","time":337.562033117,"data":"WARNING: Retrying (Retry(total=1, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/num2words/\n"}
+,{"stream_name":"stderr","time":373.573708079,"data":"WARNING: Retrying (Retry(total=0, connect=None, read=None, redirect=None, status=None)) after connection broken by 'NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno -3] Temporary failure in name resolution)\")': /simple/num2words/\n"}
+,{"stream_name":"stderr","time":405.595438631,"data":"ERROR: Could not find a version that satisfies the requirement num2words (from versions: none)\n"}
+,{"stream_name":"stderr","time":405.595794951,"data":"ERROR: No matching distribution found for num2words\n"}
+,{"stream_name":"stdout","time":405.682710376,"data":"[Setup] PyPI extras fallback -\u003e installing from GitHub main + libero...\n"}
+,{"stream_name":"stdout","time":405.682748302,"data":"[Setup] Running: /usr/bin/python3 -m pip install -q git+https://github.com/huggingface/lerobot.git robosuite==1.4.0 bddl easydict num2words einops timm transformers\u003e=4.49.0\n"}
+,{"stream_name":"stderr","time":438.440399819,"data":"  error: subprocess-exited-with-error\n"}
+,{"stream_name":"stderr","time":438.44043731,"data":"  \n"}
+,{"stream_name":"stderr","time":438.440444469,"data":"  × git clone --filter=blob:none --quiet https://github.com/huggingface/lerobot.git /tmp/pip-req-build-c_sha1b2 did not run successfully.\n"}
+,{"stream_name":"stderr","time":438.440451502,"data":"  │ exit code: 128\n"}
+,{"stream_name":"stderr","time":438.440457254,"data":"  ╰─\u003e No available output.\n"}
+,{"stream_name":"stderr","time":438.440463167,"data":"  \n"}
+,{"stream_name":"stderr","time":438.440467029,"data":"  note: This error originates from a subprocess, and is likely not a problem with pip.\n"}
+,{"stream_name":"stderr","time":438.441228435,"data":"ERROR: Failed to build 'git+https://github.com/huggingface/lerobot.git' when git clone --filter=blob:none --quiet https://github.com/huggingface/lerobot.git /tmp/pip-req-build-c_sha1b2\n"}
+,{"stream_name":"stderr","time":438.53676186,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":438.537436885,"data":"  File \"/kaggle/src/script.py\", line 79, in _setup_environment\n"}
+,{"stream_name":"stderr","time":438.537458156,"data":"    _run_pip([\"lerobot[xvla,smolvla,libero]\", \"num2words\", \"einops\"])\n"}
+,{"stream_name":"stderr","time":438.537465507,"data":"    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":438.537471592,"data":"  File \"/kaggle/src/script.py\", line 49, in _run_pip\n"}
+,{"stream_name":"stderr","time":438.537477691,"data":"    subprocess.check_call(cmd)\n"}
+,{"stream_name":"stderr","time":438.537483194,"data":"    ~~~~~~~~~~~~~~~~~~~~~^^^^^\n"}
+,{"stream_name":"stderr","time":438.537489281,"data":"  File \"/usr/lib/python3.13/subprocess.py\", line 420, in check_call\n"}
+,{"stream_name":"stderr","time":438.537495531,"data":"    raise CalledProcessError(retcode, cmd)\n"}
+,{"stream_name":"stderr","time":438.537501903,"data":"subprocess.CalledProcessError: Command '['/usr/bin/python3', '-m', 'pip', 'install', '-q', 'lerobot[xvla,smolvla,libero]', 'num2words', 'einops']' returned non-zero exit status 1.\n"}
+,{"stream_name":"stderr","time":438.537530702,"data":"\n"}
+,{"stream_name":"stderr","time":438.537537441,"data":"During handling of the above exception, another exception occurred:\n"}
+,{"stream_name":"stderr","time":438.537543507,"data":"\n"}
+,{"stream_name":"stderr","time":438.537548965,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":438.538245746,"data":"  File \"/kaggle/src/script.py\", line 890, in \u003cmodule\u003e\n"}
+,{"stream_name":"stderr","time":438.538263199,"data":"    main()\n"}
+,{"stream_name":"stderr","time":438.538269729,"data":"    ~~~~^^\n"}
+,{"stream_name":"stderr","time":438.538275539,"data":"  File \"/kaggle/src/script.py\", line 807, in main\n"}
+,{"stream_name":"stderr","time":438.538282092,"data":"    work_dir = _setup_environment()\n"}
+,{"stream_name":"stderr","time":438.5382888,"data":"  File \"/kaggle/src/script.py\", line 82, in _setup_environment\n"}
+,{"stream_name":"stderr","time":438.538295437,"data":"    _run_pip([\n"}
+,{"stream_name":"stderr","time":438.53830211,"data":"    ~~~~~~~~^^\n"}
+,{"stream_name":"stderr","time":438.538308179,"data":"        \"git+https://github.com/huggingface/lerobot.git\",\n"}
+,{"stream_name":"stderr","time":438.538328312,"data":"        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":438.5383337,"data":"    ...\u003c6 lines\u003e...\n"}
+,{"stream_name":"stderr","time":438.538360645,"data":"        \"transformers\u003e=4.49.0\",\n"}
+,{"stream_name":"stderr","time":438.538365589,"data":"        ^^^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":438.538370273,"data":"    ])\n"}
+,{"stream_name":"stderr","time":438.538375519,"data":"    ^^\n"}
+,{"stream_name":"stderr","time":438.538380819,"data":"  File \"/kaggle/src/script.py\", line 49, in _run_pip\n"}
+,{"stream_name":"stderr","time":438.538385469,"data":"    subprocess.check_call(cmd)\n"}
+,{"stream_name":"stderr","time":438.538390147,"data":"    ~~~~~~~~~~~~~~~~~~~~~^^^^^\n"}
+,{"stream_name":"stderr","time":438.538395005,"data":"  File \"/usr/lib/python3.13/subprocess.py\", line 420, in check_call\n"}
+,{"stream_name":"stderr","time":438.538400266,"data":"    raise CalledProcessError(retcode, cmd)\n"}
+,{"stream_name":"stderr","time":438.538406374,"data":"subprocess.CalledProcessError: Command '['/usr/bin/python3', '-m', 'pip', 'install', '-q', 'git+https://github.com/huggingface/lerobot.git', 'robosuite==1.4.0', 'bddl', 'easydict', 'num2words', 'einops', 'timm', 'transformers\u003e=4.49.0']' returned non-zero exit status 1.\n"}
+,{"stream_name":"stderr","time":441.464299285,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":441.464363342,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":441.795636327,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":441.795695081,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":442.954148685,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":444.401706488,"data":"[NbConvertApp] Writing 455836 bytes to __results__.html\n"}
+]

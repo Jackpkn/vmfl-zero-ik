@@ -1,0 +1,22 @@
+{
+  "device": "mps",
+  "suite": "libero_spatial",
+  "task_ids": [
+    0
+  ],
+  "episodes_per_task": 1,
+  "regimes": [
+    "R0_Nominal",
+    "R1_CamBump"
+  ],
+  "models": [
+    {
+      "model_id": "lerobot/xvla-libero",
+      "error": "environment got invalid action dimension -- expected 7, got 20"
+    },
+    {
+      "model_id": "VMFL-Broyden-DOB (Ours)",
+      "error": "Python integer 256 out of bounds for uint8"
+    }
+  ]
+}

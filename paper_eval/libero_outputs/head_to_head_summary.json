@@ -1,0 +1,86 @@
+{
+  "suite": "libero_spatial",
+  "task_ids": [
+    0,
+    1,
+    2
+  ],
+  "episodes_per_task": 2,
+  "episodes_per_regime": 6,
+  "total_episodes_per_model": 30,
+  "regimes": [
+    "R0_Nominal",
+    "R1_CamBump",
+    "R2_MassStiction",
+    "R3_LatencyCAD",
+    "R4_MidShift"
+  ],
+  "models": [
+    {
+      "model_id": "lerobot/xvla-libero",
+      "control_mode": "absolute",
+      "rates": {
+        "R0_Nominal": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0
+        },
+        "R1_CamBump": {
+          "success_count": 0,
+          "total_episodes": 6,
+          "success_rate_pct": 0.0
+        },
+        "R2_MassStiction": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0
+        },
+        "R3_LatencyCAD": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0
+        },
+        "R4_MidShift": {
+          "success_count": 0,
+          "total_episodes": 6,
+          "success_rate_pct": 0.0
+        }
+      },
+      "mean_all_pct": 60.0,
+      "mean_ood_pct": 50.0
+    },
+    {
+      "model_id": "VMFL-Broyden-DOB (Ours)",
+      "control_mode": "relative_dob",
+      "rates": {
+        "R0_Nominal": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0
+        },
+        "R1_CamBump": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0
+        },
+        "R2_MassStiction": {
+          "success_count": 1,
+          "total_episodes": 6,
+          "success_rate_pct": 16.7
+        },
+        "R3_LatencyCAD": {
+          "success_count": 4,
+          "total_episodes": 6,
+          "success_rate_pct": 66.7
+        },
+        "R4_MidShift": {
+          "success_count": 5,
+          "total_episodes": 6,
+          "success_rate_pct": 83.3
+        }
+      },
+      "mean_all_pct": 73.3,
+      "mean_ood_pct": 66.7
+    }
+  ]
+}

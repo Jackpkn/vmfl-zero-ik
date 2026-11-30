@@ -1,0 +1,65 @@
+{
+  "device": "mps",
+  "suite": "libero_spatial",
+  "task_ids": [
+    0,
+    1,
+    2
+  ],
+  "episodes_per_task": 2,
+  "regimes": [
+    "R4_MidShift"
+  ],
+  "models": [
+    {
+      "model_id": "lerobot/xvla-libero",
+      "control_mode": "absolute",
+      "regimes": {
+        "R4_MidShift": {
+          "success_count": 0,
+          "total_episodes": 6,
+          "success_rate_pct": 0.0,
+          "elapsed_s": 735.4,
+          "episodes": [
+            {
+              "task_id": 0,
+              "ep": 0,
+              "success": false,
+              "steps": 280
+            },
+            {
+              "task_id": 0,
+              "ep": 1,
+              "success": false,
+              "steps": 280
+            },
+            {
+              "task_id": 1,
+              "ep": 0,
+              "success": false,
+              "steps": 280
+            },
+            {
+              "task_id": 1,
+              "ep": 1,
+              "success": false,
+              "steps": 280
+            },
+            {
+              "task_id": 2,
+              "ep": 0,
+              "success": false,
+              "steps": 280
+            },
+            {
+              "task_id": 2,
+              "ep": 1,
+              "success": false,
+              "steps": 280
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

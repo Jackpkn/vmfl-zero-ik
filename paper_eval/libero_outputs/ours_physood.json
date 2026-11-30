@@ -1,0 +1,275 @@
+{
+  "device": "mps",
+  "suite": "libero_spatial",
+  "task_ids": [
+    0,
+    1,
+    2
+  ],
+  "episodes_per_task": 2,
+  "regimes": [
+    "R0_Nominal",
+    "R1_CamBump",
+    "R2_MassStiction",
+    "R3_LatencyCAD",
+    "R4_MidShift"
+  ],
+  "models": [
+    {
+      "model_id": "VMFL-Broyden-DOB (Ours)",
+      "control_mode": "relative_dob",
+      "regimes": {
+        "R0_Nominal": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0,
+          "elapsed_s": 447.1,
+          "episodes": [
+            {
+              "task_id": 0,
+              "ep": 0,
+              "success": true,
+              "steps": 290,
+              "phase": "place"
+            },
+            {
+              "task_id": 0,
+              "ep": 1,
+              "success": true,
+              "steps": 286,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 0,
+              "success": true,
+              "steps": 302,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 1,
+              "success": true,
+              "steps": 309,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 0,
+              "success": true,
+              "steps": 284,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 1,
+              "success": true,
+              "steps": 281,
+              "phase": "place"
+            }
+          ]
+        },
+        "R1_CamBump": {
+          "success_count": 6,
+          "total_episodes": 6,
+          "success_rate_pct": 100.0,
+          "elapsed_s": 341.2,
+          "episodes": [
+            {
+              "task_id": 0,
+              "ep": 0,
+              "success": true,
+              "steps": 294,
+              "phase": "place"
+            },
+            {
+              "task_id": 0,
+              "ep": 1,
+              "success": true,
+              "steps": 286,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 0,
+              "success": true,
+              "steps": 316,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 1,
+              "success": true,
+              "steps": 309,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 0,
+              "success": true,
+              "steps": 277,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 1,
+              "success": true,
+              "steps": 279,
+              "phase": "place"
+            }
+          ]
+        },
+        "R2_MassStiction": {
+          "success_count": 1,
+          "total_episodes": 6,
+          "success_rate_pct": 16.7,
+          "elapsed_s": 344.1,
+          "episodes": [
+            {
+              "task_id": 0,
+              "ep": 0,
+              "success": false,
+              "steps": 318,
+              "phase": "done"
+            },
+            {
+              "task_id": 0,
+              "ep": 1,
+              "success": false,
+              "steps": 333,
+              "phase": "done"
+            },
+            {
+              "task_id": 1,
+              "ep": 0,
+              "success": true,
+              "steps": 325,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 1,
+              "success": false,
+              "steps": 356,
+              "phase": "done"
+            },
+            {
+              "task_id": 2,
+              "ep": 0,
+              "success": false,
+              "steps": 333,
+              "phase": "done"
+            },
+            {
+              "task_id": 2,
+              "ep": 1,
+              "success": false,
+              "steps": 318,
+              "phase": "done"
+            }
+          ]
+        },
+        "R3_LatencyCAD": {
+          "success_count": 4,
+          "total_episodes": 6,
+          "success_rate_pct": 66.7,
+          "elapsed_s": 353.2,
+          "episodes": [
+            {
+              "task_id": 0,
+              "ep": 0,
+              "success": false,
+              "steps": 333,
+              "phase": "done"
+            },
+            {
+              "task_id": 0,
+              "ep": 1,
+              "success": true,
+              "steps": 310,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 0,
+              "success": true,
+              "steps": 335,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 1,
+              "success": true,
+              "steps": 329,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 0,
+              "success": true,
+              "steps": 274,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 1,
+              "success": false,
+              "steps": 330,
+              "phase": "done"
+            }
+          ]
+        },
+        "R4_MidShift": {
+          "success_count": 5,
+          "total_episodes": 6,
+          "success_rate_pct": 83.3,
+          "elapsed_s": 292.4,
+          "episodes": [
+            {
+              "task_id": 0,
+              "ep": 0,
+              "success": true,
+              "steps": 289,
+              "phase": "place"
+            },
+            {
+              "task_id": 0,
+              "ep": 1,
+              "success": true,
+              "steps": 288,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 0,
+              "success": true,
+              "steps": 293,
+              "phase": "place"
+            },
+            {
+              "task_id": 1,
+              "ep": 1,
+              "success": false,
+              "steps": 353,
+              "phase": "done"
+            },
+            {
+              "task_id": 2,
+              "ep": 0,
+              "success": true,
+              "steps": 256,
+              "phase": "place"
+            },
+            {
+              "task_id": 2,
+              "ep": 1,
+              "success": true,
+              "steps": 264,
+              "phase": "place"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

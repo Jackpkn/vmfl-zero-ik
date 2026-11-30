@@ -1,0 +1,69 @@
+{
+  "raw_pass": 1,
+  "hardened_pass": 3,
+  "total": 5,
+  "raw": [
+    {
+      "scenario": "S1. +18deg Drawer (Safe Lat <5N)",
+      "mode": "RAW",
+      "passed": false,
+      "telemetry": "open=13.2cm, axis_err=0.58deg, mean_lat=11.65N, hit_div=False"
+    },
+    {
+      "scenario": "S2. 12-Bead Pour (D435i+Glass+Drift)",
+      "mode": "RAW",
+      "passed": false,
+      "telemetry": "beads=0/12, spill=0, MIHC_drop=0.00N, glass_ok=False, hit=False"
+    },
+    {
+      "scenario": "S3A. Jam Catch TP (<45N Peak Safe)",
+      "mode": "RAW",
+      "passed": false,
+      "telemetry": "jammed=True, peak_resist=130.6N, auto_reopen=12.9cm"
+    },
+    {
+      "scenario": "S3B. Clean Close TN (0 False Jams)",
+      "mode": "RAW",
+      "passed": false,
+      "telemetry": "jammed=True, final_open=12.8cm, peak_resist=132.5N"
+    },
+    {
+      "scenario": "S4. MGBC +110deg Cam + HW Gap+Noise",
+      "mode": "RAW",
+      "passed": true,
+      "telemetry": "xy_err=0.50cm, W2=3.2px, jac_err=3.4deg"
+    }
+  ],
+  "hardened": [
+    {
+      "scenario": "S1. +18deg Drawer (Safe Lat <5N)",
+      "mode": "HARDENED",
+      "passed": false,
+      "telemetry": "open=13.1cm, axis_err=0.54deg, mean_lat=5.07N, hit_div=False"
+    },
+    {
+      "scenario": "S2. 12-Bead Pour (D435i+Glass+Drift)",
+      "mode": "HARDENED",
+      "passed": false,
+      "telemetry": "beads=10/12, spill=1, MIHC_drop=1.68N, glass_ok=True, hit=False"
+    },
+    {
+      "scenario": "S3A. Jam Catch TP (<45N Peak Safe)",
+      "mode": "HARDENED",
+      "passed": true,
+      "telemetry": "jammed=True, peak_resist=22.3N, auto_reopen=12.4cm"
+    },
+    {
+      "scenario": "S3B. Clean Close TN (0 False Jams)",
+      "mode": "HARDENED",
+      "passed": true,
+      "telemetry": "jammed=False, final_open=-0.0cm, peak_resist=16.0N"
+    },
+    {
+      "scenario": "S4. MGBC +110deg Cam + HW Gap+Noise",
+      "mode": "HARDENED",
+      "passed": true,
+      "telemetry": "xy_err=0.55cm, W2=3.0px, jac_err=4.3deg"
+    }
+  ]
+}
