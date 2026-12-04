@@ -1,7 +1,7 @@
 [project]
 name = "teleop-lab"
 version = "0.1.0"
-description = "Hands-on robotics kinematics, MuJoCo, and ROS 2 learning workspace"
+description = "Zero-training, zero-IK closed-loop robotic manipulation (vmfl_v2)"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -17,4 +17,4 @@ dev = [
 
 
 [tool.pyrefly]
-search-path = [".", ".ros_stubs", "ros2_ws/install/robot_interfaces/lib/python3.12/site-packages"]
+search-path = ["."]

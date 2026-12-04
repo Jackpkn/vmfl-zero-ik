@@ -28,7 +28,7 @@ import mujoco
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_PANDA_ASSET_DIR = _REPO_ROOT / "learning" / "assets" / "franka_emika_panda" / "assets"
+_PANDA_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "franka_emika_panda" / "assets"
 
 # MuJoCo 3.3.x vs 3.4+/3.17.x C-API compatibility flags (checked once at import, zero 1 kHz overhead)
 _MJ_FULLM_TAKES_DATA = "d: mujoco" in (getattr(mujoco.mj_fullM, "__doc__", "") or "")

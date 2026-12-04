@@ -22,3 +22,18 @@ ros2_ws/log/
 
 # Recorded rollout MP4 videos (generated locally)
 vmfl_v2/videos/
+
+# macOS
+.DS_Store
+
+# Local git worktrees
+.worktrees/
+
+# Earlier experiments & learning workspace (preserved on branch `archive/full-workspace`)
+learning/
+docker/
+ros2_ws/
+mihc_lab/
+rpfc_lab/
+vmfl_lab/
+vmfl_stack/
