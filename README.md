@@ -14,14 +14,56 @@ In simulation, it is easy to cheat by reading exact object positions (`body_xpos
 
 This repo separates high-level semantics from geometry and physics, and puts a strict `RobotSensorBoundary` in front of the simulator. Any code in perception, planning, or control that tries to read ground-truth scene state raises a `PermissionError`. The stack only ever sees calibrated RGB-D frames and the arm's own joint angles.
 
-## How it works
+## How it works, in plain words
 
-1. **See and decide (VLM):** A vision-language model (Vertex Gemini, Gemini API, or local Qwen2.5-VL) looks at two camera views and outputs one action at a time plus a 2D bounding box around the target object.
-2. **Compute the 3D grasp (Depth geometry):** Raw depth inside that 2D box is deprojected into 3D. The arm filters out its own links using joint angles, fits the tabletop plane with RANSAC, and uses PCA to pick the finger angle and grasp point (including rim grasps for wide bowls and frontal grasps for cabinet handles).
-3. **Move around obstacles (Harmonic motion field):** A 3D harmonic field routes the end-effector smoothly over dividers and cabinets without getting stuck in local minima, mapping velocities directly to 7-DoF motor torques (no IK solver).
-4. **Feel jams and slips without a force sensor:** A 500–1000 Hz momentum observer estimates contact forces from joint angles and applied torques alone. If a drawer jams or an object slips, the arm stops compliantly and reports the event back to the VLM so it can diagnose and recover.
+The system splits the job into four parts. The language model decides *what* to do; plain geometry and physics decide *how* to move.
 
-All equations, assumptions, and derivations are in the [Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf).
+### 1. What the vision-language model sees and says
+
+This uses a general vision-language model (Gemini on Vertex AI, the Gemini API, or a local Qwen2.5-VL), not a robot-trained VLA. It never outputs joint angles or 3D coordinates, because these models are bad at precise numbers.
+
+Each turn it receives:
+- two camera images (an overview and a second angle), with a light coordinate grid drawn on them so it can point accurately
+- the task in plain English
+- which image direction corresponds to which world direction (for example, "world +Y is image-left")
+- the gripper position, how wide the fingers are open, and whether it is probably holding something
+- a factual history of what already happened, and what the last action reported (for example, "drawer jammed at 25.8 N after 3 cm")
+
+It answers with one small JSON decision: which of five actions to run (grasp, slide, carry-and-place, pour, release), a 2D box around the target in the image, the grasp type (rim, handle, body, top, flat surface), and an optional rough direction like "pull along +Y".
+
+### 2. Turning a 2D box into an exact 3D grasp
+
+The depth camera gives a distance for every pixel, so the pixels inside the box become a cloud of 3D points. Then:
+- points that belong to the robot's own arm are removed, using the joint angles to know where the arm is
+- the flat table is found by repeatedly fitting a plane to random points and keeping the one most points agree with, so object heights are measured from the table wherever it is
+- the object's points are separated from the table and neighbours, and the system finds the object's long and short directions; the fingers close across the short side
+- special cases: a bowl wider than the gripper is pinched at its rim, and a cabinet handle is gripped from the front when a drawer above it blocks a top-down approach
+
+### 3. Moving around obstacles without a path planner
+
+Obstacles are taken straight from the depth image as boxes. Imagine the goal as a hot spot and every obstacle as ice-cold, and let heat spread through the free space until it settles. Walking toward "warmer" always leads to the goal and never into a dead end behind an obstacle, which is the classic failure of simple attract-and-repel methods. The hand follows that direction smoothly, so there is no separate path to compute and smooth.
+
+### 4. Removing inverse kinematics
+
+The usual approach is to ask "which seven joint angles put the hand at this point?" (inverse kinematics), then drive the joints there. That can fail near joint limits or awkward poses, and a stiff position controller pushes hard if something is in the way.
+
+This stack never asks that question. Every millisecond it asks: "which way should the hand move right now, and how should it turn?" The arm's Jacobian, a table describing how a small turn of each joint moves the hand, converts that desired push into seven motor torques. Gravity is compensated, and the arm's spare seventh joint is used to keep the elbow in a comfortable pose and away from its limits. Because the arm is commanded in force rather than locked positions, it gives way gently when it touches something.
+
+### 5. Feeling force without a force sensor
+
+The robot knows how much torque it sends to each motor, and from its own model (link masses and lengths) how the arm should move under that torque. If the arm moves less than expected, something external is pushing back. The size of that mismatch is the contact force.
+
+The obvious way to measure this needs joint acceleration, which means differentiating noisy encoder readings twice. Instead, the observer averages the arm's momentum over a short sliding window (about 36 ms), which gives the same answer without amplifying the noise. The joint-level result is then converted into a force at the hand.
+
+That single force signal triggers four safety events:
+- **jam:** pushing force stays above a limit (22 N by default) or the arm stalls short of its target
+- **slip:** the fingers suddenly close on nothing, or the carried weight drops below 30% of what it was
+- **unexpected contact:** a hard bump while moving through free space
+- **touchdown:** about 2 N of upward force while lowering an object, so it is set down gently
+
+On any event the arm holds still compliantly and reports what happened to the language model, which looks at the cameras again and decides how to recover, for example opening a drawer to remove the object that jammed it.
+
+Full equations and derivations are in the [Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf).
 
 ## Results
 
@@ -54,10 +96,24 @@ Evaluated directly with official `env.check_success()` through `LiberoSensorBoun
 
 ## What doesn't work yet
 
-- **Uncalibrated camera knocks:** Depth deprojection assumes known camera calibration. If a camera moves without updated extrinsics, 3D points shift until continuous visual servoing is wired into transport.
-- **Moving targets mid-flight:** The VLM runs between actions, not at 30 Hz during motion, so targets pushed while the arm is mid-air require a follow-up turn.
-- **Visually identical objects:** On scenes with three identical stacked cabinet handles or duplicate black bowls, fast VLMs occasionally box the wrong sibling even when the physical grasp succeeds.
-- **Real hardware & heavy friction:** Extreme unmodeled joint stiction inflates sensorless force residuals on thin bowl rims, and the stack has not yet been tested on a physical Franka Panda arm.
+### Soft and deformable objects (cloth, bags, cables)
+
+The whole pipeline assumes objects keep their shape:
+- **The grasp is planned from one depth snapshot.** A cloth or bag changes shape the moment it is touched, so the shape the grasp was planned for no longer exists.
+- **"Long side, short side" means nothing for a crumpled cloth.** There is no stable short axis to close the fingers across, and no clear rim or handle.
+- **Placement assumes the object is rigidly attached to the gripper.** When a bowl is grasped by its rim, the system records where the bowl's centre is relative to the fingers and assumes that offset never changes, so it can place the centre exactly on the target. A bag or towel sags and swings, so that offset keeps changing.
+- **Force events are tuned for rigid contact.** A jam on a rigid drawer looks like a sharp rise in force. Pulling on cloth just stretches it, so force rises slowly with no clean jam or slip signature.
+- **The five actions are rigid-body actions.** There is no fold, fling, or pinch-and-drag.
+
+I am currently exploring how to handle these: re-observing the object's shape continuously instead of once, tracking points on the material instead of a single rigid pose, and testing on cloth and soft bodies in simulation (for example MuJoCo's deformable support), where learned policies may be needed.
+
+### Other limits
+
+- **Uncalibrated camera bumps:** 3D positions depend on knowing exactly where the camera is. If it moves without that being updated, grasps shift.
+- **Targets that move mid-air:** the language model runs between actions, not continuously, so if the target is pushed while the arm is carrying something, it takes a follow-up turn to correct.
+- **Identical-looking objects:** with three identical cabinet handles or two identical bowls, the model sometimes boxes the wrong one even when the physical grasp works.
+- **Speed:** each turn waits 1 to 4 seconds for the language model, so a task takes 1.5 to 4 minutes.
+- **Simulation only:** strong unmodelled joint friction makes the force estimate noisy, and nothing has been tested on a physical arm yet.
 
 ## Repository layout
 
