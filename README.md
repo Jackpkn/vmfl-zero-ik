@@ -4,7 +4,7 @@ Most robot policies need thousands of demonstrations for every new task, and bre
 
 `vmfl-zero-ik` controls a 7-DoF Franka Panda arm using only camera RGB-D images and joint encoders — no task training, no inverse kinematics, no wrist force sensor, and no simulator ground-truth shortcuts.
 
-[Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf) · [HD Video Reel (MP4)](https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4) · [LaTeX Source](docs/technical_report.tex)
+[Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf) · [How it works (detailed)](docs/HOW_IT_WORKS.md) · [HD Video Reel (MP4)](https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4) · [LaTeX Source](docs/technical_report.tex)
 
 ![Official LIBERO zero-shot showcase](assets/libero_6proof_showcase.gif)
 
@@ -13,7 +13,9 @@ Most robot policies need thousands of demonstrations for every new task, and bre
 - **No inverse kinematics:** the desired hand motion is turned into 7 joint torques every millisecond using the arm's Jacobian, guided by a 3D harmonic field that steers around obstacles seen in the depth image.
 - **No force sensor:** contact force is estimated at 500–1000 Hz by comparing the torques sent to the motors with how the arm actually moves, so the arm stops on jams and slips.
 - **Small VLM interface:** the vision-language model only picks the next action and draws a 2D box; depth geometry computes the exact 3D grasp.
-- **Result:** 5 official LIBERO tasks passed with zero LIBERO demonstrations. Rigid objects only for now; soft objects are the main open problem (see below).
+- **Result:** 4 distinct official LIBERO tasks passed (5 passing runs, one with the camera bumped) with zero LIBERO demonstrations. Rigid objects only for now; soft objects are the main open problem (see below).
+
+For a step-by-step explanation of every part, why it was built that way, and how well it is verified, read [How it works (detailed)](docs/HOW_IT_WORKS.md).
 
 ## The problem this solves
 
