@@ -8,6 +8,13 @@ Most robot policies need thousands of demonstrations for every new task, and bre
 
 ![Official LIBERO zero-shot showcase](assets/libero_6proof_showcase.gif)
 
+## At a glance
+
+- **No inverse kinematics:** the desired hand motion is turned into 7 joint torques every millisecond using the arm's Jacobian, guided by a 3D harmonic field that steers around obstacles seen in the depth image.
+- **No force sensor:** contact force is estimated at 500–1000 Hz by comparing the torques sent to the motors with how the arm actually moves, so the arm stops on jams and slips.
+- **Small VLM interface:** the vision-language model only picks the next action and draws a 2D box; depth geometry computes the exact 3D grasp.
+- **Result:** 5 official LIBERO tasks passed with zero LIBERO demonstrations. Rigid objects only for now; soft objects are the main open problem (see below).
+
 ## The problem this solves
 
 In simulation, it is easy to cheat by reading exact object positions (`body_xpos`) or segmentation masks (`geom_ids`) from the physics engine. On the other hand, end-to-end policies trained purely on demonstrations struggle when the viewpoint shifts, an obstacle blocks the path, or a drawer gets stuck mid-motion.
@@ -105,7 +112,7 @@ The whole pipeline assumes objects keep their shape:
 - **Force events are tuned for rigid contact.** A jam on a rigid drawer looks like a sharp rise in force. Pulling on cloth just stretches it, so force rises slowly with no clean jam or slip signature.
 - **The five actions are rigid-body actions.** There is no fold, fling, or pinch-and-drag.
 
-I am currently exploring how to handle these: re-observing the object's shape continuously instead of once, tracking points on the material instead of a single rigid pose, and testing on cloth and soft bodies in simulation (for example MuJoCo's deformable support), where learned policies may be needed.
+I am currently exploring how to handle these: re-observing the object's shape continuously instead of once, tracking points on the material instead of a single rigid pose, and trying learned policies on cloth and soft bodies in simulation (for example MuJoCo's deformable support).
 
 ### Other limits
 
