@@ -121,7 +121,7 @@ REGIME_PRESETS: dict[str, tuple[SensorNoiseConfig, PhysicsMismatchConfig]] = {
     ),
 }
 
-ALL_SCENARIOS: tuple[str, ...] = (*OBJECT_CATEGORIES, "gauntlet")
+ALL_SCENARIOS: tuple[str, ...] = (*OBJECT_CATEGORIES, "gauntlet", "dense_clutter")
 
 
 def ensure_ffmpeg_on_path() -> None:
@@ -170,6 +170,7 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
 
         holding = False
         object_placed = False
+        blocker_moved = False
         drawer_done = False
         n_grasp_fails = 0
         n_slip_retries = 0
@@ -193,6 +194,12 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                 else:
                     holding = False
                     n_slip_retries += 1
+            elif prim == "move_blocker":
+                holding = False
+                if ev == "SUCCESS":
+                    blocker_moved = True
+                else:
+                    n_grasp_fails += 1
             elif prim == "constrained_slide":
                 holding = False
                 if ev == "SUCCESS":
@@ -380,6 +387,43 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                 params={"distance": 0.14, "max_force": 21.0, "pull_speed": 0.085},
             )
 
+        if scenario == "dense_clutter":
+            if blocker_moved and object_placed:
+                return VLMPlanDecision(
+                    reasoning="Blocker cleared to free edge slot and target glass relocated cleanly among clutter.",
+                    primitive="DONE",
+                )
+            if n_grasp_fails + n_slip_retries >= 4:
+                return VLMPlanDecision(reasoning="Exhausted clutter retries.", primitive="FAIL")
+            if not blocker_moved:
+                blk_box = _find_color_bbox_2d(rgb, lambda r, g, b: (g > r + 40) & (g > b + 40), pad=30)
+                return VLMPlanDecision(
+                    reasoning="Move blocking green box into free edge parking slot before grasping glass.",
+                    primitive="move_blocker",
+                    affordance_type="body_pinch",
+                    box_yxyx=blk_box or (410.0, 420.0, 560.0, 570.0),
+                    params={"max_grip_force": 55.0},
+                )
+            if not holding:
+                tgt_box = _find_color_bbox_2d(
+                    rgb,
+                    lambda r, g, b: (r > 65) & (r < 110) & (g > 175) & (b > 198),
+                    pad=26,
+                )
+                return VLMPlanDecision(
+                    reasoning="Grasp target cyan glass among 10-object clutter using oriented contour mask.",
+                    primitive="approach_and_grasp",
+                    affordance_type="body_pinch",
+                    box_yxyx=tgt_box or (540.0, 390.0, 700.0, 560.0),
+                    params={"max_grip_force": min(90.0, 52.0 + 18.0 * n_slip_retries)},
+                )
+            return VLMPlanDecision(
+                reasoning="Transport glass through 1.5 cm ESDF corridors without touching neighbor clutter.",
+                primitive="guarded_transport_and_place",
+                affordance_type="flat_surface",
+                box_yxyx=(355.0, 635.0, 435.0, 715.0),
+            )
+
         return VLMPlanDecision(reasoning="Unknown scenario.", primitive="FAIL")
 
     return _plan
@@ -479,6 +523,37 @@ def _build_scenario_config(
         trigger_step = 10700 if regime in ("S2_CamDrift15", "S5_FullGauntlet") else 3200
         if regime in ("S4_MidDisturbance", "S5_FullGauntlet"):
             dist_list.append(ArmImpulsePush(trigger_step=trigger_step, duration_steps=70, body_name="hand", force_world_n=(0.0, 10.0, 0.0)))
+        return placements, prompt, DisturbanceManager(dist_list), False, meta
+
+    if scenario == "dense_clutter":
+        # 10 packed rigid bodies: blocker + target glass + 2 curved diagonally-offset mugs
+        # + 2 nested bowls + 2 touching uniform-color boxes + 2 perimeter clutter boxes.
+        placements = [
+            ZooPlacement("heavy_vs_hollow_box", prefix="blk_", pos=(0.46, -0.02, 0.0), params={"mass_kg": 0.18, "half_extents": (0.031, 0.031, 0.055), "rgba": (0.15, 0.75, 0.25, 1.0)}),
+            ZooPlacement("tall_glass", prefix="tgt_", pos=(0.48, -0.15, 0.0), params={"sliding_mu": 0.30, "mass_kg": 0.26, "height_m": 0.125}),
+            ZooPlacement("mug_with_handle", prefix="mug1_", pos=(0.57, -0.23, 0.0), yaw_deg=15.0),
+            ZooPlacement("mug_with_handle", prefix="mug2_", pos=(0.58, -0.08, 0.0), yaw_deg=-25.0),
+            ZooPlacement("stackable_bowls", prefix="bowls_", pos=(0.36, -0.24, 0.0), yaw_deg=180.0, params={"gap_m": 0.015}),
+            ZooPlacement("heavy_vs_hollow_box", prefix="ubox1_", pos=(0.31, -0.05, 0.0), params={"mass_kg": 0.20, "half_extents": (0.026, 0.026, 0.050), "rgba": (0.58, 0.30, 0.72, 1.0)}),
+            ZooPlacement("heavy_vs_hollow_box", prefix="ubox2_", pos=(0.31, 0.02, 0.0), params={"mass_kg": 0.20, "half_extents": (0.026, 0.026, 0.050), "rgba": (0.58, 0.30, 0.72, 1.0)}),
+            ZooPlacement("heavy_vs_hollow_box", prefix="box3_", pos=(0.57, 0.07, 0.0), params={"mass_kg": 0.25, "half_extents": (0.027, 0.027, 0.052), "rgba": (0.76, 0.55, 0.22, 1.0)}),
+            ZooPlacement("heavy_vs_hollow_box", prefix="box4_", pos=(0.55, 0.20, 0.0), params={"mass_kg": 0.25, "half_extents": (0.027, 0.027, 0.052), "rgba": (0.30, 0.42, 0.68, 1.0)}),
+        ]
+        meta["clutter_bodies"] = [
+            "mug1_mug",
+            "mug2_mug",
+            "bowls_primary",
+            "bowls_secondary",
+            "ubox1_box",
+            "ubox2_box",
+            "box3_box",
+            "box4_box",
+        ]
+        meta["total_object_count"] = 10
+        prompt = (
+            "Relocate the green blocking box to a free edge slot, then pick up the translucent "
+            "tall glass and place it into the open tabletop pocket without knocking neighbor clutter."
+        )
         return placements, prompt, DisturbanceManager(dist_list), False, meta
 
     raise ValueError(f"Unknown scenario {scenario!r}. Expected one of {ALL_SCENARIOS}")
@@ -613,6 +688,43 @@ def _evaluate_episode_outcome(
         )
         return ok, reason, metrics
 
+    if scenario == "dense_clutter":
+        blk_disp = float(np.linalg.norm(env.body_pos("blk_box")[:2] - init_state["blk_pos"][:2]))
+        tgt_disp = float(np.linalg.norm(env.body_pos("tgt_glass")[:2] - init_state["tgt_pos"][:2]))
+        Rt = env.data.xmat[env.model.body("tgt_glass").id].reshape(3, 3)
+        tgt_tilt = float(np.rad2deg(np.arccos(np.clip(Rt[2, 2], -1.0, 1.0))))
+        knocked: list[str] = []
+        for bname in meta.get("clutter_bodies", []):
+            p0 = init_state["clutter_pos"][bname]
+            p1 = env.body_pos(bname)
+            c_disp = float(np.linalg.norm(p1[:2] - p0[:2]))
+            Rc = env.data.xmat[env.model.body(bname).id].reshape(3, 3)
+            c_tilt = float(np.rad2deg(np.arccos(np.clip(Rc[2, 2], -1.0, 1.0))))
+            if c_disp > 0.045 or c_tilt > 30.0:
+                knocked.append(f"{bname}(disp={c_disp:.2f}m,tilt={c_tilt:.0f}deg)")
+        metrics.update(
+            {
+                "blocker_disp_m": round(blk_disp, 3),
+                "target_disp_m": round(tgt_disp, 3),
+                "target_tilt_deg": round(tgt_tilt, 1),
+                "n_knocked_clutter": len(knocked),
+                "knocked_clutter": knocked,
+            }
+        )
+        ok = (
+            blk_disp >= 0.08
+            and tgt_disp >= 0.08
+            and tgt_tilt < 30.0
+            and len(knocked) == 0
+            and trace.status == "DONE"
+        )
+        reason = (
+            "10-object dense clutter passed: blocker parked, target moved upright, zero clutter knocked"
+            if ok
+            else f"Dense clutter failed (blk={blk_disp:.2f}m, tgt={tgt_disp:.2f}m, tilt={tgt_tilt:.1f}deg, knocked={knocked}, status={trace.status})"
+        )
+        return ok, reason, metrics
+
     return False, f"No evaluator for {scenario}", metrics
 
 
@@ -674,8 +786,12 @@ def run_episode(
         init_state["c3_pos"] = env.body_pos("cloth_spine_3")
     elif scenario == "gauntlet":
         init_state["glass_pos"] = env.body_pos("glass_glass")
+    elif scenario == "dense_clutter":
+        init_state["blk_pos"] = env.body_pos("blk_box")
+        init_state["tgt_pos"] = env.body_pos("tgt_glass")
+        init_state["clutter_pos"] = {b: env.body_pos(b) for b in meta.get("clutter_bodies", [])}
 
-    max_ep_turns = 10 if scenario == "gauntlet" else 8
+    max_ep_turns = 10 if scenario in ("gauntlet", "dense_clutter") else 8
     mp4_path: str | None = None
     t0 = time.perf_counter()
     if env_context_factory is not None:

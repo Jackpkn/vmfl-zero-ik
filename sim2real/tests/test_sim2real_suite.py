@@ -363,3 +363,14 @@ def test_gauntlet_combined_stress_end_to_end() -> None:
     assert card.metrics["drawer_slide_m"] >= 0.038
     assert card.metrics["saw_jam_interrupt"] is True
     assert "arm_impulse_push" in card.metrics.get("disturbance_events", [])
+
+
+def test_dense_clutter_ten_objects_and_move_blocker() -> None:
+    """Verify 10-object dense clutter relocates blocker to free edge slot + target cleanly without knocking neighbors."""
+    card = run_episode("dense_clutter", "S0_Nominal", seed=42)
+    assert card.passed, f"Dense clutter S0 failed: {card}"
+    assert card.metrics["total_object_count"] == 10
+    assert card.metrics["blocker_disp_m"] >= 0.08
+    assert card.metrics["target_disp_m"] >= 0.08
+    assert card.metrics["target_tilt_deg"] < 30.0
+    assert card.metrics["n_knocked_clutter"] == 0
