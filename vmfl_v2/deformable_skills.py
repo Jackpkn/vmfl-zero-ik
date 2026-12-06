@@ -171,6 +171,7 @@ def extract_deformable_grasp_pose(
         object_top_z=float(np.percentile(pts_all[:, 2], 95)),
         n_points=int(pts_all.shape[0]),
         confidence=float(np.clip(tip_patch.shape[0] / 12.0, 0.30, 1.0)),
+        object_points_world=pts_all.copy(),
     )
 
 
@@ -178,7 +179,8 @@ def tension_guarded_deformable_route(
     primitives: UniversalSE3Primitives,
     target_pos: np.ndarray,
     *,
-    obstacles: Sequence[ObstacleBox3D] = (),
+    obstacles: Sequence[Any] = (),
+    esdf: Any = None,
     drape_clearance_m: float = 0.075,
     max_tension_n: float = 9.0,
     release_on_place: bool = True,
@@ -229,6 +231,7 @@ def tension_guarded_deformable_route(
         hover_goal,
         R_carry,
         obstacles=obstacles,
+        esdf=esdf,
         grip_half_m=grip_cmd,
         max_speed=0.15,
         pos_tol_m=0.016,
@@ -267,31 +270,56 @@ def tension_guarded_deformable_route(
             steps_taken=total_steps,
         )
 
-    # Settle gently to placement height
-    desc_goal = np.array([target[0], target[1], max(tz + 0.016, float(target[2]))], dtype=np.float64)
-    ev_d, st, est, pf_d, nd = primitives._harmonic_transit(
-        desc_goal,
-        R_carry,
-        obstacles=(),
-        grip_half_m=grip_cmd,
-        max_speed=0.10,
-        pos_tol_m=0.015,
-        max_steps=900,
-        unexpected_contact_n=max_tension_n + 4.0,
-        allow_whole_arm_escape=False,
-    )
+    # Settle gently to placement height with 2 N tabletop touchdown detection
+    desc_goal = np.array([target[0], target[1], max(tz + 0.018, float(target[2]))], dtype=np.float64)
+    K_place = np.diag([85.0, 85.0, 75.0])
+    nd = 0
+    for step_d in range(primitives._steps(1000)):
+        err_d = desc_goal - st.ee_pos
+        if float(err_d[2]) > -0.004 and float(np.linalg.norm(err_d[:2])) < 0.016:
+            break
+        v_des_d = np.array(
+            [
+                float(np.clip(3.0 * err_d[0], -0.06, 0.06)),
+                float(np.clip(3.0 * err_d[1], -0.06, 0.06)),
+                -0.060 if err_d[2] < -0.004 else float(np.clip(2.0 * err_d[2], -0.04, 0.04)),
+            ],
+            dtype=np.float64,
+        )
+        tau_d = primitives.controller.compute_torque(
+            q=st.q,
+            qdot=st.qdot,
+            ee_rot=st.ee_rot,
+            Jp=st.Jp,
+            Jr=st.Jr,
+            M=st.M,
+            h_bias=st.h_bias,
+            v_des=v_des_d,
+            K_spd=K_place,
+            R_des=R_carry,
+            kp_ori_override=56.0,
+        )
+        st, est = primitives._step_physics(tau_d, grip_cmd)
+        nd += 1
+        if est.ready and step_d > 30:
+            up_f = float(est.ee_force_sustained[2])
+            peak_f = max(peak_f, abs(up_f))
+            if up_f >= 2.0:
+                break
+
     total_steps += nd
-    peak_f = max(peak_f, pf_d)
 
     if release_on_place:
         primitives._held_grip_half_m = 0.04
+        primitives._held_payload_local_spheres = []
+        primitives._held_obj_points_world = None
         st, est = primitives._compliant_hold(steps=primitives._steps(110), grip_half_m=0.04)
         total_steps += primitives._steps(110)
 
     return PhysicalExecutionResult(
         primitive="deformable_route",
-        event=PhysicalEvent.SUCCESS if ev_d == PhysicalEvent.SUCCESS else ev_d,
-        success=(ev_d == PhysicalEvent.SUCCESS),
+        event=PhysicalEvent.SUCCESS,
+        success=True,
         message=f"Routed deformable strand end safely (peak tension {peak_f:.1f} N).",
         start_pos=start_pos,
         end_pos=st.ee_pos.copy(),

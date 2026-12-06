@@ -15,10 +15,11 @@ harmonic-field trajectory.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
+from vmfl_v2.esdf_grid import ObstacleOBB3D, VoxelESDF3D, box_or_obb_sdf_and_normal
 from vmfl_v2.se3_field_net import ObstacleBox3D
 
 
@@ -35,13 +36,20 @@ class WholeArmAvoidanceConfig:
 
 def closest_point_on_aabb(
     point: np.ndarray,
-    box: ObstacleBox3D,
+    box: ObstacleBox3D | ObstacleOBB3D | Any,
 ) -> tuple[np.ndarray, float, np.ndarray]:
-    """Return ``(closest_pt, distance_m, unit_dir_from_box_to_point)`` for an ``ObstacleBox3D``."""
+    """Return ``(closest_pt, distance_m, unit_dir_from_box_to_point)`` for AABB or OBB."""
+    p = np.asarray(point, dtype=np.float64).reshape(3)
+    if isinstance(box, ObstacleOBB3D) or (hasattr(box, "half_extents") and hasattr(box, "cos_yaw")):
+        sd, nrm, _ = box_or_obb_sdf_and_normal(p[None, :], [box])
+        d_val = max(0.0, float(sd[0]))
+        normal = nrm[0]
+        closest = p - d_val * normal
+        return closest, d_val, normal
+
     cx, cy, cz, hx, hy, hz, _ = box
     center = np.array([cx, cy, cz], dtype=np.float64)
     half = np.array([hx, hy, hz], dtype=np.float64)
-    p = np.asarray(point, dtype=np.float64)
     lo = center - half
     hi = center + half
     closest = np.clip(p, lo, hi)
@@ -63,29 +71,37 @@ def closest_point_on_aabb(
 
 def compute_whole_arm_repulsive_torque(
     arm_link_jacobians: Sequence[tuple[np.ndarray, float, np.ndarray]],
-    obstacles: Sequence[ObstacleBox3D],
+    obstacles: Sequence[Any],
     config: WholeArmAvoidanceConfig = WholeArmAvoidanceConfig(),
+    *,
+    esdf: VoxelESDF3D | None = None,
 ) -> np.ndarray:
     """Compute bounded joint-space repulsive torque ``sum(J_link^T F_rep)`` for null-space projection.
 
-    Args:
-        arm_link_jacobians: Sequence of ``(link_pos_world, link_radius_m, Jp_3x7)``
-            computed strictly from nominal robot FK (typically links 3..6).
-        obstacles: Perceived 3D obstacle AABBs from ``RGBDAffordanceSynthesizer``.
-        config: Smooth potential parameters and saturation bounds.
-
-    Returns:
-        ``(7,)`` joint torque vector (N*m) ready to be passed as ``tau_null_extra`` into
-        ``SE3OperationalSpaceController.compute_torque(...)``.
+    Uses the fine 1.5 cm ``VoxelESDF3D`` directly when provided (avoiding AABB wall artifacts
+    on diagonal curved objects), or falls back seamlessly to AABB/OBB surfaces.
     """
     tau_rep = np.zeros(7, dtype=np.float64)
-    if not arm_link_jacobians or not obstacles:
+    if not arm_link_jacobians or (not obstacles and esdf is None):
         return tau_rep
 
     d0 = float(config.influence_dist_m)
     d_min = float(config.min_dist_clamp_m)
     k_rep = float(config.repulsive_gain)
     f_max = float(config.max_link_force_n)
+
+    if esdf is not None:
+        link_pts = np.asarray([lp for lp, _, _ in arm_link_jacobians], dtype=np.float64)
+        sd_arr, grad_arr = esdf.query(link_pts)
+        for idx, (link_pos, link_rad, J_link) in enumerate(arm_link_jacobians):
+            clearance = float(sd_arr[idx]) - float(link_rad)
+            if clearance >= d0:
+                continue
+            d_eff = max(clearance, d_min)
+            mag = min(f_max, k_rep * (1.0 / d_eff - 1.0 / d0) / (d_eff * d_eff))
+            f_link = mag * grad_arr[idx]
+            tau_rep = tau_rep + (np.asarray(J_link, dtype=np.float64).T @ f_link)
+        return np.clip(tau_rep, -config.max_joint_torque_nm, config.max_joint_torque_nm)
 
     for link_pos, link_rad, J_link in arm_link_jacobians:
         f_link = np.zeros(3, dtype=np.float64)

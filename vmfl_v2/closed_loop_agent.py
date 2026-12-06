@@ -24,15 +24,19 @@ from typing import Any
 
 import numpy as np
 
+from vmfl_v2.esdf_grid import FreePlacementSlot, find_free_placement_slot, fuse_point_clouds
 from vmfl_v2.hand_eye_cal import (
     ExtrinsicCorrection3D,
     calibrate_overhead_extrinsics,
     detect_extrinsic_drift,
+    measure_ee_visual_residual,
 )
 from vmfl_v2.live_target_tracker import LiveRGBDTargetTracker
 from vmfl_v2.rgbd_affordance import (
     GraspPose6D,
     RGBDAffordanceSynthesizer,
+    TablePlane,
+    _non_arm_point_mask,
     parse_coarse_direction,
 )
 from vmfl_v2.sensor_boundary import (
@@ -108,6 +112,42 @@ class ClosedLoopPhysicalReasoner:
         self.enable_auto_extrinsic_cal = bool(enable_auto_extrinsic_cal)
         self._extrinsic_corr: dict[str, ExtrinsicCorrection3D] = {}
 
+    def find_free_placement_slot(
+        self,
+        rgbd: Any,
+        proprio: Any,
+        table_plane: TablePlane,
+        *,
+        held_payload_radius: float | None = None,
+        extra_points_world: np.ndarray | None = None,
+        avoid_xy: tuple[float, float] | np.ndarray | None = None,
+        avoid_radius_m: float = 0.0,
+    ) -> FreePlacementSlot:
+        """Query deterministic 2D distance-transform tabletop free placement pocket."""
+        fg_pts, _ = self.synthesizer.extract_foreground_points(
+            rgbd,
+            proprio,
+            table_plane,
+            extra_points_world=extra_points_world,
+        )
+        est_table_z = -float(table_plane.offset) / max(float(table_plane.normal[2]), 0.5)
+        rad = (
+            float(held_payload_radius)
+            if held_payload_radius is not None
+            else self.primitives.held_payload_radius_m()
+        )
+        (x_lo, x_hi), (y_lo, y_hi) = self.synthesizer.workspace_xy_bounds
+        avoid_tup = (float(avoid_xy[0]), float(avoid_xy[1])) if avoid_xy is not None else None
+        return find_free_placement_slot(
+            fg_pts,
+            est_table_z,
+            rad,
+            workspace_xy_lo=(max(0.26, x_lo + 0.04), y_lo + 0.04),
+            workspace_xy_hi=(min(0.66, x_hi - 0.06), y_hi - 0.04),
+            avoid_xy=avoid_tup,
+            avoid_radius_m=float(avoid_radius_m),
+        )
+
     def run_task(
         self,
         task_prompt: str,
@@ -126,7 +166,7 @@ class ClosedLoopPhysicalReasoner:
         drift_checked = False
 
         for turn in range(int(max_turns)):
-            # 1. Capture fresh sanitized Dual-View RGB-D (overhead + optional 3/4 perspective) + proprioception
+            # 1. Capture fresh sanitized Dual-View RGB-D (overhead + optional aux) + proprioception
             rgbd = self.boundary.capture_rgbd(
                 camera_name=self.camera_name,
                 width=self.img_width,
@@ -136,10 +176,16 @@ class ClosedLoopPhysicalReasoner:
             corr = self._extrinsic_corr.get(self.camera_name)
             if corr is not None:
                 rgbd = corr.apply(rgbd)
-            elif self.enable_auto_extrinsic_cal and not drift_checked:
-                drift_checked = True
+
+            # Continuous per-turn Visual-Proprioceptive Residual Monitor (> 12 mm -> immediate re-cal!)
+            if self.enable_auto_extrinsic_cal:
                 plane_chk = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
-                if detect_extrinsic_drift(rgbd, proprio, plane_chk):
+                palm_res_m = measure_ee_visual_residual(rgbd, proprio, plane_chk)
+                need_cal = (palm_res_m > 0.012) or (
+                    (corr is None) and (not drift_checked) and detect_extrinsic_drift(rgbd, proprio, plane_chk)
+                )
+                drift_checked = True
+                if need_cal:
                     corr = calibrate_overhead_extrinsics(
                         self.primitives,
                         self.synthesizer,
@@ -158,6 +204,7 @@ class ClosedLoopPhysicalReasoner:
                     proprio = self.boundary.get_proprioception()
 
             aux_rgb: np.ndarray | None = None
+            aux_fg_pts: np.ndarray | None = None
             if self.aux_camera_name:
                 try:
                     aux_frame = self.boundary.capture_rgbd(
@@ -165,15 +212,46 @@ class ClosedLoopPhysicalReasoner:
                         width=self.img_width,
                         height=self.img_height,
                     )
+                    aux_corr = self._extrinsic_corr.get(self.aux_camera_name)
+                    if aux_corr is not None:
+                        aux_frame = aux_corr.apply(aux_frame)
                     aux_rgb = aux_frame.rgb
+                    aux_non_arm = _non_arm_point_mask(
+                        aux_frame.points_world,
+                        aux_frame.valid_mask,
+                        proprio.arm_link_spheres,
+                        inflate_m=0.024,
+                    )
+                    raw_aux = aux_frame.points_world[aux_non_arm]
+                    if raw_aux.shape[0] >= 20:
+                        aux_plane = self.synthesizer.estimate_table_plane_ransac(aux_frame, proprio)
+                        aux_fg_h = aux_plane.signed_height(raw_aux)
+                        raw_aux = raw_aux[aux_fg_h > max(0.012, 4.0 * aux_plane.noise_sigma_m)]
+                    if raw_aux.shape[0] > 0:
+                        aux_fg_pts = fuse_point_clouds(raw_aux, None, voxel_downsample_m=0.006)
                 except Exception:
                     aux_rgb = None
+                    aux_fg_pts = None
+
+            table_plane_pre = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
+            est_table_z_pre = -float(table_plane_pre.offset) / max(float(table_plane_pre.normal[2]), 0.5)
+            self.primitives.set_table_z(est_table_z_pre)
+            holding_likely = bool(0.004 < proprio.finger_width_m < 0.072)
             image_axes = describe_image_world_axes(rgbd)
-            proprio_summary = {
+            proprio_summary: dict[str, Any] = {
                 "ee_pos_m": [round(float(x), 3) for x in proprio.ee_pos],
                 "jaw_width_mm": round(float(proprio.finger_width_m) * 1000.0, 1),
-                "holding_object_likely": bool(0.004 < proprio.finger_width_m < 0.072),
+                "holding_object_likely": holding_likely,
             }
+            if holding_likely:
+                slot_hint = self.find_free_placement_slot(
+                    rgbd,
+                    proprio,
+                    table_plane_pre,
+                    extra_points_world=aux_fg_pts,
+                )
+                if slot_hint.is_valid:
+                    proprio_summary["free_parking_slot_m"] = [round(float(x), 3) for x in slot_hint.world_xyz]
 
             # 2. Ask pluggable VLM backend for next universal primitive (Dual-View!)
             decision = self.backend.decide_next_action(
@@ -203,12 +281,12 @@ class ClosedLoopPhysicalReasoner:
                     on_turn_status(turn, prim, "FAIL", decision.reasoning[:80])
                 break
 
-            # 3. Raw-depth RANSAC tabletop plane + PCA pose synthesis + 3D obstacles
-            table_plane = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
-            est_table_z = -float(table_plane.offset) / max(float(table_plane.normal[2]), 0.5)
-            self.primitives.set_table_z(est_table_z)
+            # 3. Raw-depth RANSAC tabletop plane + Dual-View PCA pose + fine OBB/ESDF obstacles
+            table_plane = table_plane_pre
+            est_table_z = est_table_z_pre
             pose_6d: GraspPose6D | None = None
-            obstacles = []
+            obstacles: list[Any] = []
+            scene_esdf = None
             exec_result: PhysicalExecutionResult | None = None
 
             if prim == "release_and_clear":
@@ -242,12 +320,16 @@ class ClosedLoopPhysicalReasoner:
                     proprio=proprio,
                     table_plane=table_plane,
                     direction_hint=decision.direction,
+                    extra_points_world=aux_fg_pts,
                 )
-                obstacles = self.synthesizer.extract_scene_obstacles(
+                obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
                     rgbd,
                     proprio,
                     table_plane,
-                    exclude_centers=[pose_6d.position, proprio.ee_pos],
+                    exclude_centers=[pose_6d.position],
+                    exclude_radius_m=0.020,
+                    exclude_cluster_points=pose_6d.object_points_world,
+                    extra_points_world=aux_fg_pts,
                 )
                 # Live ~10 Hz RGB-D tracking for moving grasp targets (excluding offset-pinned handles/rims)
                 goal_update_fn = None
@@ -270,6 +352,7 @@ class ClosedLoopPhysicalReasoner:
                     width=None,
                     max_grip_force=float(decision.params.get("max_grip_force", 45.0)),
                     obstacles=obstacles,
+                    esdf=scene_esdf,
                     goal_update_fn=goal_update_fn,
                 )
 
@@ -299,12 +382,16 @@ class ClosedLoopPhysicalReasoner:
                     proprio=proprio,
                     table_plane=table_plane,
                     direction_hint=decision.direction,
+                    extra_points_world=aux_fg_pts,
                 )
-                obstacles = self.synthesizer.extract_scene_obstacles(
+                obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
                     rgbd,
                     proprio,
                     table_plane,
                     exclude_centers=[pose_6d.position, proprio.ee_pos],
+                    exclude_radius_m=0.025,
+                    exclude_cluster_points=self.primitives._held_obj_points_world,
+                    extra_points_world=aux_fg_pts,
                 )
                 place_tracker_fn = None
                 if self.enable_live_tracking:
@@ -324,9 +411,108 @@ class ClosedLoopPhysicalReasoner:
                     upright_lock=bool(decision.params.get("upright_lock", True)),
                     touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
                     obstacles=obstacles,
+                    esdf=scene_esdf,
                     release_on_place=bool(decision.params.get("release_on_place", True)),
                     goal_update_fn=place_tracker_fn,
                 )
+
+            elif prim == "move_blocker":
+                # Declutter blocking object -> park safely onto find_free_placement_slot() edge pocket
+                grasp_res: PhysicalExecutionResult | None = None
+                if not holding_likely:
+                    if decision.box_yxyx is None:
+                        raise ValueError("move_blocker requires `box_yxyx` when hand is empty.")
+                    aff_b = decision.affordance_type or "body_pinch"
+                    pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                        rgbd,
+                        decision.box_yxyx,
+                        affordance_type=aff_b,
+                        proprio=proprio,
+                        table_plane=table_plane,
+                        direction_hint=decision.direction,
+                        extra_points_world=aux_fg_pts,
+                    )
+                    obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                        rgbd,
+                        proprio,
+                        table_plane,
+                        exclude_centers=[pose_6d.position],
+                        exclude_radius_m=0.020,
+                        exclude_cluster_points=pose_6d.object_points_world,
+                        extra_points_world=aux_fg_pts,
+                    )
+                    grasp_res = self.primitives.approach_and_grasp(
+                        pose_6d,
+                        width=None,
+                        max_grip_force=float(decision.params.get("max_grip_force", 55.0)),
+                        obstacles=obstacles,
+                        esdf=scene_esdf,
+                    )
+                    if grasp_res.event != PhysicalEvent.SUCCESS:
+                        exec_result = grasp_res
+
+                if exec_result is None:
+                    avoid_center = pose_6d.position[:2] if pose_6d is not None else proprio.ee_pos[:2]
+                    slot = self.find_free_placement_slot(
+                        rgbd,
+                        proprio,
+                        table_plane,
+                        extra_points_world=aux_fg_pts,
+                        avoid_xy=avoid_center,
+                        avoid_radius_m=0.14,
+                    )
+                    R_place = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+                    slot_pose = GraspPose6D(
+                        position=slot.world_xyz.copy(),
+                        rotation=R_place,
+                        approach_vector=R_place[:, 2].copy(),
+                        gripper_width_m=0.076,
+                        affordance_type="flat_surface",
+                        object_extent_xyz=np.array([0.08, 0.08, 0.01], dtype=np.float64),
+                        object_top_z=float(slot.world_xyz[2]),
+                        n_points=10,
+                        confidence=1.0,
+                    )
+                    if not obstacles or scene_esdf is None:
+                        obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                            rgbd,
+                            proprio,
+                            table_plane,
+                            exclude_centers=[slot_pose.position, proprio.ee_pos],
+                            exclude_radius_m=0.025,
+                            exclude_cluster_points=self.primitives._held_obj_points_world,
+                            extra_points_world=aux_fg_pts,
+                        )
+                    place_res = self.primitives.guarded_transport_and_place(
+                        slot_pose,
+                        upright_lock=True,
+                        touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
+                        obstacles=obstacles,
+                        esdf=scene_esdf,
+                        release_on_place=True,
+                    )
+                    total_steps_extra = grasp_res.steps_taken if grasp_res is not None else 0
+                    exec_result = PhysicalExecutionResult(
+                        primitive="move_blocker",
+                        event=place_res.event,
+                        success=place_res.success,
+                        message=(
+                            f"Relocated blocker to edge slot {slot.world_xyz.round(3).tolist()} "
+                            f"(clr={slot.clearance_m*100:.1f} cm): {place_res.message}"
+                        ),
+                        start_pos=grasp_res.start_pos if grasp_res is not None else place_res.start_pos,
+                        end_pos=place_res.end_pos,
+                        distance_moved_m=place_res.distance_moved_m,
+                        target_distance_m=place_res.target_distance_m,
+                        peak_force_n=max(grasp_res.peak_force_n if grasp_res is not None else 0.0, place_res.peak_force_n),
+                        final_force_vec=place_res.final_force_vec,
+                        estimated_payload_n=place_res.estimated_payload_n,
+                        refined_axis=None,
+                        jaw_width_m=place_res.jaw_width_m,
+                        steps_taken=total_steps_extra + place_res.steps_taken,
+                        telemetry={"slot_xyz": slot.world_xyz.round(3).tolist(), "slot_valid": slot.is_valid},
+                    )
+                    pose_6d = slot_pose
 
             elif prim == "pivot_and_pour":
                 if decision.box_yxyx is None:
@@ -338,12 +524,16 @@ class ClosedLoopPhysicalReasoner:
                     proprio=proprio,
                     table_plane=table_plane,
                     direction_hint=decision.direction,
+                    extra_points_world=aux_fg_pts,
                 )
-                obstacles = self.synthesizer.extract_scene_obstacles(
+                obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
                     rgbd,
                     proprio,
                     table_plane,
                     exclude_centers=[pose_6d.position, proprio.ee_pos],
+                    exclude_radius_m=0.025,
+                    exclude_cluster_points=self.primitives._held_obj_points_world,
+                    extra_points_world=aux_fg_pts,
                 )
                 # Target spout pouring point cleanly centered ~6.2 cm above receiving container rim
                 pour_pt = pose_6d.position.copy()
@@ -355,6 +545,7 @@ class ClosedLoopPhysicalReasoner:
                     rate=float(decision.params.get("rate", 0.70)),
                     pour_axis=pour_axis,
                     obstacles=obstacles,
+                    esdf=scene_esdf,
                 )
 
             elif prim == "deformable_route":
@@ -369,17 +560,22 @@ class ClosedLoopPhysicalReasoner:
                     proprio=proprio,
                     table_plane=table_plane,
                     direction_hint=decision.direction,
+                    extra_points_world=aux_fg_pts,
                 )
-                obstacles = self.synthesizer.extract_scene_obstacles(
+                obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
                     rgbd,
                     proprio,
                     table_plane,
                     exclude_centers=[pose_6d.position, proprio.ee_pos],
+                    exclude_radius_m=0.025,
+                    exclude_cluster_points=self.primitives._held_obj_points_world,
+                    extra_points_world=aux_fg_pts,
                 )
                 exec_result = tension_guarded_deformable_route(
                     self.primitives,
                     pose_6d.position,
                     obstacles=obstacles,
+                    esdf=scene_esdf,
                     drape_clearance_m=float(decision.params.get("drape_clearance_m", 0.075)),
                     max_tension_n=float(decision.params.get("max_tension_n", 9.0)),
                     release_on_place=bool(decision.params.get("release_on_place", True)),
@@ -425,7 +621,7 @@ class ClosedLoopPhysicalReasoner:
                     self.primitives.release_and_clear_view()
                 if exec_result.event == PhysicalEvent.EVENT_GRASP_MISS and self.camera_name not in self._extrinsic_corr:
                     drift_checked = False
-            elif prim in ("guarded_transport_and_place", "deformable_route", "pivot_and_pour") and not holding_after:
+            elif prim in ("guarded_transport_and_place", "deformable_route", "pivot_and_pour", "move_blocker") and not holding_after:
                 self.primitives.release_and_clear_view()
 
         return EpisodeTrace(

@@ -18,13 +18,13 @@ elbow/forearm link collisions or local pockets:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
+from vmfl_v2.esdf_grid import ObstacleOBB3D, VoxelESDF3D, box_or_obb_sdf_and_normal
 from vmfl_v2.se3_field_net import ObstacleBox3D, SE3HarmonicPDE3D, so3_log_error
 from vmfl_v2.sensor_boundary import RobotSensorBoundary
-from vmfl_v2.whole_arm_avoidance import closest_point_on_aabb
 
 
 # Physical capsule radii (m) for Panda moving links (matches link3..hand in _PANDA_SELF_FILTER_BODIES)
@@ -92,40 +92,63 @@ def _extract_collision_spheres(
 
 def whole_arm_min_clearance(
     q: np.ndarray,
-    obstacles: Sequence[ObstacleBox3D],
+    obstacles: Sequence[Any],
     boundary: RobotSensorBoundary,
     *,
     ee_radius_m: float = 0.024,
     table_z: float | None = None,
     ignore_ee_near_pos: np.ndarray | None = None,
     ignore_ee_radius_m: float = 0.065,
+    payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+    esdf: VoxelESDF3D | None = None,
 ) -> float:
-    """Return signed minimum surface clearance (m) between all moving arm links and obstacles."""
-    if not obstacles and table_z is None:
+    """Return signed minimum surface clearance (m) across arm capsules & oriented held payload spheres."""
+    if not obstacles and esdf is None and table_z is None:
         return float("inf")
 
     ee_pos, ee_rot, _, _, link_spheres = boundary.compute_arm_kinematics(np.asarray(q, dtype=np.float64))
     min_clr = float("inf")
 
-    if obstacles:
+    if obstacles or esdf is not None:
         spheres = _extract_collision_spheres(
             link_spheres, ee_pos, ee_rot=ee_rot, ee_radius_m=ee_radius_m
         )
+        check_centers: list[np.ndarray] = []
+        check_radii: list[float] = []
         for center, rad, is_ee in spheres:
             if is_ee and ignore_ee_near_pos is not None:
                 if float(np.linalg.norm(center - ignore_ee_near_pos)) < ignore_ee_radius_m:
                     continue
-            for obs in obstacles:
-                _, dist_box, _ = closest_point_on_aabb(center, obs)
-                clr = dist_box - rad
-                if clr < min_clr:
-                    min_clr = clr
+            check_centers.append(center)
+            check_radii.append(float(rad))
 
-    # Keep forearm/elbow/wrist cleanly above the support table plane
+        # Oriented held payload multi-spheres transformed by candidate ee_pose(q)
+        for p_loc, p_rad in payload_local_spheres:
+            p_w = ee_pos + ee_rot @ np.asarray(p_loc, dtype=np.float64).reshape(3)
+            check_centers.append(p_w)
+            check_radii.append(float(p_rad))
+
+        if check_centers:
+            c_arr = np.asarray(check_centers, dtype=np.float64)
+            r_arr = np.asarray(check_radii, dtype=np.float64)
+            if obstacles:
+                sd_obs, _, _ = box_or_obb_sdf_and_normal(c_arr, obstacles)
+                min_clr = min(min_clr, float(np.min(sd_obs - r_arr)))
+            elif esdf is not None:
+                sd_esdf, _ = esdf.query(c_arr)
+                min_clr = min(min_clr, float(np.min(sd_esdf - r_arr)))
+
+    # Keep forearm/elbow/wrist (plus high-transit EE & held payload) cleanly above tabletop plane
     if table_z is not None and len(link_spheres) >= 9:
         for idx, rad in _PANDA_COLLISION_LINK_RADII[:-1]:  # link3..link7 stay above table
             lz = float(link_spheres[idx][0][2])
             min_clr = min(min_clr, (lz - rad) - float(table_z))
+        # When transiting above table (not descending to table target), guard EE + payload against dipping into table
+        if ignore_ee_near_pos is None or float(ignore_ee_near_pos[2]) > float(table_z) + 0.08:
+            min_clr = min(min_clr, (float(ee_pos[2]) - 0.025) - float(table_z))
+            for p_loc, p_rad in payload_local_spheres:
+                pz = float(ee_pos[2] + (ee_rot @ np.asarray(p_loc, dtype=np.float64).reshape(3))[2])
+                min_clr = min(min_clr, (pz - 0.85 * float(p_rad)) - float(table_z))
 
     return min_clr
 
@@ -136,15 +159,17 @@ def predict_pde_whole_arm_clear(
     R_des: np.ndarray,
     pde: SE3HarmonicPDE3D,
     u_grid: np.ndarray,
-    obstacles: Sequence[ObstacleBox3D],
+    obstacles: Sequence[Any],
     boundary: RobotSensorBoundary,
     *,
     min_clearance_m: float = 0.002,
     ee_radius_m: float = 0.024,
     table_z: float | None = None,
+    payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+    esdf: VoxelESDF3D | None = None,
 ) -> tuple[bool, float]:
-    """Virtual kinematic check: does the 3D Harmonic PDE reach ``goal_pos`` without arm collisions?"""
-    if not obstacles:
+    """Virtual kinematic check: does the 3D Harmonic PDE reach ``goal_pos`` without arm/payload collisions?"""
+    if not obstacles and esdf is None:
         return True, float("inf")
 
     q = np.asarray(q_start, dtype=np.float64).copy()
@@ -167,6 +192,8 @@ def predict_pde_whole_arm_clear(
                 ee_radius_m=ee_radius_m,
                 table_z=table_z,
                 ignore_ee_near_pos=goal,
+                payload_local_spheres=payload_local_spheres,
+                esdf=esdf,
             )
             worst_clr = min(worst_clr, clr)
             if clr < min_clearance_m:
@@ -230,11 +257,13 @@ class WholeArmRRTPlanner:
     def is_config_free(
         self,
         q: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         ee_radius_m: float = 0.024,
         table_z: float | None = None,
         ignore_ee_near_pos: np.ndarray | None = None,
+        payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+        esdf: VoxelESDF3D | None = None,
     ) -> bool:
         clr = whole_arm_min_clearance(
             q,
@@ -243,6 +272,8 @@ class WholeArmRRTPlanner:
             ee_radius_m=ee_radius_m,
             table_z=table_z,
             ignore_ee_near_pos=ignore_ee_near_pos,
+            payload_local_spheres=payload_local_spheres,
+            esdf=esdf,
         )
         return clr >= self.clearance_margin_m
 
@@ -250,11 +281,13 @@ class WholeArmRRTPlanner:
         self,
         q0: np.ndarray,
         q1: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         ee_radius_m: float = 0.024,
         table_z: float | None = None,
         ignore_ee_near_pos: np.ndarray | None = None,
+        payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+        esdf: VoxelESDF3D | None = None,
     ) -> bool:
         dist = float(np.linalg.norm(q1 - q0))
         n_steps = max(2, int(np.ceil(dist / self.edge_check_rad)) + 1)
@@ -267,6 +300,8 @@ class WholeArmRRTPlanner:
                 ee_radius_m=ee_radius_m,
                 table_z=table_z,
                 ignore_ee_near_pos=ignore_ee_near_pos,
+                payload_local_spheres=payload_local_spheres,
+                esdf=esdf,
             ):
                 return False
         return True
@@ -275,12 +310,14 @@ class WholeArmRRTPlanner:
         self,
         goal_pos: np.ndarray,
         R_des: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         q_seed: np.ndarray,
         *,
         ee_radius_m: float = 0.024,
         table_z: float | None = None,
         n_seeds: int = 10,
+        payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+        esdf: VoxelESDF3D | None = None,
     ) -> np.ndarray | None:
         """Multi-seed damped IK finding a collision-free joint configuration for ``(goal_pos, R_des)``."""
         q_lo = self.boundary.q_min + 0.05
@@ -303,7 +340,6 @@ class WholeArmRRTPlanner:
 
         best_free_q: np.ndarray | None = None
         best_free_score = float("inf")
-        best_pos_err = float("inf")
 
         for s_q in seeds:
             q = s_q.copy()
@@ -333,13 +369,14 @@ class WholeArmRRTPlanner:
                 ee_radius_m=ee_radius_m,
                 table_z=table_z,
                 ignore_ee_near_pos=goal,
+                payload_local_spheres=payload_local_spheres,
+                esdf=esdf,
             )
             if clr >= self.clearance_margin_m:
-                score = float(np.linalg.norm(q - q_seed)) - 2.0 * min(clr, 0.05)
-                if score < best_free_score or p_err < best_pos_err - 0.008:
+                score = float(np.linalg.norm(q - q_seed)) + 8.0 * p_err - 1.0 * min(clr, 0.04)
+                if score < best_free_score:
                     best_free_score = score
                     best_free_q = q.copy()
-                    best_pos_err = p_err
 
         return best_free_q
 
@@ -348,11 +385,13 @@ class WholeArmRRTPlanner:
         nodes: list[np.ndarray],
         parents: list[int],
         q_target: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         ee_radius_m: float,
         table_z: float | None,
         ignore_ee_near_pos: np.ndarray | None,
+        payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+        esdf: VoxelESDF3D | None = None,
     ) -> tuple[str, int]:
         arr = np.asarray(nodes, dtype=np.float64)
         dists = np.linalg.norm(arr - q_target[None, :], axis=1)
@@ -369,6 +408,8 @@ class WholeArmRRTPlanner:
             ee_radius_m=ee_radius_m,
             table_z=table_z,
             ignore_ee_near_pos=ignore_ee_near_pos,
+            payload_local_spheres=payload_local_spheres,
+            esdf=esdf,
         ):
             return "TRAPPED", near_idx
         nodes.append(q_new)
@@ -380,10 +421,12 @@ class WholeArmRRTPlanner:
         q_start: np.ndarray,
         goal_pos: np.ndarray,
         R_des: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         ee_radius_m: float = 0.024,
         table_z: float | None = None,
+        payload_local_spheres: Sequence[tuple[np.ndarray, float]] = (),
+        esdf: VoxelESDF3D | None = None,
     ) -> WholeArmPlanResult:
         """Solve collision-free goal IK and plan shortcutted Bidirectional RRT-Connect path."""
         q_lo = self.boundary.q_min + 0.05
@@ -398,6 +441,8 @@ class WholeArmRRTPlanner:
             q0,
             ee_radius_m=ee_radius_m,
             table_z=table_z,
+            payload_local_spheres=payload_local_spheres,
+            esdf=esdf,
         )
         if q_goal is None:
             return WholeArmPlanResult(
@@ -414,13 +459,29 @@ class WholeArmRRTPlanner:
             ee_radius_m=ee_radius_m,
             table_z=table_z,
             ignore_ee_near_pos=goal,
+            payload_local_spheres=payload_local_spheres,
+            esdf=esdf,
         ):
             clr = min(
                 whole_arm_min_clearance(
-                    q_goal, obstacles, self.boundary, ee_radius_m=ee_radius_m, table_z=table_z, ignore_ee_near_pos=goal
+                    q_goal,
+                    obstacles,
+                    self.boundary,
+                    ee_radius_m=ee_radius_m,
+                    table_z=table_z,
+                    ignore_ee_near_pos=goal,
+                    payload_local_spheres=payload_local_spheres,
+                    esdf=esdf,
                 ),
                 whole_arm_min_clearance(
-                    0.5 * (q0 + q_goal), obstacles, self.boundary, ee_radius_m=ee_radius_m, table_z=table_z, ignore_ee_near_pos=goal
+                    0.5 * (q0 + q_goal),
+                    obstacles,
+                    self.boundary,
+                    ee_radius_m=ee_radius_m,
+                    table_z=table_z,
+                    ignore_ee_near_pos=goal,
+                    payload_local_spheres=payload_local_spheres,
+                    esdf=esdf,
                 ),
             )
             return WholeArmPlanResult(
@@ -451,6 +512,8 @@ class WholeArmRRTPlanner:
                 ee_radius_m=ee_radius_m,
                 table_z=table_z,
                 ignore_ee_near_pos=goal,
+                payload_local_spheres=payload_local_spheres,
+                esdf=esdf,
             )
             if st_a != "TRAPPED":
                 q_bridge = nodes_a[idx_a]
@@ -464,6 +527,8 @@ class WholeArmRRTPlanner:
                         ee_radius_m=ee_radius_m,
                         table_z=table_z,
                         ignore_ee_near_pos=goal,
+                        payload_local_spheres=payload_local_spheres,
+                        esdf=esdf,
                     )
                     if st_b == "REACHED":
                         connected_pair = (idx_a, idx_b) if a_is_start else (idx_b, idx_a)
@@ -517,12 +582,21 @@ class WholeArmRRTPlanner:
                 ee_radius_m=ee_radius_m,
                 table_z=table_z,
                 ignore_ee_near_pos=goal,
+                payload_local_spheres=payload_local_spheres,
+                esdf=esdf,
             ):
                 raw_path = raw_path[: i + 1] + raw_path[j:]
 
         min_clr = min(
             whole_arm_min_clearance(
-                wp, obstacles, self.boundary, ee_radius_m=ee_radius_m, table_z=table_z, ignore_ee_near_pos=goal
+                wp,
+                obstacles,
+                self.boundary,
+                ee_radius_m=ee_radius_m,
+                table_z=table_z,
+                ignore_ee_near_pos=goal,
+                payload_local_spheres=payload_local_spheres,
+                esdf=esdf,
             )
             for wp in raw_path[1:]
         )

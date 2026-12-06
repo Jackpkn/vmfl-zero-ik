@@ -28,7 +28,13 @@ from vmfl_v2.antipodal_grasp import (
     GraspProposalBackend,
     needs_antipodal_fallback,
 )
-from vmfl_v2.pixel_mask_segmenter import BoxMaskSegmenter, RGBDGeodesicSegmenter
+from vmfl_v2.esdf_grid import (
+    ObstacleOBB3D,
+    VoxelESDF3D,
+    extract_obb_obstacles_from_points,
+    fuse_point_clouds,
+)
+from vmfl_v2.pixel_mask_segmenter import BoxMaskSegmenter, ExternalMaskSegmenter, RGBDGeodesicSegmenter
 from vmfl_v2.se3_field_net import ObstacleBox3D
 from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame
 from vmfl_v2.swept_grasp_check import (
@@ -80,6 +86,7 @@ class GraspPose6D:
     swept_collision_points: int = 0
     swept_yaw_adjusted_deg: float = 0.0
     antipodal_fallback_used: bool = False
+    object_points_world: np.ndarray | None = None  # segmented target cluster world points [m]
 
 
 def _non_arm_point_mask(
@@ -97,21 +104,45 @@ def _non_arm_point_mask(
         r2 = float(radius + inflate_m) ** 2
         d2 = np.sum((pts_hw3 - c[None, None, :]) ** 2, axis=-1)
         mask &= d2 > r2
-    # Mask sequential kinematic arm capsules (closes gaps along long forearm/upper-arm links)
-    if len(arm_link_spheres) >= 2 and np.any(mask):
+    # Mask kinematic arm capsules & Panda lateral hand housing bar from FK joints (zero cheats)
+    n_sp = len(arm_link_spheres)
+    if n_sp >= 2 and np.any(mask):
         pts_flat = pts_hw3[mask]
         keep_flat = np.ones(pts_flat.shape[0], dtype=bool)
-        n_seg = max(0, len(arm_link_spheres) - 2)
+        seg_pairs: list[tuple[np.ndarray, np.ndarray, float]] = []
+        n_seg = max(0, n_sp - 2)
         for idx in range(n_seg):
             a = np.asarray(arm_link_spheres[idx][0], dtype=np.float64)
             b = np.asarray(arm_link_spheres[idx + 1][0], dtype=np.float64)
+            r_cap = max(float(arm_link_spheres[idx][1]), float(arm_link_spheres[idx + 1][1])) + float(inflate_m)
+            # Panda link5 has an oblique forearm bend between elbow (4) and wrist (5)
+            if idx == 4:
+                r_cap += 0.025
+            seg_pairs.append((a, b, r_cap))
+        if n_sp >= 11:
+            p_hand = np.asarray(arm_link_spheres[8][0], dtype=np.float64)
+            p_lf = np.asarray(arm_link_spheres[9][0], dtype=np.float64)
+            p_rf = np.asarray(arm_link_spheres[10][0], dtype=np.float64)
+            r_fin = max(float(arm_link_spheres[9][1]), float(arm_link_spheres[10][1])) + float(inflate_m)
+            # Filter both fingers AND the lateral 20 cm hand bar (housing spans +-10 cm along jaw Y)
+            seg_pairs.append((p_hand, p_lf, r_fin))
+            seg_pairs.append((p_hand, p_rf, r_fin))
+            mid_f = 0.5 * (p_lf + p_rf)
+            half_jaw = 0.5 * (p_rf - p_lf)
+            hn = float(np.linalg.norm(half_jaw))
+            if hn > 1e-4:
+                jaw_u = half_jaw / hn
+                wing_half = max(hn + 0.045, 0.105)
+                seg_pairs.append((p_hand - wing_half * jaw_u, p_hand + wing_half * jaw_u, 0.042 + float(inflate_m)))
+                seg_pairs.append((mid_f - wing_half * jaw_u, mid_f + wing_half * jaw_u, 0.032 + float(inflate_m)))
+
+        for a, b, r_cap in seg_pairs:
             ba = b - a
             seg_l2 = float(np.dot(ba, ba))
-            if 0.0009 < seg_l2 < 0.34:
+            if 0.0004 < seg_l2 < 0.36:
                 pa = pts_flat - a[None, :]
                 t = np.clip((pa @ ba) / seg_l2, 0.0, 1.0)
                 closest = a[None, :] + t[:, None] * ba[None, :]
-                r_cap = max(float(arm_link_spheres[idx][1]), float(arm_link_spheres[idx + 1][1])) + float(inflate_m)
                 keep_flat &= np.sum((pts_flat - closest) ** 2, axis=1) > (r_cap * r_cap)
         mask[mask] = keep_flat
     return mask
@@ -204,7 +235,7 @@ class RGBDAffordanceSynthesizer:
         self.ransac_thresh_m = float(ransac_thresh_m)
         self.ransac_seed = int(ransac_seed)
         self.workspace_xy_bounds = workspace_xy_bounds
-        self.mask_segmenter: BoxMaskSegmenter = mask_segmenter or RGBDGeodesicSegmenter()
+        self.mask_segmenter: BoxMaskSegmenter = mask_segmenter or ExternalMaskSegmenter()
         self.grasp_backend: GraspProposalBackend = grasp_backend or AntipodalGeometricGraspSampler()
 
     def estimate_table_plane_ransac(
@@ -406,6 +437,91 @@ class RGBDAffordanceSynthesizer:
             )
         return obstacles
 
+    def extract_foreground_points(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        proprio: ProprioceptiveState | None = None,
+        table_plane: TablePlane | None = None,
+        *,
+        extra_points_world: np.ndarray | None = None,
+        max_height_m: float = 0.42,
+    ) -> tuple[np.ndarray, TablePlane]:
+        """Extract denoised non-arm foreground points above RANSAC tabletop within workspace."""
+        plane = table_plane or self.estimate_table_plane_ransac(rgbd, proprio)
+        spheres = proprio.arm_link_spheres if proprio is not None else None
+        keep = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres, inflate_m=0.024)
+        pts = rgbd.points_world[keep]
+
+        if extra_points_world is not None and extra_points_world.size > 0:
+            ex = np.asarray(extra_points_world, dtype=np.float64).reshape(-1, 3)
+            if spheres:
+                ex_keep = _non_arm_point_mask(ex[None, :, :], np.ones((1, ex.shape[0]), dtype=bool), spheres, inflate_m=0.024)[0]
+                ex = ex[ex_keep]
+            if ex.shape[0] > 0:
+                pts = np.vstack([pts, ex]) if pts.shape[0] > 0 else ex
+
+        if pts.shape[0] == 0:
+            return np.zeros((0, 3), dtype=np.float64), plane
+
+        (x_lo, x_hi), (y_lo, y_hi) = self.workspace_xy_bounds
+        h = plane.signed_height(pts)
+        plane_margin = max(0.012, 4.5 * plane.noise_sigma_m)
+        fg = (
+            (h > plane_margin)
+            & (h < float(max_height_m))
+            & (pts[:, 0] >= x_lo)
+            & (pts[:, 0] <= x_hi)
+            & (pts[:, 1] >= y_lo)
+            & (pts[:, 1] <= y_hi)
+        )
+        return pts[fg], plane
+
+    def extract_scene_obbs_and_esdf(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        proprio: ProprioceptiveState | None = None,
+        table_plane: TablePlane | None = None,
+        *,
+        exclude_centers: Sequence[np.ndarray] = (),
+        exclude_radius_m: float = 0.020,
+        exclude_cluster_points: np.ndarray | None = None,
+        resolution: float = 0.015,
+        pad_m: float = 0.008,
+        extra_points_world: np.ndarray | None = None,
+    ) -> tuple[list[ObstacleOBB3D], VoxelESDF3D]:
+        """Build yaw-aligned per-component OBBs (8 mm pad) & fine 1.5 cm ESDF from depth clouds."""
+        fg_pts, _ = self.extract_foreground_points(
+            rgbd,
+            proprio,
+            table_plane,
+            extra_points_world=extra_points_world,
+        )
+        if fg_pts.shape[0] > 0 and exclude_cluster_points is not None:
+            clus = np.asarray(exclude_cluster_points, dtype=np.float64).reshape(-1, 3)
+            if clus.shape[0] > 0:
+                clus_vox = np.unique(np.round(clus / 0.010).astype(np.int32), axis=0) * 0.010
+                keep_fg = np.ones(fg_pts.shape[0], dtype=bool)
+                r2 = 0.018 ** 2
+                for s in range(0, fg_pts.shape[0], 2048):
+                    sub = fg_pts[s : s + 2048]
+                    d2 = np.sum((sub[:, None, :] - clus_vox[None, :, :]) ** 2, axis=-1)
+                    keep_fg[s : s + 2048] = np.min(d2, axis=1) > r2
+                fg_pts = fg_pts[keep_fg]
+
+        if fg_pts.shape[0] > 0 and exclude_centers and exclude_radius_m > 0.0:
+            keep_c = np.ones(fg_pts.shape[0], dtype=bool)
+            r_exc = float(exclude_radius_m)
+            for ctr in exclude_centers:
+                cv = np.asarray(ctr, dtype=np.float64).reshape(3)
+                keep_c &= np.linalg.norm(fg_pts - cv[None, :], axis=1) > r_exc
+            fg_pts = fg_pts[keep_c]
+
+        return extract_obb_obstacles_from_points(
+            fg_pts,
+            resolution=float(resolution),
+            pad_m=float(pad_m),
+        )
+
     def _isolate_core_cluster(
         self,
         fg_pts: np.ndarray,
@@ -476,8 +592,15 @@ class RGBDAffordanceSynthesizer:
         v_ax = np.cross(n_table, u_ax)
         v_ax /= max(float(np.linalg.norm(v_ax)), 1e-9)
 
-        c = np.median(pts, axis=0)
-        rel = pts - c[None, :]
+        # Uniformize 3D voxel density (6 mm) so oblique auxiliary camera walls never skew eigenvectors
+        if pts.shape[0] >= 12:
+            _, u_idx = np.unique(np.rint(pts / 0.006).astype(np.int32), axis=0, return_index=True)
+            pts_u = pts[np.sort(u_idx)]
+        else:
+            pts_u = pts
+
+        c = np.median(pts_u, axis=0)
+        rel = pts_u - c[None, :]
         xy = np.column_stack([rel @ u_ax, rel @ v_ax])  # (N, 2)
         if xy.shape[0] < 3:
             return u_ax, v_ax, 0.04, 0.04
@@ -509,17 +632,13 @@ class RGBDAffordanceSynthesizer:
         direction_hint: str | Sequence[float] | np.ndarray | None = None,
         coord_scale: float = 1000.0,
         pixel_mask: np.ndarray | None = None,
+        extra_points_world: np.ndarray | None = None,
     ) -> GraspPose6D:
         """Synthesize an exact millimeter 6-DoF ``GraspPose6D`` from a VLM 2D box + affordance type.
 
-        Parameters
-        ----------
-        rgbd : SanitizedRGBDFrame
-            Raw RGB-D frame from ``RealRobotSensorBoundary``.
-        box_yxyx : (ymin, xmin, ymax, xmax)
-            Normalized bounding box in ``[0, coord_scale]`` (default ``[0, 1000]``).
-        affordance_type : str
-            One of ``body_pinch``, ``handle_pull``, ``rim_grasp``, ``top_grasp``, ``flat_surface``.
+        When ``extra_points_world`` is provided (e.g., from an oblique auxiliary depth camera),
+        points reprojected inside the prompt box fuse cleanly with primary depth to eliminate
+        shadows behind tall objects.
         """
         aff = str(affordance_type).strip().lower()
         if aff not in VALID_AFFORDANCES:
@@ -545,6 +664,34 @@ class RGBDAffordanceSynthesizer:
         crop_pts = rgbd.points_world[r0:r1, c0:c1]
         crop_val = _non_arm_point_mask(crop_pts, rgbd.valid_mask[r0:r1, c0:c1], spheres)
         pts_all = crop_pts[crop_val]
+
+        aux_box_pts = np.zeros((0, 3), dtype=np.float64)
+        aux_box_rc = np.zeros((0, 2), dtype=np.int32)
+        if extra_points_world is not None and extra_points_world.size > 0 and float(rgbd.fovy_deg) > 1.0:
+            ex = np.asarray(extra_points_world, dtype=np.float64).reshape(-1, 3)
+            if spheres:
+                ex_keep = _non_arm_point_mask(ex[None, :, :], np.ones((1, ex.shape[0]), dtype=bool), spheres, inflate_m=0.024)[0]
+                ex = ex[ex_keep]
+            if ex.shape[0] > 0:
+                p_cam = (ex - rgbd.cam_pos[None, :]) @ rgbd.cam_mat
+                z_cam = -p_cam[:, 2]
+                in_front = z_cam > 0.08
+                if np.any(in_front):
+                    half_h = float(np.tan(0.5 * np.radians(float(rgbd.fovy_deg))))
+                    half_w = half_h * (float(w_img) / float(max(h_img, 1)))
+                    u_norm = 0.5 + (p_cam[in_front, 0] / z_cam[in_front]) / (2.0 * half_w)
+                    v_norm = 0.5 - (p_cam[in_front, 1] / z_cam[in_front]) / (2.0 * half_h)
+                    cols = np.rint(u_norm * (w_img - 1)).astype(np.int32)
+                    rows = np.rint(v_norm * (h_img - 1)).astype(np.int32)
+                    in_box = (rows >= r0) & (rows < r1) & (cols >= c0) & (cols < c1)
+                    if np.any(in_box):
+                        aux_box_pts = ex[in_front][in_box]
+                        aux_box_rc = np.column_stack([rows[in_box], cols[in_box]])
+                        if pts_all.shape[0] > 0:
+                            pts_all = fuse_point_clouds(pts_all, aux_box_pts, voxel_downsample_m=0.004)
+                        else:
+                            pts_all = aux_box_pts
+
         if pts_all.shape[0] < 3:
             raise ValueError(
                 f"No valid non-arm depth points inside 2D box {box_yxyx} (crop [{r0}:{r1}, {c0}:{c1}])."
@@ -640,7 +787,12 @@ class RGBDAffordanceSynthesizer:
         # Promptable pixel-mask segmentation (explicit SAM2/FastSAM mask or built-in geodesic
         # RGB-D segmenter): separates two distinct objects sitting flush (0 mm gap) inside one box.
         if pixel_mask is not None:
-            m_pts = rgbd.points_world[np.asarray(pixel_mask, dtype=bool) & rgbd.valid_mask]
+            pm = np.asarray(pixel_mask, dtype=bool)
+            m_pts = rgbd.points_world[pm & rgbd.valid_mask]
+            if aux_box_pts.shape[0] > 0:
+                in_m = pm[aux_box_rc[:, 0], aux_box_rc[:, 1]] & (plane.signed_height(aux_box_pts) > fg_thresh)
+                if np.any(in_m):
+                    m_pts = fuse_point_clouds(m_pts, aux_box_pts[in_m], voxel_downsample_m=0.004)
             if m_pts.shape[0] >= 6:
                 obj_pts = m_pts
         elif aff in ("top_grasp", "body_pinch", "deformable_end"):
@@ -650,6 +802,23 @@ class RGBDAffordanceSynthesizer:
             seg_mask = self.mask_segmenter.segment(rgbd, box_yxyx, fg_full_mask, coord_scale=coord_scale)
             seg_crop = seg_mask[r0:r1, c0:c1] & crop_val
             seg_pts = crop_pts[seg_crop]
+            if aux_box_pts.shape[0] > 0:
+                aux_above = plane.signed_height(aux_box_pts) > fg_thresh
+                in_s = seg_mask[aux_box_rc[:, 0], aux_box_rc[:, 1]] & aux_above
+                if np.any(in_s):
+                    seg_pts = fuse_point_clouds(seg_pts, aux_box_pts[in_s], voxel_downsample_m=0.004)
+                elif seg_pts.shape[0] < 6:
+                    # Shadowed object unseen in primary depth -> filter aux points above table
+                    aux_fg = aux_box_pts[aux_above]
+                    if aux_fg.shape[0] >= 6:
+                        seg_pts = aux_fg
+            if seg_pts.shape[0] >= 6:
+                seg_pts = self._isolate_core_cluster(
+                    seg_pts,
+                    box_center_3d,
+                    jump_radius_m=0.045,
+                    max_radius_m=0.16,
+                )
             if seg_pts.shape[0] >= 6 and obj_pts.shape[0] >= 6:
                 _, _, omaj, omin = self._horizontal_pca(obj_pts, plane.normal)
                 _, _, smaj, smin = self._horizontal_pca(seg_pts, plane.normal)
@@ -833,6 +1002,7 @@ class RGBDAffordanceSynthesizer:
                 n_points=int(obj_pts.shape[0]),
                 confidence=float(np.clip(obj_pts.shape[0] / 35.0, 0.25, 1.0)),
                 object_center_offset_world=center_offset_w,
+                object_points_world=full_obj_pts.copy(),
             )
 
         # ---- Subcase 2b: Handle Pull / Body Pinch / Top Grasp ----
@@ -910,13 +1080,13 @@ class RGBDAffordanceSynthesizer:
                 # straddle the bar's minor thickness with ~9 mm margin on each side!
                 width_m = float(np.clip(sp_min + 0.018, 0.036, 0.042))
         elif aff == "body_pinch":
-            y_hint = e_min if aspect > 1.08 else default_y
+            y_hint = e_min if aspect > 1.25 else default_y
             y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
             proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
             span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
             width_m = float(np.clip(max(sp_min, span_jaw) + 0.032, 0.044, 0.080))
         else:  # top_grasp
-            y_hint = e_min if aspect > 1.08 else default_y
+            y_hint = e_min if aspect > 1.25 else default_y
             y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
             proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
             span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
@@ -985,4 +1155,5 @@ class RGBDAffordanceSynthesizer:
             swept_collision_points=swept_coll,
             swept_yaw_adjusted_deg=swept_yaw_deg,
             antipodal_fallback_used=antipodal_used,
+            object_points_world=full_obj_pts.copy(),
         )

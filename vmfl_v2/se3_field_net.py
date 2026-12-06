@@ -25,9 +25,11 @@ from collections import deque
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
+
+from vmfl_v2.esdf_grid import ObstacleOBB3D, VoxelESDF3D, box_or_obb_sdf_and_normal
 
 _trapz = getattr(np, "trapezoid", np.trapz)
 
@@ -74,41 +76,10 @@ def so3_log_error(R_des: np.ndarray, R_cur: np.ndarray) -> np.ndarray:
 
 def box3d_sdf_and_normal(
     pts: np.ndarray,
-    obstacles: Sequence[ObstacleBox3D],
+    obstacles: Sequence[ObstacleBox3D | ObstacleOBB3D],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Signed distance, outward unit normal, and fragile flag to union of 3D boxes."""
-    pts = np.asarray(pts, dtype=np.float64)
-    n = pts.shape[0]
-    min_sd = np.full(n, 1e6, dtype=np.float64)
-    best_nrm = np.zeros((n, 3), dtype=np.float64)
-    best_nrm[:, 2] = 1.0
-    is_frag = np.zeros(n, dtype=bool)
-    for cx, cy, cz, hx, hy, hz, tag in obstacles:
-        c = np.array([cx, cy, cz], dtype=np.float64)
-        h = np.array([hx, hy, hz], dtype=np.float64)
-        rel = pts - c[None, :]
-        q = np.abs(rel) - h[None, :]
-        out = np.maximum(q, 0.0)
-        sd_out = np.linalg.norm(out, axis=1)
-        sd_in = np.minimum(np.max(q, axis=1), 0.0)
-        sd = sd_out + sd_in
-
-        nrm = np.zeros_like(rel)
-        outside = sd_out > 1e-9
-        if np.any(outside):
-            nrm[outside] = (np.sign(rel[outside]) * out[outside]) / np.maximum(sd_out[outside, None], 1e-9)
-        if np.any(~outside):
-            ax = np.argmax(q[~outside], axis=1)
-            idx_in = np.where(~outside)[0]
-            for j, a in zip(idx_in, ax):
-                nrm[j, a] = 1.0 if rel[j, a] >= 0.0 else -1.0
-
-        upd = sd < min_sd
-        if np.any(upd):
-            min_sd[upd] = sd[upd]
-            best_nrm[upd] = nrm[upd]
-            is_frag[upd] = (tag == "fragile")
-    return min_sd, best_nrm, is_frag
+    """Signed distance, outward unit normal, and fragile flag to union of AABBs/OBBs."""
+    return box_or_obb_sdf_and_normal(pts, obstacles)
 
 
 # ---------------------------------------------------------------------------
@@ -286,15 +257,34 @@ class SE3VoxelFieldNet3D:
     def build_voxel_tensor(
         self,
         goal_xyz: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         is_heavy: bool = False,
+        esdf: VoxelESDF3D | None = None,
+        payload_dilation_m: float = 0.0,
     ) -> np.ndarray:
         """Build 6-channel 3D voxel feature tensor ``(6, nx, ny, nz)``."""
         pts = self.pde.grid_pts
         nx, ny, nz = self.pde.nx, self.pde.ny, self.pde.nz
-        if obstacles:
-            sd, _, is_frag = box3d_sdf_and_normal(pts, obstacles)
+        dil = float(max(0.0, payload_dilation_m))
+        if esdf is not None:
+            # Fine 1.5-2.0 cm ESDF skips AABB merging completely so curved gaps stay open
+            sd_raw, _ = esdf.query(pts)
+            sd = sd_raw - dil
+            has_frag = any(
+                (bool(getattr(o, "is_fragile", False)) or (isinstance(o, (tuple, list)) and len(o) >= 7 and str(o[6]) == "fragile"))
+                for o in obstacles
+            ) if obstacles else False
+            if has_frag:
+                _, _, is_frag = box3d_sdf_and_normal(pts, obstacles)
+            else:
+                is_frag = np.zeros(pts.shape[0], dtype=bool)
+            occ = np.clip(1.0 - sd / 0.045, 0.0, 1.0)
+            frag = np.where(is_frag, np.clip(1.0 - sd / 0.080, 0.0, 1.0), 0.0)
+            clearance = np.clip(sd / 0.15, -1.0, 1.0)
+        elif obstacles:
+            sd_raw, _, is_frag = box3d_sdf_and_normal(pts, obstacles)
+            sd = sd_raw - dil
             occ = np.clip(1.0 - sd / 0.045, 0.0, 1.0)
             frag = np.where(is_frag, np.clip(1.0 - sd / 0.080, 0.0, 1.0), 0.0)
             clearance = np.clip(sd / 0.15, -1.0, 1.0)
@@ -313,12 +303,20 @@ class SE3VoxelFieldNet3D:
     def predict_fields(
         self,
         goal_xyz: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         is_heavy: bool = False,
+        esdf: VoxelESDF3D | None = None,
+        payload_dilation_m: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Predict ``(rho_grid, K_iso_grid, gamma_ori_grid, u_grid)``."""
-        vox = self.build_voxel_tensor(goal_xyz, obstacles, is_heavy=is_heavy)
+        vox = self.build_voxel_tensor(
+            goal_xyz,
+            obstacles,
+            is_heavy=is_heavy,
+            esdf=esdf,
+            payload_dilation_m=payload_dilation_m,
+        )
         if self.weights is not None:
             h = _conv3d_numpy(vox, self.weights["c1_w"], self.weights["c1_b"])
             h = h / (1.0 + np.exp(-np.clip(h, -20.0, 20.0)))  # SiLU
@@ -338,20 +336,36 @@ class SE3VoxelFieldNet3D:
         u_grid, _ = self.pde.solve(rho, goal_xyz)
         return rho, K_iso, gamma_ori, u_grid
 
-    def stiffness_at(self, pt: np.ndarray, K_iso_grid: np.ndarray, obstacles: Sequence[ObstacleBox3D]) -> np.ndarray:
+    def stiffness_at(
+        self,
+        pt: np.ndarray,
+        K_iso_grid: np.ndarray,
+        obstacles: Sequence[Any],
+        *,
+        esdf: VoxelESDF3D | None = None,
+    ) -> np.ndarray:
         """Anisotropic SPD 3x3 translational stiffness: soft along obstacle normal, crisp tangentially."""
         ix = int(np.clip(round((pt[0] - self.pde.xs[0]) / self.pde.dx), 0, self.pde.nx - 1))
         iy = int(np.clip(round((pt[1] - self.pde.ys[0]) / self.pde.dy), 0, self.pde.ny - 1))
         iz = int(np.clip(round((pt[2] - self.pde.zs[0]) / self.pde.dz), 0, self.pde.nz - 1))
         k_base = float(K_iso_grid[ix, iy, iz])
-        if not obstacles:
+        if esdf is not None:
+            sd, nrm = esdf.query(pt[None, :])
+            is_frag_flag = False
+            if obstacles and float(sd[0]) < 0.08:
+                _, _, f_arr = box3d_sdf_and_normal(pt[None, :], obstacles)
+                is_frag_flag = bool(f_arr[0])
+        elif obstacles:
+            sd, nrm, f_arr = box3d_sdf_and_normal(pt[None, :], obstacles)
+            is_frag_flag = bool(f_arr[0])
+        else:
             return np.diag([k_base, k_base, k_base + 10.0])
-        sd, nrm, is_frag = box3d_sdf_and_normal(pt[None, :], obstacles)
+
         if float(sd[0]) < 0.08:
             n = nrm[0]
             P_n = np.outer(n, n)
             P_t = np.eye(3) - P_n
-            k_n = max(32.0 if bool(is_frag[0]) else 55.0, 0.45 * k_base)
+            k_n = max(32.0 if is_frag_flag else 55.0, 0.45 * k_base)
             return k_n * P_n + k_base * P_t
         return np.diag([k_base, k_base, k_base + 10.0])
 
@@ -584,20 +598,27 @@ class SE3RiemannianController:
         J_bar = M_inv @ J.T @ np.linalg.inv(Lam_inv)
         N = np.eye(7) - J.T @ J_bar.T
 
-        # Joint-limit repulsive barrier (keeps Panda smoothly away from stops during 115deg pours!)
+        # Torque-budget-aware joint-limit barrier (prevents wrist limits from blasting shoulder joints)
         tau_lim = np.zeros(7, dtype=np.float64)
         margin = 0.22
         for i in range(7):
+            gain_i = 18.0 * min(1.0, float(self.torque_limit[i]) / 35.0)
+            cap_i = 0.70 * float(self.torque_limit[i])
             d_lo = q[i] - self.q_min[i]
             d_hi = self.q_max[i] - q[i]
             if d_lo < margin:
-                tau_lim[i] += 18.0 * (margin - d_lo) / max(d_lo, 0.04)
+                tau_lim[i] += min(cap_i, gain_i * (margin - d_lo) / max(d_lo, 0.04))
             if d_hi < margin:
-                tau_lim[i] -= 18.0 * (margin - d_hi) / max(d_hi, 0.04)
+                tau_lim[i] -= min(cap_i, gain_i * (margin - d_hi) / max(d_hi, 0.04))
 
-        tau_null_raw = self.k_null_pos * (self.q_home - q) - self.k_null_vel * qdot + tau_lim
+        # Attenuate nullspace position/limit push near kinematic singularities and damp fast self-motion
+        s_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+        sing_scale = float(np.clip((s_min - 0.025) / 0.065, 0.25, 1.0))
+        qd_norm = float(np.linalg.norm(qdot))
+        kd_null = self.k_null_vel + 3.0 * max(0.0, qd_norm - 1.6)
+        tau_null_raw = sing_scale * (self.k_null_pos * (self.q_home - q) + tau_lim) - kd_null * qdot
         if tau_null_extra is not None:
-            tau_null_raw = tau_null_raw + np.asarray(tau_null_extra, dtype=np.float64)
+            tau_null_raw = tau_null_raw + sing_scale * np.asarray(tau_null_extra, dtype=np.float64)
         tau_null = N @ tau_null_raw
         tau = h_bias + tau_task + tau_null
         return np.clip(tau, -self.torque_limit, self.torque_limit)

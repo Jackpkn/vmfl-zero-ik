@@ -28,6 +28,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from paper_eval.sim2real_hardening import OnlineWFSysID
+from vmfl_v2.esdf_grid import ObstacleOBB3D, VoxelESDF3D, box_or_obb_sdf_and_normal
 from vmfl_v2.rgbd_affordance import GraspPose6D
 from vmfl_v2.se3_field_net import (
     MIHCForceEstimate,
@@ -44,6 +45,114 @@ from vmfl_v2.se3_field_net import (
 from vmfl_v2.sensor_boundary import ProprioceptiveState, RobotSensorBoundary
 from vmfl_v2.whole_arm_avoidance import compute_whole_arm_repulsive_torque
 from vmfl_v2.whole_arm_planner import WholeArmRRTPlanner, predict_pde_whole_arm_clear
+
+
+def fit_payload_local_spheres(
+    obj_pts_world: np.ndarray | None,
+    ee_pos: np.ndarray,
+    ee_rot: np.ndarray,
+    *,
+    fallback_extent_xyz: np.ndarray | None = None,
+    fallback_offset_local: np.ndarray | None = None,
+    safety_scale: float = 1.10,
+) -> list[tuple[np.ndarray, float]]:
+    """Decompose grasped object points in EE frame into 3-5 principal-axis spheres (1.1x margin)."""
+    ee_p = np.asarray(ee_pos, dtype=np.float64).reshape(3)
+    ee_r = np.asarray(ee_rot, dtype=np.float64).reshape(3, 3)
+
+    pts_loc: np.ndarray | None = None
+    if obj_pts_world is not None:
+        raw = np.asarray(obj_pts_world, dtype=np.float64).reshape(-1, 3)
+        if raw.shape[0] >= 6:
+            loc = (raw - ee_p[None, :]) @ ee_r
+            valid = np.all(np.isfinite(loc), axis=1) & (np.linalg.norm(loc, axis=1) <= 0.42)
+            if int(np.sum(valid)) >= 6:
+                pts_loc = loc[valid]
+
+    if pts_loc is None:
+        ext = (
+            np.asarray(fallback_extent_xyz, dtype=np.float64).reshape(3)
+            if fallback_extent_xyz is not None
+            else np.array([0.06, 0.06, 0.08], dtype=np.float64)
+        )
+        off = (
+            np.asarray(fallback_offset_local, dtype=np.float64).reshape(3)
+            if fallback_offset_local is not None
+            else np.zeros(3, dtype=np.float64)
+        )
+        maj_ax = int(np.argmax(ext))
+        half_maj = max(0.02, 0.5 * float(ext[maj_ax]))
+        other = np.delete(ext, maj_ax)
+        rad = float(np.clip(0.5 * float(np.max(other)) * safety_scale, 0.020, 0.14))
+        spheres: list[tuple[np.ndarray, float]] = []
+        for s in (-0.65, 0.0, 0.65):
+            c = off.copy()
+            c[maj_ax] += s * half_maj
+            spheres.append((c, rad))
+        return spheres
+
+    mu = np.mean(pts_loc, axis=0)
+    d_pts = pts_loc - mu[None, :]
+    cov = (d_pts.T @ d_pts) / max(float(pts_loc.shape[0]), 1.0)
+    _, eigvecs = np.linalg.eigh(cov)
+    v_max = eigvecs[:, 2]
+    s_proj = d_pts @ v_max
+    s_lo = float(np.percentile(s_proj, 2.0))
+    s_hi = float(np.percentile(s_proj, 98.0))
+    span = max(0.02, s_hi - s_lo)
+    n_spheres = 5 if span >= 0.15 else (4 if span >= 0.09 else 3)
+
+    edges = np.linspace(s_lo - 1e-4, s_hi + 1e-4, n_spheres + 1)
+    spheres_out: list[tuple[np.ndarray, float]] = []
+    for k in range(n_spheres):
+        in_slab = (s_proj >= edges[k]) & (s_proj <= edges[k + 1])
+        s_mid = 0.5 * float(edges[k] + edges[k + 1])
+        if int(np.sum(in_slab)) >= 2:
+            sub = pts_loc[in_slab]
+            c_k = np.median(sub, axis=0)
+            dists = np.linalg.norm(sub - c_k[None, :], axis=1)
+            r_k = float(np.clip(float(np.percentile(dists, 96.0)) * safety_scale, 0.018, 0.15))
+        else:
+            c_k = mu + s_mid * v_max
+            dists_near = np.abs(s_proj - s_mid)
+            nearest = pts_loc[np.argsort(dists_near)[: max(2, len(pts_loc) // n_spheres)]]
+            r_k = float(np.clip(float(np.max(np.linalg.norm(nearest - c_k[None, :], axis=1))) * safety_scale, 0.020, 0.15))
+        spheres_out.append((c_k, r_k))
+    return spheres_out
+
+
+def _filter_lift_obstacles_and_esdf(
+    obstacles: Sequence[Any],
+    esdf: VoxelESDF3D | None,
+    grasp_center: np.ndarray,
+    *,
+    exclude_cluster_points: np.ndarray | None = None,
+    target_exclude_radius_m: float = 0.020,
+) -> tuple[list[Any], VoxelESDF3D | None]:
+    """Exclude only target object cluster (within 2 cm of grasp) while keeping clutter active."""
+    g = np.asarray(grasp_center, dtype=np.float64).reshape(3)
+    lift_esdf = (
+        esdf.without_target(
+            near_center=g,
+            near_radius_m=float(target_exclude_radius_m),
+            cluster_points=exclude_cluster_points,
+        )
+        if esdf is not None
+        else None
+    )
+    if not obstacles:
+        return [], lift_esdf
+    kept: list[Any] = []
+    for obs in obstacles:
+        sd, _, _ = box_or_obb_sdf_and_normal(g[None, :], [obs])
+        if float(sd[0]) > 0.025:
+            kept.append(obs)
+        else:
+            # Keep large/neighbor components whose center is > 6 cm from the grasp site
+            obs_c = obs.center if hasattr(obs, "center") else np.asarray(obs[:3], dtype=np.float64)
+            if float(np.linalg.norm(obs_c - g)) > 0.060:
+                kept.append(obs)
+    return kept, lift_esdf
 
 _DEFAULT_WEIGHTS = Path(__file__).resolve().parent / "kaggle_outputs" / "se3_voxel_weights_v2.npz"
 
@@ -143,9 +252,19 @@ class UniversalSE3Primitives:
         self._last_grasp_spout_height_m: float = 0.024
         self._last_grasp_radius_m: float = 0.028
         self._held_obj_center_offset_local: np.ndarray = np.zeros(3, dtype=np.float64)
+        self._held_payload_local_spheres: list[tuple[np.ndarray, float]] = []
+        self._held_obj_points_world: np.ndarray | None = None
         self._observer_initialized: bool = False
         self._prev_qdot: np.ndarray = np.zeros(7, dtype=np.float64)
         self.reset_internal_state()
+
+    def held_payload_radius_m(self) -> float:
+        """Effective lateral collision radius [m] of currently held payload (from local spheres)."""
+        if self._held_payload_local_spheres:
+            return float(
+                max(float(np.linalg.norm(p[:2])) + float(r) for p, r in self._held_payload_local_spheres)
+            )
+        return float(max(0.032, self._last_grasp_radius_m))
 
     def set_table_z(self, table_z_m: float) -> None:
         """Update live support-surface elevation from RANSAC depth plane (zero hardcoding!)."""
@@ -164,6 +283,8 @@ class UniversalSE3Primitives:
         self._held_grip_half_m = min(0.04, max(0.0, 0.5 * st.finger_width_m))
         self._estimated_payload_n = 0.0
         self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
+        self._held_payload_local_spheres = []
+        self._held_obj_points_world = None
         self._observer_initialized = False
         self._prev_qdot = st.qdot.copy()
 
@@ -283,9 +404,12 @@ class UniversalSE3Primitives:
         baseline_payload_n: float = 0.0,
         baseline_jaw_w: float = 0.0,
         kp_ori: float = 52.0,
+        goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
+        track_interval_steps: int = 80,
     ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
         """Follow collision-free whole-arm joint waypoints via computed-torque + MIHC guards."""
         st = self.boundary.get_proprioception()
+        goal_live = np.asarray(goal_pos, dtype=np.float64).copy()
         est = MIHCForceEstimate(np.zeros(7), np.zeros(3), np.zeros(3), st.qdot.copy(), self._observer_initialized)
         f_base = -np.asarray(f_comp, dtype=np.float64) if f_comp is not None else np.zeros(3, dtype=np.float64)
         kq = np.array([105.0, 105.0, 105.0, 105.0, 80.0, 80.0, 65.0], dtype=np.float64)
@@ -295,6 +419,7 @@ class UniversalSE3Primitives:
         contact_streak = 0
         slip_streak = 0
         active_grip = float(grip_half_m)
+        track_every = max(25, self._steps(track_interval_steps))
 
         for idx in range(1, len(waypoints_q)):
             q_a = st.q.copy()
@@ -304,6 +429,10 @@ class UniversalSE3Primitives:
             n_seg = max(40, int(round(t_seg / self.dt)))
 
             for s in range(n_seg):
+                if goal_update_fn is not None and total_steps > 0 and (total_steps % track_every == 0):
+                    upd_goal = goal_update_fn(st)
+                    if upd_goal is not None:
+                        goal_live[:] = np.asarray(upd_goal, dtype=np.float64).reshape(3)
                 phase = math.pi * (s + 1) / float(n_seg)
                 alpha = 0.5 * (1.0 - math.cos(phase))
                 dalpha = 0.5 * math.sin(phase) * math.pi / (n_seg * self.dt)
@@ -339,19 +468,30 @@ class UniversalSE3Primitives:
                         )
                         if dropped:
                             self._held_grip_half_m = 0.04
+                            self._held_payload_local_spheres = []
+                            self._held_obj_points_world = None
                             st, est = self._compliant_hold(steps=100, grip_half_m=0.04)
                             return PhysicalEvent.EVENT_SLIP, st, est, peak_f, total_steps
 
-        # Final short Cartesian pose settle (no obstacles passed so goal-pocket isn't repelled)
+        # Final Cartesian pose settle with live visual target tracking if active
         K_settle = np.diag([95.0, 95.0, 105.0])
         err_int = np.zeros(3, dtype=np.float64)
-        for _ in range(self._steps(450)):
-            err = goal_pos - st.ee_pos
+        settle_budget = self._steps(900 if goal_update_fn is not None else 450)
+        for s_set in range(settle_budget):
+            if goal_update_fn is not None and (s_set % track_every == 0):
+                upd_goal = goal_update_fn(st)
+                if upd_goal is not None:
+                    upd_arr = np.asarray(upd_goal, dtype=np.float64).reshape(3)
+                    if float(np.linalg.norm(upd_arr - goal_live)) >= 0.015:
+                        goal_live[:] = upd_arr
+                        err_int *= 0.3
+            err = goal_live - st.ee_pos
             dist = float(np.linalg.norm(err))
             ori_err = float(np.linalg.norm(so3_log_error(R_des, st.ee_rot)))
             if dist < 0.012 and ori_err < 0.14 and float(np.linalg.norm(st.Jp @ st.qdot)) < 0.04:
                 return PhysicalEvent.SUCCESS, st, est, peak_f, total_steps
-            v_des = min(0.14, max(0.025, 3.0 * dist)) * (err / max(dist, 1e-9))
+            max_settle_spd = 0.18 if goal_update_fn is not None else 0.14
+            v_des = min(max_settle_spd, max(0.025, 3.0 * dist)) * (err / max(dist, 1e-9))
             err_int = np.clip(err_int + err * self.dt, -0.05, 0.05)
             pos_corr = np.clip(160.0 * err + 150.0 * err_int, -20.0, 20.0)
             tau = self.controller.compute_torque(
@@ -378,7 +518,9 @@ class UniversalSE3Primitives:
         goal_pos: np.ndarray,
         R_des: np.ndarray,
         *,
-        obstacles: Sequence[ObstacleBox3D] = (),
+        obstacles: Sequence[Any] = (),
+        esdf: VoxelESDF3D | None = None,
+        esdf_escape_lift: bool = False,
         grip_half_m: float = 0.04,
         max_speed: float = 0.22,
         pos_tol_m: float = 0.012,
@@ -397,6 +539,12 @@ class UniversalSE3Primitives:
     ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
         """Collision-free 3D Harmonic PDE transit with tight-clutter RRT escape & live target tracking."""
         goal = np.asarray(goal_pos, dtype=np.float64).copy()
+        payload_spheres = tuple(self._held_payload_local_spheres) if check_slip else ()
+        payload_dil = (
+            float(np.clip(self.held_payload_radius_m() - 0.024, 0.0, 0.065))
+            if payload_spheres
+            else 0.0
+        )
         # Clip PDE goal safely into grid domain while keeping exact final goal for convergence
         pde_goal = np.array(
             [
@@ -406,12 +554,20 @@ class UniversalSE3Primitives:
             ],
             dtype=np.float64,
         )
-        _, K_grid, _, u_grid = self.field_net.predict_fields(pde_goal, obstacles, is_heavy=is_heavy)
+        _, K_grid, _, u_grid = self.field_net.predict_fields(
+            pde_goal,
+            obstacles,
+            is_heavy=is_heavy,
+            esdf=esdf,
+            payload_dilation_m=payload_dil,
+        )
 
         st = self.boundary.get_proprioception()
+        start_lift_xy = st.ee_pos[:2].copy()
 
-        # Whole-arm tight-clutter check (predicts elbow/forearm collisions or shelf traps BEFORE moving)
-        if allow_whole_arm_escape and obstacles:
+        # Whole-arm tight-clutter check (skipped on short vertical escape lifts where vertical
+        # lift + ESDF gradient escape + null-space repulsion should execute without C-space swings)
+        if allow_whole_arm_escape and (not esdf_escape_lift) and (obstacles or esdf is not None):
             pde_ok, _ = predict_pde_whole_arm_clear(
                 st.q,
                 goal,
@@ -421,6 +577,8 @@ class UniversalSE3Primitives:
                 obstacles,
                 self.boundary,
                 table_z=self._table_z,
+                payload_local_spheres=payload_spheres,
+                esdf=esdf,
             )
             if not pde_ok:
                 ee_rad = 0.048 if check_slip else 0.024
@@ -431,6 +589,8 @@ class UniversalSE3Primitives:
                     obstacles,
                     ee_radius_m=ee_rad,
                     table_z=self._table_z,
+                    payload_local_spheres=payload_spheres,
+                    esdf=esdf,
                 )
                 if rrt_plan.success and len(rrt_plan.waypoints_q) >= 2:
                     return self._execute_joint_waypoints_torque(
@@ -444,6 +604,8 @@ class UniversalSE3Primitives:
                         baseline_payload_n=baseline_payload_n,
                         baseline_jaw_w=baseline_jaw_w,
                         kp_ori=kp_ori,
+                        goal_update_fn=goal_update_fn,
+                        track_interval_steps=track_interval_steps,
                     )
 
         R_start = st.ee_rot.copy()
@@ -483,9 +645,23 @@ class UniversalSE3Primitives:
                             ],
                             dtype=np.float64,
                         )
-                        _, K_grid, _, u_grid = self.field_net.predict_fields(pde_goal, obstacles, is_heavy=is_heavy)
+                        _, K_grid, _, u_grid = self.field_net.predict_fields(
+                            pde_goal,
+                            obstacles,
+                            is_heavy=is_heavy,
+                            esdf=esdf,
+                            payload_dilation_m=payload_dil,
+                        )
 
             err = goal - st.ee_pos
+            # Smooth obstacle-aware lift escape: blend [vx_esdf, vy_esdf, +vz] inside 12 cm upper cylinder
+            if esdf_escape_lift and esdf is not None and err[2] > 0.015 and (step % 15 == 0):
+                esc_xy = esdf.sample_cylinder_escape_gradient(st.ee_pos, radius_m=0.12, height_m=0.12)
+                if float(np.linalg.norm(esc_xy)) > 1e-4:
+                    raw_xy = st.ee_pos[:2] + float(err[2]) * esc_xy
+                    shift = np.clip(raw_xy - start_lift_xy, -0.12, 0.12)
+                    goal[:2] = start_lift_xy + shift
+                    err = goal - st.ee_pos
             dist = float(np.linalg.norm(err))
             # Smooth geodesic SO(3) orientation interpolation R_start -> R_des
             if theta_total > 1e-4:
@@ -517,7 +693,7 @@ class UniversalSE3Primitives:
             spd = ramp * spd_scale * min(max_speed, max(0.035, 3.2 * dist))
             v_des = spd * v_dir
 
-            K_spd = self.field_net.stiffness_at(st.ee_pos, K_grid, obstacles)
+            K_spd = self.field_net.stiffness_at(st.ee_pos, K_grid, obstacles, esdf=esdf)
             if dist < 0.075:
                 err_int = np.clip(err_int + err * self.dt, -0.06, 0.06)
                 pos_corr = np.clip(180.0 * err + 180.0 * err_int, -22.0, 22.0)
@@ -525,8 +701,8 @@ class UniversalSE3Primitives:
                 err_int *= 0.96
                 pos_corr = None
             tau_whole_arm = (
-                compute_whole_arm_repulsive_torque(st.arm_link_jacobians, obstacles)
-                if (obstacles and st.arm_link_jacobians)
+                compute_whole_arm_repulsive_torque(st.arm_link_jacobians, obstacles, esdf=esdf)
+                if ((obstacles or esdf is not None) and st.arm_link_jacobians)
                 else None
             )
             f_comp_cmd = f_comp
@@ -567,10 +743,17 @@ class UniversalSE3Primitives:
                     if contact_streak >= 25:
                         st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp_cmd)
                         # Attempt automatic C-space RRT-Connect escape around tight unexpected contact!
-                        if allow_whole_arm_escape and obstacles:
+                        if allow_whole_arm_escape and (obstacles or esdf is not None):
                             ee_rad = 0.048 if check_slip else 0.024
                             esc_plan = self.whole_arm_planner.plan_to_pose(
-                                st.q, goal, R_des, obstacles, ee_radius_m=ee_rad, table_z=self._table_z
+                                st.q,
+                                goal,
+                                R_des,
+                                obstacles,
+                                ee_radius_m=ee_rad,
+                                table_z=self._table_z,
+                                payload_local_spheres=payload_spheres,
+                                esdf=esdf,
                             )
                             if esc_plan.success and len(esc_plan.waypoints_q) >= 2:
                                 ev_e, st, est, pf_e, steps_e = self._execute_joint_waypoints_torque(
@@ -584,6 +767,8 @@ class UniversalSE3Primitives:
                                     baseline_payload_n=baseline_payload_n,
                                     baseline_jaw_w=baseline_jaw_w,
                                     kp_ori=kp_ori,
+                                    goal_update_fn=goal_update_fn,
+                                    track_interval_steps=track_interval_steps,
                                 )
                                 return ev_e, st, est, max(peak_f, pf_e), step + 1 + steps_e
                         return PhysicalEvent.EVENT_UNEXPECTED_CONTACT, st, est, peak_f, step + 1
@@ -604,6 +789,8 @@ class UniversalSE3Primitives:
                         slip_slow_steps = max(slip_slow_steps, 60)
                     if dropped:
                         self._held_grip_half_m = 0.04
+                        self._held_payload_local_spheres = []
+                        self._held_obj_points_world = None
                         st, est = self._compliant_hold(steps=100, grip_half_m=0.04)
                         return PhysicalEvent.EVENT_SLIP, st, est, peak_f, step + 1
 
@@ -619,7 +806,8 @@ class UniversalSE3Primitives:
         *,
         width: float | None = None,
         max_grip_force: float = 45.0,
-        obstacles: Sequence[ObstacleBox3D] = (),
+        obstacles: Sequence[Any] = (),
+        esdf: VoxelESDF3D | None = None,
         approach_offset_m: float = 0.11,
         touchdown_force: float = 4.5,
         unexpected_contact_n: float = 18.0,
@@ -661,14 +849,32 @@ class UniversalSE3Primitives:
         st, est = self._compliant_hold(steps=self._steps(80), grip_half_m=open_half)
         total_steps += self._steps(80)
 
-        # If currently low on the table and moving horizontally, lift vertically first (keep current R)
+        # If currently low on the table and moving horizontally, obstacle-aware escape lift (keep R)
         horiz_dist = float(np.linalg.norm(pre_grasp[:2] - st.ee_pos[:2]))
         if st.ee_pos[2] < tz + 0.16 and horiz_dist > 0.06:
-            lift_pt = np.array([st.ee_pos[0], st.ee_pos[1], max(tz + 0.20, pre_grasp[2])], dtype=np.float64)
+            lift_obs, lift_esdf = _filter_lift_obstacles_and_esdf(
+                obstacles,
+                esdf,
+                st.ee_pos,
+                target_exclude_radius_m=0.020,
+            )
+            esc_xy = (
+                lift_esdf.sample_cylinder_escape_gradient(st.ee_pos, radius_m=0.12, height_m=0.12)
+                if lift_esdf is not None
+                else np.zeros(2, dtype=np.float64)
+            )
+            lift_z_1 = max(tz + 0.20, float(pre_grasp[2]))
+            dz_1 = max(0.0, lift_z_1 - float(st.ee_pos[2]))
+            lift_pt = np.array(
+                [st.ee_pos[0] + dz_1 * esc_xy[0], st.ee_pos[1] + dz_1 * esc_xy[1], lift_z_1],
+                dtype=np.float64,
+            )
             ev, st, est, pf, n_st = self._harmonic_transit(
                 lift_pt,
                 st.ee_rot.copy(),
-                obstacles=(),
+                obstacles=lift_obs,
+                esdf=lift_esdf,
+                esdf_escape_lift=True,
                 grip_half_m=open_half,
                 max_speed=0.22,
                 pos_tol_m=0.018,
@@ -700,6 +906,7 @@ class UniversalSE3Primitives:
             pre_grasp,
             R_des,
             obstacles=obstacles,
+            esdf=esdf,
             grip_half_m=open_half,
             max_speed=0.24,
             pos_tol_m=0.016,
@@ -728,7 +935,9 @@ class UniversalSE3Primitives:
             )
 
         # Phase 2: Guarded final linear descent to exact synthesized 6-DoF grasp pose
-        K_desc = np.diag([110.0, 110.0, 95.0])
+        K_desc = np.diag([165.0, 165.0, 95.0])
+        desc_kp = np.array([420.0, 420.0, 180.0], dtype=np.float64)
+        desc_ki = np.array([280.0, 280.0, 180.0], dtype=np.float64)
         desc_contact_streak = 0
         touchdown_triggered = False
         desc_err_int = np.zeros(3, dtype=np.float64)
@@ -745,7 +954,7 @@ class UniversalSE3Primitives:
             spd = min(0.11, max(0.03, 3.0 * dist))
             v_des = spd * (err / max(dist, 1e-9))
             desc_err_int = np.clip(desc_err_int + err * self.dt, -0.05, 0.05)
-            pos_corr = np.clip(180.0 * err + 180.0 * desc_err_int, -20.0, 20.0)
+            pos_corr = np.clip(desc_kp * err + desc_ki * desc_err_int, -26.0, 26.0)
             tau = self.controller.compute_torque(
                 q=st.q,
                 qdot=st.qdot,
@@ -846,6 +1055,8 @@ class UniversalSE3Primitives:
         closed_jaw_w = float(st.finger_width_m)
         if closed_jaw_w < 0.0028:
             self._held_grip_half_m = 0.04
+            self._held_payload_local_spheres = []
+            self._held_obj_points_world = None
             st, est = self._compliant_hold(steps=60, grip_half_m=0.04)
             return PhysicalExecutionResult(
                 primitive="approach_and_grasp",
@@ -879,6 +1090,18 @@ class UniversalSE3Primitives:
             ).reshape(3)
         else:
             self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
+
+        # Snapshot segmented object point cloud into EE local frame & decompose into 3-5 tight spheres (1.1x)
+        self._held_obj_points_world = (
+            pose_6d.object_points_world.copy() if pose_6d.object_points_world is not None else None
+        )
+        self._held_payload_local_spheres = fit_payload_local_spheres(
+            self._held_obj_points_world,
+            st.ee_pos,
+            st.ee_rot,
+            fallback_extent_xyz=pose_6d.object_extent_xyz,
+            fallback_offset_local=self._held_obj_center_offset_local,
+        )
         return PhysicalExecutionResult(
             primitive="approach_and_grasp",
             event=PhysicalEvent.SUCCESS,
@@ -1200,7 +1423,8 @@ class UniversalSE3Primitives:
         *,
         upright_lock: bool = True,
         touchdown_force: float = 2.0,
-        obstacles: Sequence[ObstacleBox3D] = (),
+        obstacles: Sequence[Any] = (),
+        esdf: VoxelESDF3D | None = None,
         lift_height_m: float = 0.14,
         hover_clearance_m: float = 0.10,
         release_on_place: bool = True,
@@ -1216,14 +1440,32 @@ class UniversalSE3Primitives:
         total_steps = 0
         peak_f = 0.0
 
-        # Phase 1: Vertical lift + sensorless MIHC payload mass identification
+        # Phase 1: Obstacle-aware lift + sensorless MIHC payload mass ID + 1.5 cm ESDF escape vector
         tz = self._table_z
         lift_z = float(np.clip(max(st.ee_pos[2] + lift_height_m, target_pose_6d.position[2] + hover_clearance_m + 0.05), tz + 0.16, tz + 0.42))
-        lift_goal = np.array([st.ee_pos[0], st.ee_pos[1], lift_z], dtype=np.float64)
+        lift_obs, lift_esdf = _filter_lift_obstacles_and_esdf(
+            obstacles,
+            esdf,
+            st.ee_pos,
+            exclude_cluster_points=self._held_obj_points_world,
+            target_exclude_radius_m=0.020,
+        )
+        esc_xy = (
+            lift_esdf.sample_cylinder_escape_gradient(st.ee_pos, radius_m=0.12, height_m=0.12)
+            if lift_esdf is not None
+            else np.zeros(2, dtype=np.float64)
+        )
+        dz_lift = max(0.0, lift_z - float(st.ee_pos[2]))
+        lift_goal = np.array(
+            [st.ee_pos[0] + dz_lift * esc_xy[0], st.ee_pos[1] + dz_lift * esc_xy[1], lift_z],
+            dtype=np.float64,
+        )
         ev, st, est, pf, n_st = self._harmonic_transit(
             lift_goal,
             R_carry,
-            obstacles=(),
+            obstacles=lift_obs,
+            esdf=lift_esdf,
+            esdf_escape_lift=True,
             grip_half_m=grip_cmd,
             max_speed=0.16,
             pos_tol_m=0.015,
@@ -1271,6 +1513,8 @@ class UniversalSE3Primitives:
         if baseline_jaw_w > 0.0045 and st.finger_width_m < 0.0028:
             st, est = self._compliant_hold(steps=60, grip_half_m=0.04)
             self._held_grip_half_m = 0.04
+            self._held_payload_local_spheres = []
+            self._held_obj_points_world = None
             return PhysicalExecutionResult(
                 primitive="guarded_transport_and_place",
                 event=PhysicalEvent.EVENT_SLIP,
@@ -1323,7 +1567,8 @@ class UniversalSE3Primitives:
         ev, st, est, pf, n_st = self._harmonic_transit(
             hover_goal,
             R_carry,
-            obstacles=obstacles,
+            obstacles=lift_obs,
+            esdf=lift_esdf,
             grip_half_m=grip_cmd,
             max_speed=0.20,
             pos_tol_m=0.014,
@@ -1342,6 +1587,8 @@ class UniversalSE3Primitives:
         if ev != PhysicalEvent.SUCCESS:
             if ev == PhysicalEvent.EVENT_SLIP:
                 self._held_grip_half_m = 0.04
+                self._held_payload_local_spheres = []
+                self._held_obj_points_world = None
             return PhysicalExecutionResult(
                 primitive="guarded_transport_and_place",
                 event=ev,
@@ -1421,6 +1668,8 @@ class UniversalSE3Primitives:
             self._held_grip_half_m = 0.04
             self._estimated_payload_n = 0.0
             self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
+            self._held_payload_local_spheres = []
+            self._held_obj_points_world = None
             st, est = self._compliant_hold(steps=self._steps(120), grip_half_m=0.04, f_comp=np.zeros(3))
             total_steps += 128
             retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
@@ -1473,7 +1722,8 @@ class UniversalSE3Primitives:
         rate: float = 0.70,
         pour_axis: Sequence[float] | np.ndarray | None = None,
         hold_time_s: float = 1.00,
-        obstacles: Sequence[ObstacleBox3D] = (),
+        obstacles: Sequence[Any] = (),
+        esdf: VoxelESDF3D | None = None,
         return_upright: bool = True,
         spout_offset_local: Sequence[float] | np.ndarray | None = None,
     ) -> PhysicalExecutionResult:
@@ -1506,10 +1756,26 @@ class UniversalSE3Primitives:
         # Phase 1: Lift vertically & transit collision-free to high hover cleanly above target container
         tz = self._table_z
         hover_z = float(np.clip(max(float(pour_target[2]) + 0.085, tz + 0.21), tz + 0.21, tz + 0.40))
+        pour_obs, pour_esdf = _filter_lift_obstacles_and_esdf(
+            obstacles,
+            esdf,
+            st.ee_pos,
+            exclude_cluster_points=self._held_obj_points_world,
+            target_exclude_radius_m=0.020,
+        )
         if st.ee_pos[2] < tz + 0.18 and float(np.linalg.norm(pour_target[:2] - st.ee_pos[:2])) > 0.05:
             lift_pt = np.array([st.ee_pos[0], st.ee_pos[1], hover_z], dtype=np.float64)
             _, st, est, pf, n_st = self._harmonic_transit(
-                lift_pt, R_upright, obstacles=(), grip_half_m=grip_cmd, max_speed=0.16, pos_tol_m=0.016, max_steps=1400, kp_ori=65.0
+                lift_pt,
+                R_upright,
+                obstacles=pour_obs,
+                esdf=pour_esdf,
+                esdf_escape_lift=True,
+                grip_half_m=grip_cmd,
+                max_speed=0.16,
+                pos_tol_m=0.016,
+                max_steps=1400,
+                kp_ori=65.0,
             )
             total_steps += n_st
             peak_f = max(peak_f, pf)
@@ -1520,13 +1786,17 @@ class UniversalSE3Primitives:
             ev, st, est, pf, n_st = self._harmonic_transit(
                 hover_above,
                 R_upright,
-                obstacles=obstacles,
+                obstacles=pour_obs,
+                esdf=pour_esdf,
                 grip_half_m=grip_cmd,
                 max_speed=0.18,
                 pos_tol_m=0.018,
                 max_steps=2800,
                 f_comp=f_comp,
                 is_heavy=(self._estimated_payload_n > 3.0),
+                check_slip=bool(self._held_payload_local_spheres),
+                baseline_payload_n=self._estimated_payload_n,
+                baseline_jaw_w=float(st.finger_width_m),
                 kp_ori=65.0,
             )
             total_steps += n_st
@@ -1756,6 +2026,8 @@ class UniversalSE3Primitives:
         self._held_grip_half_m = 0.04
         self._estimated_payload_n = 0.0
         self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
+        self._held_payload_local_spheres = []
+        self._held_obj_points_world = None
         st, _ = self._compliant_hold(steps=self._steps(90), grip_half_m=0.04)
         # First lift vertically to avoid sweeping objects
         lift_pt = np.array([st.ee_pos[0], st.ee_pos[1], max(st.ee_pos[2] + 0.08, tz + home_lift_z)], dtype=np.float64)

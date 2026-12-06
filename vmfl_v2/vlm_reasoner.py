@@ -175,14 +175,21 @@ AVAILABLE PRIMITIVES:
              "affordance_type": "flat_surface",
              "params": {"drape_clearance_m": 0.075, "max_tension_n": 9.0}
 
-6. "release_and_clear":
+6. "move_blocker":
+   Grasp a clutter/blocking object inside "box_yxyx" and automatically relocate it to the
+   cleanest free workspace-edge pocket via onboard 2D ESDF distance-transform planning
+   (if already holding the blocker, set "box_yxyx": null to park it cleanly).
+   Required: "box_yxyx": [ymin, xmin, ymax, xmax] | null,
+             "affordance_type": "body_pinch"|"rim_grasp"|"top_grasp"
+
+7. "release_and_clear":
    Open gripper and retract arm to home posture so the camera has a clear view.
 
-7. "DONE":
+8. "DONE":
    The user's goal is VISUALLY verified as complete in the CURRENT image (never assume
    completion solely from a previous action message — inspect the current image!).
 
-8. "FAIL":
+9. "FAIL":
    The goal is physically impossible to complete safely.
 
 CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:

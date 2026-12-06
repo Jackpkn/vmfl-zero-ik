@@ -15,7 +15,9 @@ merges adjacent objects into a single broken cluster):
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
+import hashlib
+import os
 from typing import Callable, Protocol, Sequence
 
 import numpy as np
@@ -56,17 +58,158 @@ def _rgb_to_opponent_chrom_luma(rgb_u8: np.ndarray) -> tuple[np.ndarray, np.ndar
     return np.stack([c1, c2], axis=-1), luma
 
 
-class ExternalMaskSegmenter:
-    """Drop-in adapter wrapping external SAM 2 / FastSAM / EdgeSAM segmentation models."""
+class MobileSAMBoxSegmenter:
+    """Zero-training MobileSAM ONNX box-prompted instance segmenter (~37 MB, cached per frame)."""
+
+    _REPO_ID = "PulpCut/mobilesam-onnx"
+    _ENCODER_FILE = "mobilesam.encoder.onnx"
+    _DECODER_FILE = "mobilesam.decoder.quant.onnx"
 
     def __init__(
         self,
-        segment_fn: Callable[[np.ndarray, tuple[float, float, float, float]], np.ndarray],
+        *,
+        intra_threads: int = 4,
+        auto_download: bool = False,
+        cache_embeddings: int = 4,
+    ) -> None:
+        self._intra_threads = int(intra_threads)
+        self._auto_download = bool(auto_download)
+        self._cache_size = max(1, int(cache_embeddings))
+        self._emb_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._enc_sess: object | None = None
+        self._dec_sess: object | None = None
+        self._load_attempted: bool = False
+
+    def _ensure_loaded(self) -> bool:
+        if self._enc_sess is not None and self._dec_sess is not None:
+            return True
+        if self._load_attempted:
+            return False
+        self._load_attempted = True
+        try:
+            import onnxruntime as ort
+            from huggingface_hub import hf_hub_download
+
+            try:
+                enc_p = hf_hub_download(self._REPO_ID, self._ENCODER_FILE, local_files_only=True)
+                dec_p = hf_hub_download(self._REPO_ID, self._DECODER_FILE, local_files_only=True)
+            except Exception:
+                if not self._auto_download:
+                    return False
+                os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+                enc_p = hf_hub_download(self._REPO_ID, self._ENCODER_FILE)
+                dec_p = hf_hub_download(self._REPO_ID, self._DECODER_FILE)
+
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = self._intra_threads
+            self._enc_sess = ort.InferenceSession(enc_p, sess_options=so, providers=["CPUExecutionProvider"])
+            self._dec_sess = ort.InferenceSession(dec_p, sess_options=so, providers=["CPUExecutionProvider"])
+            return True
+        except Exception:
+            return False
+
+    @property
+    def is_available(self) -> bool:
+        """Whether MobileSAM ONNX weights and runtime loaded cleanly."""
+        return self._ensure_loaded()
+
+    def _encode_image(self, rgb_u8: np.ndarray) -> np.ndarray:
+        h, w, _ = rgb_u8.shape
+        key = f"{h}x{w}:" + hashlib.blake2b(np.ascontiguousarray(rgb_u8).tobytes(), digest_size=12).hexdigest()
+        emb = self._emb_cache.get(key)
+        if emb is not None:
+            self._emb_cache.move_to_end(key)
+            return emb
+        assert self._enc_sess is not None
+        emb = self._enc_sess.run(None, {"input_image": np.ascontiguousarray(rgb_u8, dtype=np.float32)})[0]  # type: ignore[attr-defined]
+        self._emb_cache[key] = emb
+        while len(self._emb_cache) > self._cache_size:
+            self._emb_cache.popitem(last=False)
+        return emb
+
+    def segment(
+        self,
+        rgb: np.ndarray,
+        box_yxyx: Sequence[float],
+        fg_mask_full: np.ndarray | None = None,
+        *,
+        coord_scale: float = 1000.0,
+    ) -> np.ndarray | None:
+        """Predict pixel mask inside ``box_yxyx`` (returns ``None`` if ONNX unavailable)."""
+        if not self._ensure_loaded():
+            return None
+        assert self._dec_sess is not None
+        h, w, _ = rgb.shape
+        ymin, xmin, ymax, xmax = [float(v) / float(coord_scale) for v in box_yxyx]
+        if ymin > ymax:
+            ymin, ymax = ymax, ymin
+        if xmin > xmax:
+            xmin, xmax = xmax, xmin
+
+        r0 = int(np.clip(np.floor(ymin * h), 0, h - 1))
+        r1 = int(np.clip(np.ceil(ymax * h), r0 + 1, h))
+        c0 = int(np.clip(np.floor(xmin * w), 0, w - 1))
+        c1 = int(np.clip(np.ceil(xmax * w), c0 + 1, w))
+
+        scale = 1024.0 / float(max(h, w))
+        pt_list = [[c0 * scale, r0 * scale], [c1 * scale, r1 * scale]]
+        lbl_list = [2.0, 3.0]
+
+        # Anchor dense foreground pixel near box center for tight uniform-color boxes
+        box_frac = float((r1 - r0) * (c1 - c0)) / float(max(1, h * w))
+        if fg_mask_full is not None and box_frac < 0.14:
+            sub_fg = fg_mask_full[r0:r1, c0:c1]
+            rr, cc = np.where(sub_fg)
+            if rr.size >= 4:
+                cy_loc = 0.5 * (r1 - r0 - 1)
+                cx_loc = 0.5 * (c1 - c0 - 1)
+                idx = int(np.argmin((rr - cy_loc) ** 2 + (cc - cx_loc) ** 2))
+                pt_list.append([(c0 + float(cc[idx])) * scale, (r0 + float(rr[idx])) * scale])
+                lbl_list.append(1.0)
+
+        emb = self._encode_image(rgb)
+        masks, _, _ = self._dec_sess.run(  # type: ignore[attr-defined]
+            None,
+            {
+                "image_embeddings": emb,
+                "point_coords": np.asarray([pt_list], dtype=np.float32),
+                "point_labels": np.asarray([lbl_list], dtype=np.float32),
+                "mask_input": np.zeros((1, 1, 256, 256), dtype=np.float32),
+                "has_mask_input": np.zeros((1,), dtype=np.float32),
+                "orig_im_size": np.array([float(h), float(w)], dtype=np.float32),
+            },
+        )
+        m = np.asarray(masks[0, 0] > 0.0, dtype=bool)
+        win = np.zeros((h, w), dtype=bool)
+        pad_r = min(4, h)
+        pad_c = min(4, w)
+        win[max(0, r0 - pad_r) : min(h, r1 + pad_r), max(0, c0 - pad_c) : min(w, c1 + pad_c)] = True
+        return m & win
+
+
+class ExternalMaskSegmenter:
+    """Zero-training SAM primary segmenter with automatic ``RGBDGeodesicSegmenter`` fallback.
+
+    Accepts an optional custom ``segment_fn(rgb, box_yxyx_norm) -> bool_mask``; when omitted,
+    uses bundled ``MobileSAMBoxSegmenter`` (box-prompted ONNX) and cleanly falls back to
+    ``RGBDGeodesicSegmenter`` if weights are absent or produce too few foreground pixels.
+    """
+
+    def __init__(
+        self,
+        segment_fn: Callable[[np.ndarray, tuple[float, float, float, float]], np.ndarray] | None = None,
         *,
         intersect_fg: bool = True,
+        min_mask_pixels: int = 8,
+        fallback_segmenter: BoxMaskSegmenter | None = None,
+        auto_download: bool = False,
     ) -> None:
         self._segment_fn = segment_fn
         self._intersect_fg = bool(intersect_fg)
+        self._min_mask_pixels = int(min_mask_pixels)
+        self._mobilesam = None if segment_fn is not None else MobileSAMBoxSegmenter(auto_download=auto_download)
+        self._fallback = fallback_segmenter or RGBDGeodesicSegmenter(min_mask_pixels=min_mask_pixels)
+        self.last_backend_used: str = "init"
 
     def segment(
         self,
@@ -81,12 +224,57 @@ class ExternalMaskSegmenter:
             ymin, ymax = ymax, ymin
         if xmin > xmax:
             xmin, xmax = xmax, xmin
-        raw_mask = np.asarray(self._segment_fn(rgbd.rgb, (ymin, xmin, ymax, xmax)), dtype=bool)
-        if raw_mask.shape != rgbd.rgb.shape[:2]:
-            raise ValueError(
-                f"External segmenter returned mask shape {raw_mask.shape}, expected {rgbd.rgb.shape[:2]}"
+
+        if self._segment_fn is not None:
+            raw_mask = np.asarray(self._segment_fn(rgbd.rgb, (ymin, xmin, ymax, xmax)), dtype=bool)
+            if raw_mask.shape != rgbd.rgb.shape[:2]:
+                raise ValueError(
+                    f"External segmenter returned mask shape {raw_mask.shape}, expected {rgbd.rgb.shape[:2]}"
+                )
+            self.last_backend_used = "external_fn"
+            out = (raw_mask & fg_mask_full) if self._intersect_fg else raw_mask
+            if int(np.sum(out)) >= self._min_mask_pixels:
+                return out
+
+        if self._mobilesam is not None:
+            sam_mask = self._mobilesam.segment(
+                rgbd.rgb,
+                (ymin, xmin, ymax, xmax),
+                fg_mask_full=fg_mask_full,
+                coord_scale=1000.0,
             )
-        return (raw_mask & fg_mask_full) if self._intersect_fg else raw_mask
+            if sam_mask is not None:
+                out = (sam_mask & fg_mask_full) if self._intersect_fg else sam_mask
+                if int(np.sum(out)) >= self._min_mask_pixels:
+                    # Cross-check against RGB-D geodesic core so RGB-only SAM never jumps onto
+                    # a peripheral neighbor or bleeds across distinct-color / height boundaries.
+                    m_geo = self._fallback.segment(rgbd, box_yxyx, fg_mask_full, coord_scale=coord_scale)
+                    n_geo = int(np.sum(m_geo))
+                    overlap = int(np.sum(out & m_geo))
+                    bleed_rejected = False
+                    if n_geo >= 16 and overlap < 0.25 * n_geo:
+                        bleed_rejected = True
+                    elif n_geo >= 24 and overlap >= 0.65 * n_geo:
+                        extra = out & (~m_geo)
+                        if int(np.sum(extra)) >= max(45, int(0.35 * n_geo)):
+                            delta_rgb = float(
+                                np.linalg.norm(
+                                    rgbd.rgb[extra].astype(np.float64).mean(axis=0)
+                                    - rgbd.rgb[m_geo].astype(np.float64).mean(axis=0)
+                                )
+                            )
+                            z_geo_p92 = float(np.percentile(rgbd.points_world[m_geo, 2], 92))
+                            z_ext_p92 = float(np.percentile(rgbd.points_world[extra, 2], 92))
+                            if delta_rgb > 62.0 or abs(z_ext_p92 - z_geo_p92) > 0.040:
+                                bleed_rejected = True
+                    if not bleed_rejected:
+                        self.last_backend_used = "mobilesam_onnx"
+                        return out
+                    self.last_backend_used = "rgbd_geodesic_fallback"
+                    return m_geo
+
+        self.last_backend_used = "rgbd_geodesic_fallback"
+        return self._fallback.segment(rgbd, box_yxyx, fg_mask_full, coord_scale=coord_scale)
 
 
 class RGBDGeodesicSegmenter:
