@@ -5,8 +5,11 @@ description = "Zero-training, zero-IK closed-loop robotic manipulation (vmfl_v2)
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "huggingface-hub>=2.6.0",
     "mujoco>=3.2,<4.0",
     "numpy>=1.26,<2.0",
+    "onnxruntime>=1.32.0",
+    "pillow>=13.0.0",
 ]
 
 [dependency-groups]
