@@ -26,7 +26,7 @@ import mujoco.viewer
 import numpy as np
 
 from sim2real.object_zoo import OBJECT_CATEGORIES, Sim2RealWorkcellEnv, ZooPlacement, build_scenario_spec
-from sim2real.run_benchmark import REGIME_PRESETS, run_episode
+from sim2real.run_benchmark import ALL_SCENARIOS, REGIME_PRESETS, run_episode
 
 
 class PassiveViewerSession:
@@ -187,9 +187,9 @@ def main() -> None:
         "--scenario",
         nargs="+",
         default=["mug_with_handle"],
-        help=f"Scenario(s) from {OBJECT_CATEGORIES} or 'all'",
+        help=f"Scenario(s) from {ALL_SCENARIOS} or 'all'",
     )
-    parser.add_argument("--regime", default="S0_Nominal", choices=list(REGIME_PRESETS))
+    parser.add_argument("--regime", default=None, choices=list(REGIME_PRESETS))
     parser.add_argument("--speed", type=float, default=1.0, help="Realtime playback factor (e.g. 0.5 slow-mo, 1.0 realtime)")
     parser.add_argument("--hold-s", type=float, default=2.0, help="Seconds to pause on final state after completion")
     parser.add_argument("--seed", type=int, default=42)
@@ -202,14 +202,15 @@ def main() -> None:
         launch_zoo_showcase()
         return
 
-    chosen = list(OBJECT_CATEGORIES) if "all" in args.scenario else args.scenario
+    chosen = list(ALL_SCENARIOS) if "all" in args.scenario else args.scenario
     for s in chosen:
-        if s not in OBJECT_CATEGORIES:
-            parser.error(f"Unknown scenario {s!r}; choose from {OBJECT_CATEGORIES} or 'all'")
+        if s not in ALL_SCENARIOS:
+            parser.error(f"Unknown scenario {s!r}; choose from {ALL_SCENARIOS} or 'all'")
+    regime = args.regime or ("S5_FullGauntlet" if chosen == ["gauntlet"] else "S0_Nominal")
     try:
         run_live_scenarios(
             chosen,
-            regime=args.regime,
+            regime=regime,
             speed=args.speed,
             seed=args.seed,
             vlm_mode=args.vlm,

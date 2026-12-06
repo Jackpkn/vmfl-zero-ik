@@ -101,7 +101,27 @@ REGIME_PRESETS: dict[str, tuple[SensorNoiseConfig, PhysicsMismatchConfig]] = {
             actuator_delay_ms=2,
         ),
     ),
+    "S5_FullGauntlet": (
+        SensorNoiseConfig(
+            depth_sigma_m=0.0020,
+            depth_z2_coeff=0.0012,
+            random_dropout_prob=0.04,
+            specular_dropout_prob=0.45,
+            edge_flyer_prob=0.12,
+            extrinsic_yaw_deg=-15.0,
+            extrinsic_pitch_deg=3.0,
+            stale_calibration=True,
+        ),
+        PhysicsMismatchConfig(
+            link_mass_scale_range=(0.85, 1.15),
+            joint_frictionloss_nm=0.45,
+            joint_damping_add=0.10,
+            actuator_delay_ms=2,
+        ),
+    ),
 }
+
+ALL_SCENARIOS: tuple[str, ...] = (*OBJECT_CATEGORIES, "gauntlet")
 
 
 def ensure_ffmpeg_on_path() -> None:
@@ -147,57 +167,92 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                 affordance_type="flat_surface",
                 box_yxyx=(400.0, 400.0, 600.0, 600.0),
             )
-        # If release_and_clear already ran after a jam, finish gracefully
-        if any(str(h.get("primitive")) == "release_and_clear" for h in history):
+
+        holding = False
+        object_placed = False
+        drawer_done = False
+        n_grasp_fails = 0
+        n_slip_retries = 0
+        n_drawer_attempts = 0
+        for h in history:
+            prim = str(h.get("executed_primitive") or h.get("primitive") or "")
+            ev = str(h.get("event", ""))
+            hold_after = bool(h.get("holding_after", False))
+            if prim == "approach_and_grasp":
+                if ev == "SUCCESS" and hold_after:
+                    holding = True
+                else:
+                    holding = False
+                    n_grasp_fails += 1
+                    if scenario == "gauntlet" and object_placed:
+                        n_drawer_attempts += 1
+            elif prim in ("guarded_transport_and_place", "deformable_route"):
+                if ev == "SUCCESS":
+                    holding = False
+                    object_placed = True
+                else:
+                    holding = False
+                    n_slip_retries += 1
+            elif prim == "constrained_slide":
+                holding = False
+                if ev == "SUCCESS":
+                    drawer_done = True
+            elif prim == "release_and_clear":
+                holding = False
+                drawer_done = True
+
+        if drawer_done and (scenario == "blocked_drawer" or (scenario == "gauntlet" and object_placed)):
             return VLMPlanDecision(reasoning="Recovered safely from blocked stop.", primitive="DONE")
 
-        # Count succeeded grasp/action stages rather than advancing blindly after a grasp miss
-        succeeded = [h for h in history if str(h.get("event", "")) == "SUCCESS"]
-        n_ok = len(succeeded)
-        n_grasp_attempts = sum(1 for h in history if str(h.get("primitive")) == "approach_and_grasp")
-        if n_ok == 0 and n_grasp_attempts >= 2:
-            return VLMPlanDecision(reasoning="Exhausted grasp retries after repeated miss/slip.", primitive="FAIL")
-
         if scenario == "tall_glass":
-            if n_ok == 0:
+            if object_placed:
+                return VLMPlanDecision(reasoning="Tall glass relocated cleanly.", primitive="DONE")
+            if n_grasp_fails + n_slip_retries >= 3:
+                return VLMPlanDecision(reasoning="Exhausted grasp retries after repeated miss/slip.", primitive="FAIL")
+            if not holding:
                 box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 40) & (r < 140) & (b > r + 60) & (g > r + 50), pad=35)
+                grip_f = min(90.0, 45.0 + 18.0 * n_slip_retries)
                 return VLMPlanDecision(
-                    reasoning="Grasp translucent glass wall cleanly.",
+                    reasoning="Grasp translucent glass wall cleanly (adapting force on slip retry).",
                     primitive="approach_and_grasp",
                     affordance_type="body_pinch",
                     box_yxyx=box or (360.0, 260.0, 520.0, 420.0),
-                    params={"max_grip_force": 45.0},
+                    params={"max_grip_force": grip_f},
                 )
-            if n_ok == 1:
-                return VLMPlanDecision(
-                    reasoning="Transport glass to opposite tabletop landing zone.",
-                    primitive="guarded_transport_and_place",
-                    affordance_type="flat_surface",
-                    box_yxyx=(400.0, 620.0, 500.0, 740.0),
-                )
-            return VLMPlanDecision(reasoning="Tall glass relocated cleanly.", primitive="DONE")
+            return VLMPlanDecision(
+                reasoning="Transport glass to opposite tabletop landing zone.",
+                primitive="guarded_transport_and_place",
+                affordance_type="flat_surface",
+                box_yxyx=(400.0, 620.0, 500.0, 740.0),
+            )
 
         if scenario == "mug_with_handle":
-            if n_ok == 0:
+            if object_placed:
+                return VLMPlanDecision(reasoning="Mug placed upright.", primitive="DONE")
+            if n_grasp_fails + n_slip_retries >= 3:
+                return VLMPlanDecision(reasoning="Exhausted mug grasp retries.", primitive="FAIL")
+            if not holding:
                 box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 150) & (r - b > 70) & (g < 140), pad=40)
                 return VLMPlanDecision(
                     reasoning="Grasp mug wall/rim avoiding protruding handle loop.",
                     primitive="approach_and_grasp",
                     affordance_type="rim_grasp",
                     box_yxyx=box or (360.0, 280.0, 520.0, 440.0),
-                    params={"max_grip_force": 45.0},
+                    params={"max_grip_force": min(85.0, 45.0 + 18.0 * n_slip_retries)},
                 )
-            if n_ok == 1:
-                return VLMPlanDecision(
-                    reasoning="Place ceramic mug cleanly onto drop zone.",
-                    primitive="guarded_transport_and_place",
-                    affordance_type="flat_surface",
-                    box_yxyx=(400.0, 620.0, 500.0, 740.0),
-                )
-            return VLMPlanDecision(reasoning="Mug placed upright.", primitive="DONE")
+            return VLMPlanDecision(
+                reasoning="Place ceramic mug cleanly onto drop zone.",
+                primitive="guarded_transport_and_place",
+                affordance_type="flat_surface",
+                box_yxyx=(400.0, 620.0, 500.0, 740.0),
+            )
 
         if scenario == "stackable_bowls":
-            if n_ok == 0:
+            if object_placed:
+                return VLMPlanDecision(reasoning="Primary bowl separated and moved.", primitive="DONE")
+            if n_grasp_fails + n_slip_retries >= 3:
+                return VLMPlanDecision(reasoning="Exhausted bowl grasp retries.", primitive="FAIL")
+            if not holding:
                 # Deliberately send ONE coarse 2D box enclosing BOTH touching yellow & blue bowls!
                 box = _find_color_bbox_2d(
                     rgb,
@@ -209,19 +264,21 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                     primitive="approach_and_grasp",
                     affordance_type="rim_grasp",
                     box_yxyx=box or (350.0, 320.0, 550.0, 540.0),
-                    params={"max_grip_force": 45.0},
+                    params={"max_grip_force": min(85.0, 45.0 + 18.0 * n_slip_retries)},
                 )
-            if n_ok == 1:
-                return VLMPlanDecision(
-                    reasoning="Lift isolated bowl cleanly to drop zone.",
-                    primitive="guarded_transport_and_place",
-                    affordance_type="flat_surface",
-                    box_yxyx=(400.0, 620.0, 500.0, 740.0),
-                )
-            return VLMPlanDecision(reasoning="Primary bowl separated and moved.", primitive="DONE")
+            return VLMPlanDecision(
+                reasoning="Lift isolated bowl cleanly to drop zone.",
+                primitive="guarded_transport_and_place",
+                affordance_type="flat_surface",
+                box_yxyx=(400.0, 620.0, 500.0, 740.0),
+            )
 
         if scenario == "heavy_vs_hollow_box":
-            if n_ok == 0:
+            if object_placed:
+                return VLMPlanDecision(reasoning="Cargo box delivered cleanly.", primitive="DONE")
+            if n_grasp_fails + n_slip_retries >= 3:
+                return VLMPlanDecision(reasoning="Exhausted box grasp retries.", primitive="FAIL")
+            if not holding:
                 box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 140) & (g > 100) & (g < 155) & (r - b > 55), pad=40)
                 return VLMPlanDecision(
                     reasoning="Pinch cargo box body symmetrically without knowing hidden mass.",
@@ -230,17 +287,17 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                     box_yxyx=box or (360.0, 300.0, 520.0, 460.0),
                     params={"max_grip_force": 85.0},
                 )
-            if n_ok == 1:
-                return VLMPlanDecision(
-                    reasoning="Carry cargo box and adapt load force closed-loop.",
-                    primitive="guarded_transport_and_place",
-                    affordance_type="flat_surface",
-                    box_yxyx=(400.0, 620.0, 500.0, 740.0),
-                )
-            return VLMPlanDecision(reasoning="Cargo box delivered cleanly.", primitive="DONE")
+            return VLMPlanDecision(
+                reasoning="Carry cargo box and adapt load force closed-loop.",
+                primitive="guarded_transport_and_place",
+                affordance_type="flat_surface",
+                box_yxyx=(400.0, 620.0, 500.0, 740.0),
+            )
 
         if scenario == "blocked_drawer":
-            if n_ok == 0:
+            if n_grasp_fails >= 3:
+                return VLMPlanDecision(reasoning="Exhausted handle grasp retries.", primitive="FAIL")
+            if not holding:
                 box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 180) & (g > 75) & (g < 160) & (b < 60), pad=35)
                 return VLMPlanDecision(
                     reasoning="Grasp protruding drawer handle bar.",
@@ -250,19 +307,21 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                     box_yxyx=box or (230.0, 600.0, 360.0, 740.0),
                     params={"max_grip_force": 65.0},
                 )
-            if n_ok == 1:
-                return VLMPlanDecision(
-                    reasoning="Pull drawer smoothly along -Y with force-jam guard active.",
-                    primitive="constrained_slide",
-                    affordance_type="handle_pull",
-                    box_yxyx=(230.0, 600.0, 360.0, 740.0),
-                    direction="-Y",
-                    params={"distance": 0.14, "max_force": 18.0, "pull_speed": 0.085},
-                )
-            return VLMPlanDecision(reasoning="Drawer slide complete.", primitive="DONE")
+            return VLMPlanDecision(
+                reasoning="Pull drawer smoothly along -Y with force-jam guard active.",
+                primitive="constrained_slide",
+                affordance_type="handle_pull",
+                box_yxyx=(230.0, 600.0, 360.0, 740.0),
+                direction="-Y",
+                params={"distance": 0.14, "max_force": 18.0, "pull_speed": 0.085},
+            )
 
         if scenario == "soft_cloth":
-            if n_ok == 0:
+            if object_placed:
+                return VLMPlanDecision(reasoning="Deformable cloth routed cleanly.", primitive="DONE")
+            if n_grasp_fails + n_slip_retries >= 3:
+                return VLMPlanDecision(reasoning="Exhausted cloth grasp retries.", primitive="FAIL")
+            if not holding:
                 box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 130) & (b > 120) & (g < 85), pad=40)
                 return VLMPlanDecision(
                     reasoning="Extract geodesic endpoint of compliant cloth strip.",
@@ -271,15 +330,55 @@ def _make_scenario_mock_planner(scenario: str) -> Callable[..., VLMPlanDecision]
                     box_yxyx=box or (360.0, 340.0, 520.0, 520.0),
                     params={"max_grip_force": 45.0},
                 )
-            if n_ok == 1:
+            return VLMPlanDecision(
+                reasoning="Route grasped cloth endpoint smoothly under tension guard.",
+                primitive="deformable_route",
+                affordance_type="flat_surface",
+                box_yxyx=(400.0, 610.0, 500.0, 720.0),
+                params={"drape_clearance_m": 0.075, "max_tension_n": 9.0, "release_on_place": True},
+            )
+
+        if scenario == "gauntlet":
+            if not object_placed:
+                if n_grasp_fails + n_slip_retries >= 3:
+                    return VLMPlanDecision(reasoning="Exhausted glass grasp retries in gauntlet.", primitive="FAIL")
+                if not holding:
+                    box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 40) & (r < 140) & (b > r + 60) & (g > r + 50), pad=35)
+                    return VLMPlanDecision(
+                        reasoning="Grasp fragile low-friction glass gently initially, increasing grip on slip retry.",
+                        primitive="approach_and_grasp",
+                        affordance_type="body_pinch",
+                        box_yxyx=box or (360.0, 260.0, 520.0, 420.0),
+                        params={"max_grip_force": min(90.0, 32.0 + 25.0 * n_slip_retries)},
+                    )
                 return VLMPlanDecision(
-                    reasoning="Route grasped cloth endpoint smoothly under tension guard.",
-                    primitive="deformable_route",
+                    reasoning="Transport glass cleanly to open tabletop zone clear of drawer path.",
+                    primitive="guarded_transport_and_place",
                     affordance_type="flat_surface",
-                    box_yxyx=(400.0, 610.0, 500.0, 720.0),
-                    params={"drape_clearance_m": 0.075, "max_tension_n": 9.0, "release_on_place": True},
+                    box_yxyx=(560.0, 380.0, 660.0, 480.0),
                 )
-            return VLMPlanDecision(reasoning="Deformable cloth routed cleanly.", primitive="DONE")
+            if drawer_done:
+                return VLMPlanDecision(reasoning="Gauntlet completed: glass placed and drawer jam recovered.", primitive="DONE")
+            if n_drawer_attempts >= 2:
+                return VLMPlanDecision(reasoning="Exhausted drawer handle retries in gauntlet.", primitive="FAIL")
+            if not holding:
+                box = _find_color_bbox_2d(rgb, lambda r, g, b: (r > 180) & (g > 75) & (g < 160) & (b < 60), pad=35)
+                return VLMPlanDecision(
+                    reasoning="Grasp orange drawer handle bar after relocating glass.",
+                    primitive="approach_and_grasp",
+                    affordance_type="handle_pull",
+                    direction="-Y",
+                    box_yxyx=box or (230.0, 600.0, 360.0, 740.0),
+                    params={"max_grip_force": 65.0},
+                )
+            return VLMPlanDecision(
+                reasoning="Pull drawer along -Y until open or blocked jam detected.",
+                primitive="constrained_slide",
+                affordance_type="handle_pull",
+                box_yxyx=(230.0, 600.0, 360.0, 740.0),
+                direction="-Y",
+                params={"distance": 0.14, "max_force": 21.0, "pull_speed": 0.085},
+            )
 
         return VLMPlanDecision(reasoning="Unknown scenario.", primitive="FAIL")
 
@@ -361,7 +460,28 @@ def _build_scenario_config(
             dist_list.append(TargetShiftDisturbance(body_name="cloth_spine_0", delta_xy=(0.04, 0.04), trigger_step=350))
         return placements, prompt, DisturbanceManager(dist_list), False, meta
 
-    raise ValueError(f"Unknown scenario {scenario!r}. Expected one of {OBJECT_CATEGORIES}")
+    if scenario == "gauntlet":
+        placements = [
+            ZooPlacement("tall_glass", prefix="glass_", pos=(0.46, -0.14, 0.0), params={"sliding_mu": 0.22, "mass_kg": 0.28}),
+            ZooPlacement(
+                "blocked_drawer",
+                prefix="drawer_",
+                pos=(0.35, 0.23, 0.0),
+                yaw_deg=0.0,
+                params={"blocked_fraction": 0.40, "rail_damping": 7.0, "rail_frictionloss": 3.2, "enable_stop_block": True},
+            ),
+        ]
+        prompt = (
+            "Relocate the slippery glass cleanly without tipping onto the open tabletop, "
+            "then pull the orange drawer handle open and stop safely if physically blocked."
+        )
+        # Apply a lateral impulse bump mid-carry once Turn 1 glass transport is underway
+        trigger_step = 10700 if regime in ("S2_CamDrift15", "S5_FullGauntlet") else 3200
+        if regime in ("S4_MidDisturbance", "S5_FullGauntlet"):
+            dist_list.append(ArmImpulsePush(trigger_step=trigger_step, duration_steps=70, body_name="hand", force_world_n=(0.0, 10.0, 0.0)))
+        return placements, prompt, DisturbanceManager(dist_list), False, meta
+
+    raise ValueError(f"Unknown scenario {scenario!r}. Expected one of {ALL_SCENARIOS}")
 
 
 def _evaluate_episode_outcome(
@@ -461,6 +581,38 @@ def _evaluate_episode_outcome(
         )
         return ok, reason, metrics
 
+    if scenario == "gauntlet":
+        glass_end = env.body_pos("glass_glass")
+        glass_0 = init_state["glass_pos"]
+        Rg = env.data.xmat[env.model.body("glass_glass").id].reshape(3, 3)
+        tilt_deg = float(np.rad2deg(np.arccos(np.clip(Rg[2, 2], -1.0, 1.0))))
+        disp_xy = float(np.linalg.norm(glass_end[:2] - glass_0[:2]))
+        slide_q = env.joint_qpos("drawer_slide")
+        saw_jam = "EVENT_JAM" in trace.interrupts_encountered
+        released = env.finger_width_m > 0.05
+        metrics.update(
+            {
+                "glass_disp_m": round(disp_xy, 3),
+                "glass_tilt_deg": round(tilt_deg, 1),
+                "drawer_slide_m": round(slide_q, 4),
+                "saw_jam_interrupt": saw_jam,
+            }
+        )
+        ok = (
+            disp_xy >= 0.08
+            and tilt_deg < 30.0
+            and slide_q >= 0.038
+            and saw_jam
+            and released
+            and trace.status == "DONE"
+        )
+        reason = (
+            "Gauntlet passed: calibrated drift, transported slippery glass, and safely recovered from drawer jam"
+            if ok
+            else f"Gauntlet failed (disp={disp_xy:.2f}m, tilt={tilt_deg:.1f}deg, slide={slide_q:.3f}m, jam={saw_jam}, status={trace.status})"
+        )
+        return ok, reason, metrics
+
     return False, f"No evaluator for {scenario}", metrics
 
 
@@ -520,13 +672,16 @@ def run_episode(
     elif scenario == "soft_cloth":
         init_state["c0_pos"] = env.body_pos("cloth_spine_0")
         init_state["c3_pos"] = env.body_pos("cloth_spine_3")
+    elif scenario == "gauntlet":
+        init_state["glass_pos"] = env.body_pos("glass_glass")
 
+    max_ep_turns = 10 if scenario == "gauntlet" else 8
     mp4_path: str | None = None
     t0 = time.perf_counter()
     if env_context_factory is not None:
         with env_context_factory(env, prompt, backend.name) as ctx_cb:
             on_turn = getattr(ctx_cb, "update_status", None)
-            trace = reasoner.run_task(prompt, max_turns=8, on_turn_status=on_turn)
+            trace = reasoner.run_task(prompt, max_turns=max_ep_turns, on_turn_status=on_turn)
     elif record_mp4:
         ensure_ffmpeg_on_path()
         out_p = Path(out_dir) / f"{scenario}_{regime}_seed{seed}.mp4"
@@ -538,10 +693,10 @@ def run_episode(
             step_stride=90,
             fps=20,
         ) as rec:
-            trace = reasoner.run_task(prompt, max_turns=8, on_turn_status=rec.update_status)
+            trace = reasoner.run_task(prompt, max_turns=max_ep_turns, on_turn_status=rec.update_status)
         mp4_path = str(out_p)
     else:
-        trace = reasoner.run_task(prompt, max_turns=8)
+        trace = reasoner.run_task(prompt, max_turns=max_ep_turns)
     wall_t = time.perf_counter() - t0
 
     passed, reason, metrics = _evaluate_episode_outcome(scenario, env, trace, init_state, meta)
@@ -619,7 +774,7 @@ def run_suite(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Headless M4 Sim-to-Real Multi-Object Benchmark Runner")
-    parser.add_argument("--scenarios", nargs="+", default=list(OBJECT_CATEGORIES), choices=list(OBJECT_CATEGORIES))
+    parser.add_argument("--scenarios", nargs="+", default=list(OBJECT_CATEGORIES), choices=list(ALL_SCENARIOS))
     parser.add_argument("--regimes", nargs="+", default=["S0_Nominal"], choices=list(REGIME_PRESETS))
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)

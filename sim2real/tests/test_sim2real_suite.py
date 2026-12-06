@@ -30,9 +30,20 @@ from sim2real.physics_mismatch import (
     ActuatorDelayBuffer,
     PhysicsMismatchConfig,
 )
-from sim2real.run_benchmark import run_episode, run_suite
+from sim2real.run_benchmark import (
+    _build_scenario_config,
+    _make_scenario_mock_planner,
+    run_episode,
+    run_suite,
+)
 from sim2real.sensor_noise import SensorNoiseConfig
+from vmfl_v2.closed_loop_agent import ClosedLoopPhysicalReasoner
+from vmfl_v2.hand_eye_cal import detect_extrinsic_drift
+from vmfl_v2.rgbd_affordance import RGBDAffordanceSynthesizer
+from vmfl_v2.se3_field_net import MIHCForceEstimate
 from vmfl_v2.sensor_boundary import RealRobotSensorBoundary
+from vmfl_v2.universal_primitives import UniversalSE3Primitives
+from vmfl_v2.vlm_reasoner import create_vlm_backend
 
 
 def test_programmatic_mj_spec_zoo_compiles_without_xml_files() -> None:
@@ -226,3 +237,129 @@ def test_view_live_passive_viewer_hook(monkeypatch) -> None:
     assert fake.sync_calls == 3  # initial sync + steps 2 & 4
     assert fake.closed
     assert env.step == orig_step
+
+
+def test_hand_eye_self_calibration_arbitrary_drift() -> None:
+    """Verify zero-assumption drift detection & self-calibration across -15 deg and +22 deg bumps."""
+    synth = RGBDAffordanceSynthesizer()
+
+    # Nominal camera should NOT falsely trigger drift
+    env_nom = Sim2RealWorkcellEnv([ZooPlacement("mug_with_handle", "mug_", (0.46, -0.12, 0.0))], seed=42)
+    b_nom = RealRobotSensorBoundary(env_nom, denoise_depth=True)
+    fr_nom = b_nom.capture_rgbd("overhead_cam", 240, 180)
+    st_nom = b_nom.get_proprioception()
+    pl_nom = synth.estimate_table_plane_ransac(fr_nom, st_nom)
+    assert not detect_extrinsic_drift(fr_nom, st_nom, pl_nom)
+
+    # Known -15 deg benchmark drift
+    c_15 = run_episode("mug_with_handle", "S2_CamDrift15", seed=42)
+    assert c_15.passed, f"S2_CamDrift15 failed: {c_15}"
+    assert "EVENT_UNEXPECTED_CONTACT" not in c_15.interrupts
+
+    # Arbitrary unseen +22 deg yaw + +3 deg pitch + 3D translation knock
+    placements, prompt, _, use_bowl, _ = _build_scenario_config("mug_with_handle", "S0_Nominal", 42)
+    arb_noise = SensorNoiseConfig(
+        extrinsic_yaw_deg=22.0,
+        extrinsic_pitch_deg=3.0,
+        extrinsic_xyz_offset_m=(0.04, -0.05, 0.02),
+        stale_calibration=True,
+    )
+    env_22 = Sim2RealWorkcellEnv(placements, sensor_noise=arb_noise, include_target_bowl=use_bowl, seed=42)
+    b_22 = RealRobotSensorBoundary(env_22, denoise_depth=True)
+    fr_22 = b_22.capture_rgbd("overhead_cam", 240, 180)
+    st_22 = b_22.get_proprioception()
+    pl_22 = synth.estimate_table_plane_ransac(fr_22, st_22)
+    assert detect_extrinsic_drift(fr_22, st_22, pl_22)
+
+    reasoner = ClosedLoopPhysicalReasoner(
+        b_22,
+        create_vlm_backend("mock", mock_fn=_make_scenario_mock_planner("mug_with_handle")),
+        img_width=240,
+        img_height=180,
+        aux_camera_name="front_cam",
+    )
+    pos0 = env_22.body_pos("mug_mug")
+    trace = reasoner.run_task(prompt, max_turns=6)
+    corr = reasoner._extrinsic_corr.get("overhead_cam")
+    assert corr is not None and corr.reproj_error_m < 0.015
+    assert trace.status == "DONE"
+    assert "EVENT_UNEXPECTED_CONTACT" not in trace.interrupts_encountered
+    assert float(np.linalg.norm(env_22.body_pos("mug_mug")[:2] - pos0[:2])) >= 0.08
+
+
+def test_active_preslip_clamp_and_regrasp_recovery() -> None:
+    """Verify incipient slip clamping + forced mid-carry slip EVENT_SLIP re-grasp state machine."""
+    env0 = Sim2RealWorkcellEnv([ZooPlacement("tall_glass", "glass_", (0.46, -0.14, 0.0))], seed=42)
+    b0 = RealRobotSensorBoundary(env0, denoise_depth=True)
+    prims = UniversalSE3Primitives(b0)
+    assert prims.sysid is not None
+
+    st0 = b0.get_proprioception()
+    # Incipient jaw creep (>= 1.2 mm from 40 mm baseline) must tighten grip cleanly without aborting
+    st_creep = type(st0)(
+        q=st0.q,
+        qdot=st0.qdot,
+        finger_width_m=0.037,
+        timestamp_s=st0.timestamp_s,
+        ee_pos=st0.ee_pos,
+        ee_rot=st0.ee_rot,
+        Jp=st0.Jp,
+        Jr=st0.Jr,
+        M=st0.M,
+        h_bias=st0.h_bias,
+        arm_link_spheres=st0.arm_link_spheres,
+        arm_link_jacobians=st0.arm_link_jacobians,
+    )
+    est_ok = MIHCForceEstimate(np.zeros(7), np.array([0.0, 0.0, -3.5]), np.zeros(3), np.zeros(7), True)
+    abort, new_grip, streak, pre_clamp = prims._evaluate_slip_and_modulate(
+        st_creep,
+        est_ok,
+        active_grip_half=0.025,
+        baseline_jaw_w=0.040,
+        baseline_payload_n=3.5,
+        slip_streak=0,
+    )
+    assert not abort and pre_clamp and new_grip < 0.025 and streak == 0
+
+    # Mock planner history transitions cleanly back to approach_and_grasp when EVENT_SLIP drops object
+    planner_fn = _make_scenario_mock_planner("tall_glass")
+    fake_rgb = np.zeros((180, 240, 3), dtype=np.uint8)
+    dec_retry = planner_fn(
+        2,
+        fake_rgb,
+        "prompt",
+        {"event": "EVENT_SLIP", "holding_after": False},
+        [
+            {"executed_primitive": "approach_and_grasp", "event": "SUCCESS", "holding_after": True},
+            {"executed_primitive": "guarded_transport_and_place", "event": "EVENT_SLIP", "holding_after": False},
+        ],
+    )
+    assert dec_retry.primitive == "approach_and_grasp"
+    assert float(dec_retry.params.get("max_grip_force", 0.0)) > 45.0
+
+    # Forced mid-episode impulse on live MuJoCo recovers cleanly to DONE (never empty-jaw transport)
+    placements, prompt, _, _, _ = _build_scenario_config("tall_glass", "S0_Nominal", 42)
+    dist = DisturbanceManager([ArmImpulsePush(trigger_step=2550, duration_steps=110, body_name="hand", force_world_n=(0.0, 28.0, 0.0))])
+    env_imp = Sim2RealWorkcellEnv(placements, disturbances=dist, seed=42)
+    b_imp = RealRobotSensorBoundary(env_imp, denoise_depth=True)
+    pos0 = env_imp.body_pos("glass_glass")
+    trace = ClosedLoopPhysicalReasoner(
+        b_imp,
+        create_vlm_backend("mock", mock_fn=planner_fn),
+        img_width=240,
+        img_height=180,
+        aux_camera_name="front_cam",
+    ).run_task(prompt, max_turns=8)
+    assert trace.status == "DONE"
+    assert float(np.linalg.norm(env_imp.body_pos("glass_glass")[:2] - pos0[:2])) >= 0.08
+
+
+def test_gauntlet_combined_stress_end_to_end() -> None:
+    """Verify full S5_FullGauntlet: -15 deg cam drift + RealSense noise + dynamics mismatch + push + slip + drawer jam."""
+    card = run_episode("gauntlet", "S5_FullGauntlet", seed=42)
+    assert card.passed, f"Gauntlet S5_FullGauntlet failed: {card}"
+    assert card.metrics["glass_disp_m"] >= 0.08
+    assert card.metrics["glass_tilt_deg"] < 30.0
+    assert card.metrics["drawer_slide_m"] >= 0.038
+    assert card.metrics["saw_jam_interrupt"] is True
+    assert "arm_impulse_push" in card.metrics.get("disturbance_events", [])
