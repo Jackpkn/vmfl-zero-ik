@@ -232,6 +232,22 @@ class LiberoSensorBoundary(RobotSensorBoundary):
                 rne_buf[arm_dof_adr].copy(),
             )
 
+        def _compute_arm_kinematics(q: np.ndarray):
+            dyn_data.qpos[:] = 0.0
+            dyn_data.qvel[:] = 0.0
+            dyn_data.qpos[arm_qpos_adr] = q
+            mujoco.mj_kinematics(m, dyn_data)
+            mujoco.mj_comPos(m, dyn_data)
+            mujoco.mj_jacSite(m, dyn_data, jacp_buf, jacr_buf, ee_site_id)
+            spheres = tuple((dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs)
+            return (
+                dyn_data.site_xpos[ee_site_id].copy(),
+                (dyn_data.site_xmat[ee_site_id].reshape(3, 3) @ _ROBOSUITE_SITE_TO_CANONICAL_EE).copy(),
+                jacp_buf[:, arm_dof_adr].copy(),
+                jacr_buf[:, arm_dof_adr].copy(),
+                spheres,
+            )
+
         def _get_proprio() -> ProprioceptiveState:
             q = d.qpos[arm_qpos_adr].copy().astype(np.float64)
             qdot = d.qvel[arm_dof_adr].copy().astype(np.float64)
@@ -323,6 +339,7 @@ class LiberoSensorBoundary(RobotSensorBoundary):
                 self._post_step_hook()
 
         self._fn_compute_arm_dyn = _compute_arm_dyn
+        self._fn_compute_arm_kin = _compute_arm_kinematics
         self._fn_get_proprio = _get_proprio
         self._fn_capture_rgbd = _capture_rgbd
         self._fn_step_torque = _step_torque
@@ -347,6 +364,9 @@ class LiberoSensorBoundary(RobotSensorBoundary):
 
     def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
         return self._fn_compute_arm_dyn(q, qdot)
+
+    def compute_arm_kinematics(self, q: np.ndarray):
+        return self._fn_compute_arm_kin(q)
 
     def capture_rgbd(
         self,

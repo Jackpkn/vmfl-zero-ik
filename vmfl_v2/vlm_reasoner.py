@@ -143,7 +143,7 @@ AVAILABLE PRIMITIVES:
 1. "approach_and_grasp":
    Approach an object collision-free and grasp it.
    Required: "box_yxyx": [ymin, xmin, ymax, xmax],
-             "affordance_type": one of ["body_pinch", "handle_pull", "rim_grasp", "top_grasp"]
+             "affordance_type": one of ["body_pinch", "handle_pull", "rim_grasp", "top_grasp", "deformable_end"]
    Optional: "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z" or [dx,dy,dz],
              "params": {"max_grip_force": 45.0}
 
@@ -168,14 +168,21 @@ AVAILABLE PRIMITIVES:
              "affordance_type": "flat_surface",
              "params": {"angle_rad": 2.0, "rate": 0.70}
 
-5. "release_and_clear":
+5. "deformable_route":
+   Move/drape a currently held flexible strand/edge endpoint safely onto a target zone
+   with low drape height and 1 kHz MIHC tension ceiling (use after grasping "deformable_end").
+   Required: "box_yxyx": [ymin, xmin, ymax, xmax] (destination target),
+             "affordance_type": "flat_surface",
+             "params": {"drape_clearance_m": 0.075, "max_tension_n": 9.0}
+
+6. "release_and_clear":
    Open gripper and retract arm to home posture so the camera has a clear view.
 
-6. "DONE":
+7. "DONE":
    The user's goal is VISUALLY verified as complete in the CURRENT image (never assume
    completion solely from a previous action message — inspect the current image!).
 
-7. "FAIL":
+8. "FAIL":
    The goal is physically impossible to complete safely.
 
 CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
@@ -215,9 +222,9 @@ EVENT_GRASP_MISS:
 Respond with STRICT JSON ONLY (no markdown fences, no extra prose outside JSON):
 {
   "reasoning": "<brief visual + physical explanation of current state and next step>",
-  "primitive": "<one of the 7 primitives above>",
+  "primitive": "<one of the 8 primitives above>",
   "box_yxyx": [ymin, xmin, ymax, xmax] or null,
-  "affordance_type": "body_pinch"|"handle_pull"|"rim_grasp"|"top_grasp"|"flat_surface"|null,
+  "affordance_type": "body_pinch"|"handle_pull"|"rim_grasp"|"top_grasp"|"flat_surface"|"deformable_end"|null,
   "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z"|[dx,dy,dz]|null,
   "params": {}
 }

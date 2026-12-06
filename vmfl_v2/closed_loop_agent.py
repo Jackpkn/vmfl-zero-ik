@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 
+from vmfl_v2.live_target_tracker import LiveRGBDTargetTracker
 from vmfl_v2.rgbd_affordance import (
     GraspPose6D,
     RGBDAffordanceSynthesizer,
@@ -78,6 +79,7 @@ class ClosedLoopPhysicalReasoner:
         aux_camera_name: str | None = "AUTO",
         img_width: int = 320,
         img_height: int = 240,
+        enable_live_tracking: bool = True,
     ) -> None:
         if not isinstance(boundary, RobotSensorBoundary):
             raise TypeError(
@@ -96,6 +98,7 @@ class ClosedLoopPhysicalReasoner:
             self.aux_camera_name = str(aux_camera_name) if aux_camera_name else None
         self.img_width = int(img_width)
         self.img_height = int(img_height)
+        self.enable_live_tracking = bool(enable_live_tracking)
 
     def run_task(
         self,
@@ -213,6 +216,19 @@ class ClosedLoopPhysicalReasoner:
                     table_plane,
                     exclude_centers=[pose_6d.position, proprio.ee_pos],
                 )
+                # Live ~10 Hz RGB-D tracking for moving grasp targets (excluding offset-pinned handles/rims)
+                goal_update_fn = None
+                if self.enable_live_tracking and aff in ("top_grasp", "body_pinch"):
+                    tracker = LiveRGBDTargetTracker.from_vlm_box(
+                        self.boundary,
+                        rgbd,
+                        decision.box_yxyx,
+                        pose_6d,
+                        table_plane,
+                        proprio,
+                    )
+                    goal_update_fn = tracker.update
+
                 # Always trust metric RGB-D PCA gripper_width_m (never let a 2D VLM guess shrink
                 # pre-grasp jaw opening below the measured 3D object span!).
                 exec_result = self.primitives.approach_and_grasp(
@@ -220,6 +236,7 @@ class ClosedLoopPhysicalReasoner:
                     width=None,
                     max_grip_force=float(decision.params.get("max_grip_force", 45.0)),
                     obstacles=obstacles,
+                    goal_update_fn=goal_update_fn,
                 )
 
             elif prim == "constrained_slide":
@@ -255,12 +272,25 @@ class ClosedLoopPhysicalReasoner:
                     table_plane,
                     exclude_centers=[pose_6d.position, proprio.ee_pos],
                 )
+                place_tracker_fn = None
+                if self.enable_live_tracking:
+                    place_tracker = LiveRGBDTargetTracker.from_vlm_box(
+                        self.boundary,
+                        rgbd,
+                        decision.box_yxyx,
+                        pose_6d,
+                        table_plane,
+                        proprio,
+                    )
+                    place_tracker_fn = place_tracker.update
+
                 exec_result = self.primitives.guarded_transport_and_place(
                     pose_6d,
                     upright_lock=bool(decision.params.get("upright_lock", True)),
                     touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
                     obstacles=obstacles,
                     release_on_place=bool(decision.params.get("release_on_place", True)),
+                    goal_update_fn=place_tracker_fn,
                 )
 
             elif prim == "pivot_and_pour":
@@ -290,6 +320,34 @@ class ClosedLoopPhysicalReasoner:
                     rate=float(decision.params.get("rate", 0.70)),
                     pour_axis=pour_axis,
                     obstacles=obstacles,
+                )
+
+            elif prim == "deformable_route":
+                from vmfl_v2.deformable_skills import tension_guarded_deformable_route
+
+                if decision.box_yxyx is None:
+                    raise ValueError("deformable_route requires a target destination `box_yxyx`.")
+                pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                    rgbd,
+                    decision.box_yxyx,
+                    affordance_type=decision.affordance_type or "flat_surface",
+                    proprio=proprio,
+                    table_plane=table_plane,
+                    direction_hint=decision.direction,
+                )
+                obstacles = self.synthesizer.extract_scene_obstacles(
+                    rgbd,
+                    proprio,
+                    table_plane,
+                    exclude_centers=[pose_6d.position, proprio.ee_pos],
+                )
+                exec_result = tension_guarded_deformable_route(
+                    self.primitives,
+                    pose_6d.position,
+                    obstacles=obstacles,
+                    drape_clearance_m=float(decision.params.get("drape_clearance_m", 0.075)),
+                    max_tension_n=float(decision.params.get("max_tension_n", 9.0)),
+                    release_on_place=bool(decision.params.get("release_on_place", True)),
                 )
 
             else:

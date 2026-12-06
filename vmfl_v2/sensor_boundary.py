@@ -124,6 +124,11 @@ class RobotSensorBoundary:
     def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
         raise NotImplementedError
 
+    def compute_arm_kinematics(self, q: np.ndarray):
+        """Pure robot-URDF FK returning ``(ee_pos, ee_rot, Jp, Jr, link_spheres)``."""
+        ee_pos, ee_rot, Jp, Jr, _, _ = self.compute_nominal_arm_dynamics(q, np.zeros_like(q))
+        return ee_pos, ee_rot, Jp, Jr, ()
+
     def capture_rgbd(
         self,
         camera_name: str = "overhead_cam",
@@ -189,6 +194,23 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
         def _compute_arm_dyn(q: np.ndarray, qdot: np.ndarray):
             return env.compute_arm_dynamics(q, qdot)
 
+        def _compute_arm_kinematics(q: np.ndarray):
+            env.dyn_data.qpos[:] = env.data.qpos
+            env.dyn_data.qvel[:] = 0.0
+            env.dyn_data.qpos[env.arm_qpos_adr] = q
+            mujoco.mj_kinematics(env.model, env.dyn_data)
+            mujoco.mj_comPos(env.model, env.dyn_data)
+            mujoco.mj_jacSite(env.model, env.dyn_data, env._jacp_buf, env._jacr_buf, env.ee_site_id)
+            idx = env.arm_dof_adr
+            spheres = tuple((env.dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs)
+            return (
+                env.dyn_data.site_xpos[env.ee_site_id].copy(),
+                env.dyn_data.site_xmat[env.ee_site_id].reshape(3, 3).copy(),
+                env._jacp_buf[:, idx].copy(),
+                env._jacr_buf[:, idx].copy(),
+                spheres,
+            )
+
         def _get_proprio() -> ProprioceptiveState:
             q = env.q
             qdot = env.qdot
@@ -248,6 +270,7 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
 
         self._fn_reset: Callable = _reset
         self._fn_compute_arm_dyn: Callable = _compute_arm_dyn
+        self._fn_compute_arm_kin: Callable = _compute_arm_kinematics
         self._fn_get_proprio: Callable[[], ProprioceptiveState] = _get_proprio
         self._fn_capture_rgbd: Callable[[str, int, int], SanitizedRGBDFrame] = _capture_rgbd
         self._fn_step_torque: Callable[[np.ndarray, float], None] = _step_torque
@@ -275,6 +298,10 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
     def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
         """Pure robot-URDF dynamics callback for the sensorless MIHC observer."""
         return self._fn_compute_arm_dyn(q, qdot)
+
+    def compute_arm_kinematics(self, q: np.ndarray):
+        """Fast robot-URDF FK + EE Jacobian + all link spheres (zero scene state!)."""
+        return self._fn_compute_arm_kin(q)
 
     def capture_rgbd(
         self,

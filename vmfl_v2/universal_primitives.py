@@ -43,6 +43,7 @@ from vmfl_v2.se3_field_net import (
 )
 from vmfl_v2.sensor_boundary import ProprioceptiveState, RobotSensorBoundary
 from vmfl_v2.whole_arm_avoidance import compute_whole_arm_repulsive_torque
+from vmfl_v2.whole_arm_planner import WholeArmRRTPlanner, predict_pde_whole_arm_clear
 
 _DEFAULT_WEIGHTS = Path(__file__).resolve().parent / "kaggle_outputs" / "se3_voxel_weights_v2.npz"
 
@@ -135,6 +136,7 @@ class UniversalSE3Primitives:
         )
         self.sysid = OnlineWFSysID() if enable_sysid else None
         self.broyden = broyden_pullback or OnlineBroydenVisualPullback(action_dim=2)
+        self.whole_arm_planner = WholeArmRRTPlanner(boundary)
 
         self._held_grip_half_m: float = 0.04
         self._estimated_payload_n: float = 0.0
@@ -228,6 +230,106 @@ class UniversalSE3Primitives:
         st = self.boundary.get_proprioception()
         return self._compliant_hold(steps=5)
 
+    def _execute_joint_waypoints_torque(
+        self,
+        waypoints_q: Sequence[np.ndarray],
+        goal_pos: np.ndarray,
+        R_des: np.ndarray,
+        *,
+        grip_half_m: float = 0.04,
+        f_comp: np.ndarray | None = None,
+        unexpected_contact_n: float = 12.0,
+        check_slip: bool = False,
+        baseline_payload_n: float = 0.0,
+        baseline_jaw_w: float = 0.0,
+        kp_ori: float = 52.0,
+    ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
+        """Follow collision-free whole-arm joint waypoints via computed-torque + MIHC guards."""
+        st = self.boundary.get_proprioception()
+        est = MIHCForceEstimate(np.zeros(7), np.zeros(3), np.zeros(3), st.qdot.copy(), self._observer_initialized)
+        f_base = -np.asarray(f_comp, dtype=np.float64) if f_comp is not None else np.zeros(3, dtype=np.float64)
+        kq = np.array([105.0, 105.0, 105.0, 105.0, 80.0, 80.0, 65.0], dtype=np.float64)
+        kd = np.array([20.0, 20.0, 20.0, 20.0, 13.0, 13.0, 10.0], dtype=np.float64)
+        peak_f = 0.0
+        total_steps = 0
+        contact_streak = 0
+        slip_streak = 0
+
+        for idx in range(1, len(waypoints_q)):
+            q_a = st.q.copy()
+            q_b = np.asarray(waypoints_q[idx], dtype=np.float64)
+            dq_max = float(np.max(np.abs(q_b - q_a)))
+            t_seg = max(0.28, dq_max / 0.85)
+            n_seg = max(40, int(round(t_seg / self.dt)))
+
+            for s in range(n_seg):
+                phase = math.pi * (s + 1) / float(n_seg)
+                alpha = 0.5 * (1.0 - math.cos(phase))
+                dalpha = 0.5 * math.sin(phase) * math.pi / (n_seg * self.dt)
+                q_ref = (1.0 - alpha) * q_a + alpha * q_b
+                qd_ref = dalpha * (q_b - q_a)
+
+                tau = st.h_bias + st.M @ (kq * (q_ref - st.q) + kd * (qd_ref - st.qdot))
+                if f_comp is not None:
+                    tau = tau + st.Jp.T @ f_comp
+                st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
+                total_steps += 1
+
+                if est.ready and total_steps >= 60:
+                    f_res = est.ee_force_sustained - f_base
+                    f_mag = float(np.linalg.norm(f_res))
+                    peak_f = max(peak_f, f_mag)
+                    if f_mag > unexpected_contact_n:
+                        contact_streak += 1
+                        if contact_streak >= 28:
+                            st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp)
+                            return PhysicalEvent.EVENT_UNEXPECTED_CONTACT, st, est, peak_f, total_steps
+                    else:
+                        contact_streak = max(0, contact_streak - 1)
+
+                    if check_slip:
+                        jaw_dropped = (baseline_jaw_w > 0.0045) and (st.finger_width_m < 0.0028)
+                        cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
+                        load_dropped = (baseline_payload_n > 1.5) and (cur_load_n < 0.30 * baseline_payload_n)
+                        if jaw_dropped or load_dropped:
+                            slip_streak += 1
+                            if slip_streak >= 35:
+                                st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m)
+                                return PhysicalEvent.EVENT_SLIP, st, est, peak_f, total_steps
+                        else:
+                            slip_streak = max(0, slip_streak - 1)
+
+        # Final short Cartesian pose settle (no obstacles passed so goal-pocket isn't repelled)
+        K_settle = np.diag([95.0, 95.0, 105.0])
+        err_int = np.zeros(3, dtype=np.float64)
+        for _ in range(self._steps(450)):
+            err = goal_pos - st.ee_pos
+            dist = float(np.linalg.norm(err))
+            ori_err = float(np.linalg.norm(so3_log_error(R_des, st.ee_rot)))
+            if dist < 0.012 and ori_err < 0.14 and float(np.linalg.norm(st.Jp @ st.qdot)) < 0.04:
+                return PhysicalEvent.SUCCESS, st, est, peak_f, total_steps
+            v_des = min(0.14, max(0.025, 3.0 * dist)) * (err / max(dist, 1e-9))
+            err_int = np.clip(err_int + err * self.dt, -0.05, 0.05)
+            pos_corr = np.clip(160.0 * err + 150.0 * err_int, -20.0, 20.0)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_settle,
+                R_des=R_des,
+                f_comp=f_comp,
+                pos_corr=pos_corr,
+                kp_ori_override=kp_ori,
+            )
+            st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
+            total_steps += 1
+        return PhysicalEvent.SUCCESS, st, est, peak_f, total_steps
+
     def _harmonic_transit(
         self,
         goal_pos: np.ndarray,
@@ -245,9 +347,12 @@ class UniversalSE3Primitives:
         baseline_payload_n: float = 0.0,
         baseline_jaw_w: float = 0.0,
         kp_ori: float = 52.0,
+        goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
+        track_interval_steps: int = 100,
+        allow_whole_arm_escape: bool = True,
     ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
-        """Collision-free 3D Harmonic PDE transit with 1 kHz MIHC contact & slip guards."""
-        goal = np.asarray(goal_pos, dtype=np.float64)
+        """Collision-free 3D Harmonic PDE transit with tight-clutter RRT escape & live target tracking."""
+        goal = np.asarray(goal_pos, dtype=np.float64).copy()
         # Clip PDE goal safely into grid domain while keeping exact final goal for convergence
         pde_goal = np.array(
             [
@@ -260,6 +365,43 @@ class UniversalSE3Primitives:
         _, K_grid, _, u_grid = self.field_net.predict_fields(pde_goal, obstacles, is_heavy=is_heavy)
 
         st = self.boundary.get_proprioception()
+
+        # Whole-arm tight-clutter check (predicts elbow/forearm collisions or shelf traps BEFORE moving)
+        if allow_whole_arm_escape and obstacles:
+            pde_ok, _ = predict_pde_whole_arm_clear(
+                st.q,
+                goal,
+                R_des,
+                self.pde,
+                u_grid,
+                obstacles,
+                self.boundary,
+                table_z=self._table_z,
+            )
+            if not pde_ok:
+                ee_rad = 0.048 if check_slip else 0.024
+                rrt_plan = self.whole_arm_planner.plan_to_pose(
+                    st.q,
+                    goal,
+                    R_des,
+                    obstacles,
+                    ee_radius_m=ee_rad,
+                    table_z=self._table_z,
+                )
+                if rrt_plan.success and len(rrt_plan.waypoints_q) >= 2:
+                    return self._execute_joint_waypoints_torque(
+                        rrt_plan.waypoints_q,
+                        goal,
+                        R_des,
+                        grip_half_m=grip_half_m,
+                        f_comp=f_comp,
+                        unexpected_contact_n=unexpected_contact_n,
+                        check_slip=check_slip,
+                        baseline_payload_n=baseline_payload_n,
+                        baseline_jaw_w=baseline_jaw_w,
+                        kp_ori=kp_ori,
+                    )
+
         R_start = st.ee_rot.copy()
         e_R_total = so3_log_error(R_des, R_start)
         theta_total = float(np.linalg.norm(e_R_total))
@@ -274,8 +416,28 @@ class UniversalSE3Primitives:
         f_base = np.zeros(3, dtype=np.float64)
         if f_comp is not None:
             f_base = -np.asarray(f_comp, dtype=np.float64)
+        track_every = max(25, self._steps(track_interval_steps))
 
         for step in range(int(max_steps)):
+            if goal_update_fn is not None and step > 0 and (step % track_every == 0):
+                upd_goal = goal_update_fn(st)
+                if upd_goal is not None:
+                    upd_arr = np.asarray(upd_goal, dtype=np.float64).reshape(3)
+                    delta_g = float(np.linalg.norm(upd_arr[:2] - goal[:2]))
+                    min_upd = 0.035 if float(np.linalg.norm(goal - st.ee_pos)) < 0.045 else 0.020
+                    if delta_g >= min_upd:
+                        goal = upd_arr.copy()
+                        err_int *= 0.25
+                        pde_goal = np.array(
+                            [
+                                float(np.clip(goal[0], self.pde.xs[0], self.pde.xs[-1])),
+                                float(np.clip(goal[1], self.pde.ys[0], self.pde.ys[-1])),
+                                float(np.clip(goal[2], self.pde.zs[0], self.pde.zs[-1])),
+                            ],
+                            dtype=np.float64,
+                        )
+                        _, K_grid, _, u_grid = self.field_net.predict_fields(pde_goal, obstacles, is_heavy=is_heavy)
+
             err = goal - st.ee_pos
             dist = float(np.linalg.norm(err))
             # Smooth geodesic SO(3) orientation interpolation R_start -> R_des
@@ -347,6 +509,26 @@ class UniversalSE3Primitives:
                     contact_streak += 1
                     if contact_streak >= 25:
                         st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp)
+                        # Attempt automatic C-space RRT-Connect escape around tight unexpected contact!
+                        if allow_whole_arm_escape and obstacles:
+                            ee_rad = 0.048 if check_slip else 0.024
+                            esc_plan = self.whole_arm_planner.plan_to_pose(
+                                st.q, goal, R_des, obstacles, ee_radius_m=ee_rad, table_z=self._table_z
+                            )
+                            if esc_plan.success and len(esc_plan.waypoints_q) >= 2:
+                                ev_e, st, est, pf_e, steps_e = self._execute_joint_waypoints_torque(
+                                    esc_plan.waypoints_q,
+                                    goal,
+                                    R_des,
+                                    grip_half_m=grip_half_m,
+                                    f_comp=f_comp,
+                                    unexpected_contact_n=unexpected_contact_n,
+                                    check_slip=check_slip,
+                                    baseline_payload_n=baseline_payload_n,
+                                    baseline_jaw_w=baseline_jaw_w,
+                                    kp_ori=kp_ori,
+                                )
+                                return ev_e, st, est, max(peak_f, pf_e), step + 1 + steps_e
                         return PhysicalEvent.EVENT_UNEXPECTED_CONTACT, st, est, peak_f, step + 1
                 else:
                     contact_streak = max(0, contact_streak - 1)
@@ -380,6 +562,7 @@ class UniversalSE3Primitives:
         approach_offset_m: float = 0.11,
         touchdown_force: float = 4.5,
         unexpected_contact_n: float = 18.0,
+        goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
     ) -> PhysicalExecutionResult:
         """Universal Primitive 1: 3D Harmonic PDE approach + guarded descent + MIHC grasp check."""
         st, est = self._ensure_observer_warm()
@@ -389,13 +572,26 @@ class UniversalSE3Primitives:
         R_des = pose_6d.rotation.copy()
         approach_dir = pose_6d.approach_vector / max(float(np.linalg.norm(pose_6d.approach_vector)), 1e-9)
         tz = self._table_z
-        pre_grasp = pose_6d.position - approach_offset_m * approach_dir
-        # Only enforce high overhead clearance when approaching from above (vertical approach);
-        # horizontal frontal cabinet approaches keep their true frontal pre-grasp elevation!
-        if approach_dir[2] < -0.75:
-            pre_grasp[2] = float(np.clip(pre_grasp[2], tz + 0.12, tz + 0.42))
-        else:
-            pre_grasp[2] = float(np.clip(pre_grasp[2], tz + 0.05, tz + 0.42))
+        live_grasp_pos = pose_6d.position.copy()
+
+        def _pregrasp_from_pos(gpos: np.ndarray) -> np.ndarray:
+            pg = gpos - approach_offset_m * approach_dir
+            if approach_dir[2] < -0.75:
+                pg[2] = float(np.clip(pg[2], tz + 0.12, tz + 0.42))
+            else:
+                pg[2] = float(np.clip(pg[2], tz + 0.05, tz + 0.42))
+            return pg
+
+        pre_grasp = _pregrasp_from_pos(live_grasp_pos)
+        pre_grasp_update_fn = None
+        if goal_update_fn is not None:
+            def _update_pre_grasp(st_cur: ProprioceptiveState) -> np.ndarray | None:
+                upd = goal_update_fn(st_cur)
+                if upd is None:
+                    return None
+                live_grasp_pos[:] = np.asarray(upd, dtype=np.float64).reshape(3)
+                return _pregrasp_from_pos(live_grasp_pos)
+            pre_grasp_update_fn = _update_pre_grasp
 
         total_steps = 0
         peak_f = 0.0
@@ -438,7 +634,7 @@ class UniversalSE3Primitives:
                     steps_taken=total_steps,
                 )
 
-        # Phase 1: 3D Harmonic PDE transit to pre-grasp hover pose
+        # Phase 1: 3D Harmonic PDE transit to pre-grasp hover pose (with optional live target tracking)
         ev, st, est, pf, n_st = self._harmonic_transit(
             pre_grasp,
             R_des,
@@ -448,6 +644,7 @@ class UniversalSE3Primitives:
             pos_tol_m=0.016,
             max_steps=3400,
             unexpected_contact_n=unexpected_contact_n,
+            goal_update_fn=pre_grasp_update_fn,
         )
         total_steps += n_st
         peak_f = max(peak_f, pf)
@@ -475,7 +672,12 @@ class UniversalSE3Primitives:
         touchdown_triggered = False
         desc_err_int = np.zeros(3, dtype=np.float64)
         for step in range(self._steps(1800)):
-            err = pose_6d.position - st.ee_pos
+            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(60)) == 0):
+                if float(st.ee_pos[2] - live_grasp_pos[2]) > 0.045:
+                    upd = goal_update_fn(st)
+                    if upd is not None:
+                        live_grasp_pos[:] = np.asarray(upd, dtype=np.float64).reshape(3)
+            err = live_grasp_pos - st.ee_pos
             dist = float(np.linalg.norm(err))
             if dist < 0.005:
                 break
@@ -942,6 +1144,7 @@ class UniversalSE3Primitives:
         hover_clearance_m: float = 0.10,
         release_on_place: bool = True,
         unexpected_contact_n: float = 12.0,
+        goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
     ) -> PhysicalExecutionResult:
         """Universal Primitive 3: Upright lift + MIHC payload ID + PDE transit + 2 N touchdown release."""
         st, est = self._ensure_observer_warm()
@@ -1023,15 +1226,30 @@ class UniversalSE3Primitives:
         # For off-center grasps (e.g. wide-bowl radial rim grasp), shift EE target by -R_carry @ r_center_local
         # so the HELD OBJECT'S GEOMETRIC CENTER lands dead-center on target_pose_6d.position!
         obj_center_shift_w = R_carry @ self._held_obj_center_offset_local
-        ee_place_xy = target_pose_6d.position[:2] - obj_center_shift_w[:2]
-        hover_goal = np.array(
-            [
-                float(ee_place_xy[0]),
-                float(ee_place_xy[1]),
-                float(np.clip(max(target_pose_6d.position[2] + hover_clearance_m, tz + 0.16), tz + 0.16, tz + 0.42)),
-            ],
-            dtype=np.float64,
-        )
+        live_place_target = target_pose_6d.position.copy()
+
+        def _hover_from_target(t_pos: np.ndarray) -> np.ndarray:
+            ee_xy = t_pos[:2] - obj_center_shift_w[:2]
+            return np.array(
+                [
+                    float(ee_xy[0]),
+                    float(ee_xy[1]),
+                    float(np.clip(max(t_pos[2] + hover_clearance_m, tz + 0.16), tz + 0.16, tz + 0.42)),
+                ],
+                dtype=np.float64,
+            )
+
+        hover_goal = _hover_from_target(live_place_target)
+        hover_update_fn = None
+        if goal_update_fn is not None:
+            def _update_hover(st_cur: ProprioceptiveState) -> np.ndarray | None:
+                upd = goal_update_fn(st_cur)
+                if upd is None:
+                    return None
+                live_place_target[:] = np.asarray(upd, dtype=np.float64).reshape(3)
+                return _hover_from_target(live_place_target)
+            hover_update_fn = _update_hover
+
         ev, st, est, pf, n_st = self._harmonic_transit(
             hover_goal,
             R_carry,
@@ -1047,6 +1265,7 @@ class UniversalSE3Primitives:
             baseline_payload_n=payload_n,
             baseline_jaw_w=baseline_jaw_w,
             kp_ori=64.0 if upright_lock else 46.0,
+            goal_update_fn=hover_update_fn,
         )
         total_steps += n_st
         peak_f = max(peak_f, pf)
@@ -1068,13 +1287,26 @@ class UniversalSE3Primitives:
                 steps_taken=total_steps,
             )
 
-        # Phase 3: Guarded slow descent with MIHC 2 N touch-down detection & +8 ms release
+        # Phase 3: Guarded slow descent with live visual tracking & MIHC 2 N touch-down release
+        if goal_update_fn is not None:
+            upd_desc = goal_update_fn(st)
+            if upd_desc is not None:
+                live_place_target[:] = np.asarray(upd_desc, dtype=np.float64).reshape(3)
+        ee_place_xy = live_place_target[:2] - obj_center_shift_w[:2]
         K_place = np.diag([85.0, 85.0, 75.0])
-        desc_goal = np.array([float(ee_place_xy[0]), float(ee_place_xy[1]), float(target_pose_6d.position[2])], dtype=np.float64)
+        desc_goal = np.array([float(ee_place_xy[0]), float(ee_place_xy[1]), float(live_place_target[2])], dtype=np.float64)
         desc_goal[2] = max(tz + 0.018, float(desc_goal[2]))
         touchdown_detected = False
         touchdown_n = 0.0
         for step in range(2000):
+            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(65)) == 0):
+                if float(st.ee_pos[2] - desc_goal[2]) > 0.045:
+                    upd_desc = goal_update_fn(st)
+                    if upd_desc is not None:
+                        live_place_target[:] = np.asarray(upd_desc, dtype=np.float64).reshape(3)
+                        new_xy = live_place_target[:2] - obj_center_shift_w[:2]
+                        desc_goal[0] = float(new_xy[0])
+                        desc_goal[1] = float(new_xy[1])
             err = desc_goal - st.ee_pos
             if err[2] > -0.004 and float(np.linalg.norm(err[:2])) < 0.015:
                 break
