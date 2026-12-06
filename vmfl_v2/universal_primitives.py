@@ -42,6 +42,7 @@ from vmfl_v2.se3_field_net import (
     so3_log_error,
 )
 from vmfl_v2.sensor_boundary import ProprioceptiveState, RobotSensorBoundary
+from vmfl_v2.whole_arm_avoidance import compute_whole_arm_repulsive_torque
 
 _DEFAULT_WEIGHTS = Path(__file__).resolve().parent / "kaggle_outputs" / "se3_voxel_weights_v2.npz"
 
@@ -311,6 +312,11 @@ class UniversalSE3Primitives:
             else:
                 err_int *= 0.96
                 pos_corr = None
+            tau_whole_arm = (
+                compute_whole_arm_repulsive_torque(st.arm_link_jacobians, obstacles)
+                if (obstacles and st.arm_link_jacobians)
+                else None
+            )
             tau = self.controller.compute_torque(
                 q=st.q,
                 qdot=st.qdot,
@@ -325,6 +331,7 @@ class UniversalSE3Primitives:
                 f_comp=f_comp,
                 pos_corr=pos_corr,
                 kp_ori_override=kp_ori,
+                tau_null_extra=tau_whole_arm,
             )
             st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
 

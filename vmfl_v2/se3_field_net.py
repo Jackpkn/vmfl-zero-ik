@@ -559,6 +559,7 @@ class SE3RiemannianController:
         f_comp: np.ndarray | None = None,
         pos_corr: np.ndarray | None = None,
         kp_ori_override: float | None = None,
+        tau_null_extra: np.ndarray | None = None,
     ) -> np.ndarray:
         v_cur = Jp @ qdot
         w_cur = Jr @ qdot
@@ -594,7 +595,10 @@ class SE3RiemannianController:
             if d_hi < margin:
                 tau_lim[i] -= 18.0 * (margin - d_hi) / max(d_hi, 0.04)
 
-        tau_null = N @ (self.k_null_pos * (self.q_home - q) - self.k_null_vel * qdot + tau_lim)
+        tau_null_raw = self.k_null_pos * (self.q_home - q) - self.k_null_vel * qdot + tau_lim
+        if tau_null_extra is not None:
+            tau_null_raw = tau_null_raw + np.asarray(tau_null_extra, dtype=np.float64)
+        tau_null = N @ tau_null_raw
         tau = h_bias + tau_task + tau_null
         return np.clip(tau, -self.torque_limit, self.torque_limit)
 

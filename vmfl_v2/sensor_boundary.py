@@ -97,6 +97,7 @@ class ProprioceptiveState:
     M: np.ndarray                                       # (7, 7) nominal inertia
     h_bias: np.ndarray                                  # (7,) nominal Coriolis + gravity
     arm_link_spheres: tuple[tuple[np.ndarray, float], ...]  # robot-only URDF link spheres
+    arm_link_jacobians: tuple[tuple[np.ndarray, float, np.ndarray], ...] = ()  # (pos, rad, Jp_3x7) for elbow/forearm links
 
 
 class RobotSensorBoundary:
@@ -168,12 +169,18 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
         self.default_camera_name = "overhead_cam"
         self.default_aux_camera_name = "front_cam"
 
-        # Pre-resolve ONLY robot-own body IDs for URDF self-filter FK
+        # Pre-resolve ONLY robot-own body IDs for URDF self-filter FK & elbow/forearm link Jacobians
         robot_body_specs: list[tuple[int, float]] = []
+        avoid_body_specs: list[tuple[int, float]] = []
+        _avoid_link_names = frozenset({"link3", "link4", "link5", "link6"})
         for bname, rad in _PANDA_SELF_FILTER_BODIES:
             bid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, bname)
             if bid >= 0:
                 robot_body_specs.append((int(bid), float(rad)))
+                if bname in _avoid_link_names:
+                    avoid_body_specs.append((int(bid), float(rad)))
+        link_jacp_buf = np.zeros((3, env.model.nv), dtype=np.float64)
+        arm_dof_adr = env.arm_dof_adr.copy()
 
         # Private closures — the ONLY interface touching `env`
         def _reset(q_init: np.ndarray | None = None, settle_steps: int = 80) -> None:
@@ -186,10 +193,14 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
             q = env.q
             qdot = env.qdot
             ee_pos, ee_rot, Jp, Jr, M, h_bias = env.compute_arm_dynamics(q, qdot)
-            # Compute robot's own link spheres strictly from dyn_data (pure robot FK)
+            # Compute robot's own link spheres & elbow/forearm Jacobians strictly from dyn_data (pure robot FK)
             spheres = tuple(
                 (env.dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs
             )
+            link_jacs: list[tuple[np.ndarray, float, np.ndarray]] = []
+            for bid, rad in avoid_body_specs:
+                mujoco.mj_jacBody(env.model, env.dyn_data, link_jacp_buf, None, bid)
+                link_jacs.append((env.dyn_data.xpos[bid].copy(), rad, link_jacp_buf[:, arm_dof_adr].copy()))
             return ProprioceptiveState(
                 q=q,
                 qdot=qdot,
@@ -202,6 +213,7 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
                 M=M,
                 h_bias=h_bias,
                 arm_link_spheres=spheres,
+                arm_link_jacobians=tuple(link_jacs),
             )
 
         def _capture_rgbd(camera_name: str, width: int, height: int) -> SanitizedRGBDFrame:

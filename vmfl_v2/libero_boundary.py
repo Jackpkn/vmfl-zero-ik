@@ -241,6 +241,12 @@ class LiberoSensorBoundary(RobotSensorBoundary):
             f2 = float(d.qpos[grip_qpos_adr[1]])
             jaw_w = float(np.clip(abs(f1 - f2), 0.0, 0.085))
             spheres = tuple((dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs)
+            link_jacs: list[tuple[np.ndarray, float, np.ndarray]] = []
+            for bid, rad in robot_body_specs:
+                bname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+                if any(bname.endswith(s) for s in ("link3", "link4", "link5", "link6")):
+                    mujoco.mj_jacBody(m, dyn_data, jacp_buf, None, bid)
+                    link_jacs.append((dyn_data.xpos[bid].copy(), rad, jacp_buf[:, arm_dof_adr].copy()))
             return ProprioceptiveState(
                 q=q,
                 qdot=qdot,
@@ -253,6 +259,7 @@ class LiberoSensorBoundary(RobotSensorBoundary):
                 M=M_mat,
                 h_bias=h_bias,
                 arm_link_spheres=spheres,
+                arm_link_jacobians=tuple(link_jacs),
             )
 
         def _capture_rgbd(camera_name: str, width: int, height: int) -> SanitizedRGBDFrame:

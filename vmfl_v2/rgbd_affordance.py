@@ -25,6 +25,10 @@ import numpy as np
 
 from vmfl_v2.se3_field_net import ObstacleBox3D
 from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame
+from vmfl_v2.swept_grasp_check import (
+    extract_surrounding_clutter_points,
+    refine_grasp_yaw_swept_volume,
+)
 
 AffordanceType = Literal["body_pinch", "handle_pull", "rim_grasp", "top_grasp", "flat_surface"]
 VALID_AFFORDANCES: frozenset[str] = frozenset(
@@ -60,6 +64,8 @@ class GraspPose6D:
     n_points: int
     confidence: float
     object_center_offset_world: np.ndarray | None = None  # (3,) world vector from grasp point -> object geometric center
+    swept_collision_points: int = 0
+    swept_yaw_adjusted_deg: float = 0.0
 
 
 def _non_arm_point_mask(
@@ -795,6 +801,29 @@ class RGBDAffordanceSynthesizer:
             width_m = float(np.clip(max(sp_min, span_jaw) + 0.026, 0.040, 0.080))
 
         R = _orthonormal_grasp_frame(approach_axis, y_hint, ref_ee_rot=ref_rot)
+        swept_coll = 0
+        swept_yaw_deg = 0.0
+        if aff in ("top_grasp", "body_pinch"):
+            non_arm_full = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            all_non_arm_pts = rgbd.points_world[non_arm_full]
+            clutter_pts = extract_surrounding_clutter_points(
+                all_non_arm_pts,
+                obj_pts,
+                plane.normal,
+                plane.offset,
+                table_clearance_m=max(0.014, 3.0 * plane.noise_sigma_m),
+            )
+            if clutter_pts.shape[0] > 0:
+                sv = refine_grasp_yaw_swept_volume(
+                    grasp_pos,
+                    R,
+                    width_m,
+                    clutter_pts,
+                    obj_pts=obj_pts,
+                )
+                R = _orthonormal_grasp_frame(approach_axis, sv.rotation[:, 1], ref_ee_rot=ref_rot)
+                swept_coll = sv.collision_points
+                swept_yaw_deg = sv.yaw_adjusted_deg
         return GraspPose6D(
             position=grasp_pos,
             rotation=R,
@@ -805,4 +834,6 @@ class RGBDAffordanceSynthesizer:
             object_top_z=top_z_world,
             n_points=int(obj_pts.shape[0]),
             confidence=float(np.clip(obj_pts.shape[0] / 30.0, 0.25, 1.0)),
+            swept_collision_points=swept_coll,
+            swept_yaw_adjusted_deg=swept_yaw_deg,
         )
