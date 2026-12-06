@@ -145,9 +145,12 @@ def count_pinch_corridor_points(
     if cnt < 2:
         return cnt, 0.0
     ys = loc[in_corridor, 1]
-    # Also require material reasonably near the pinch center axis (avoid hollow cavity traps)
+    # Require material near pinch center unless opposite hollow walls straddle jaws symmetrically
     if float(np.min(np.abs(ys))) > 0.016:
-        return 0, float(np.max(ys) - np.min(ys))
+        straddles = bool(np.any(ys < -0.010) and np.any(ys > 0.010))
+        outer_span = float(np.percentile(ys, 94) - np.percentile(ys, 6))
+        if not (straddles and outer_span <= 0.068 and float(np.percentile(np.abs(ys), 94)) <= 0.036):
+            return 0, float(np.max(ys) - np.min(ys))
     span_y = float(np.percentile(ys, 96) - np.percentile(ys, 4))
     return cnt, span_y
 
@@ -168,7 +171,7 @@ def needs_antipodal_fallback(
     corridor_cnt, corridor_span = count_pinch_corridor_points(
         grasp_pos, grasp_rot, open_width_m, obj_pts
     )
-    min_req = max(4, min(10, obj_pts.shape[0] // 12))
+    min_req = 3
     if corridor_cnt < min_req:
         return True
     if corridor_span > max_graspable_span_m:

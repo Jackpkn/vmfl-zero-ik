@@ -109,7 +109,7 @@ class UniversalSE3Primitives:
         boundary: RobotSensorBoundary,
         *,
         weights_npz: str | Path | None = _DEFAULT_WEIGHTS,
-        enable_sysid: bool = False,
+        enable_sysid: bool = True,
         broyden_pullback: OnlineBroydenVisualPullback | None = None,
     ) -> None:
         if not isinstance(boundary, RobotSensorBoundary):
@@ -144,6 +144,7 @@ class UniversalSE3Primitives:
         self._last_grasp_radius_m: float = 0.028
         self._held_obj_center_offset_local: np.ndarray = np.zeros(3, dtype=np.float64)
         self._observer_initialized: bool = False
+        self._prev_qdot: np.ndarray = np.zeros(7, dtype=np.float64)
         self.reset_internal_state()
 
     def set_table_z(self, table_z_m: float) -> None:
@@ -164,6 +165,7 @@ class UniversalSE3Primitives:
         self._estimated_payload_n = 0.0
         self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
         self._observer_initialized = False
+        self._prev_qdot = st.qdot.copy()
 
     def _step_physics(
         self,
@@ -174,9 +176,12 @@ class UniversalSE3Primitives:
     ) -> tuple[ProprioceptiveState, MIHCForceEstimate]:
         """Single 1 kHz control + sensorless MIHC observer update."""
         tau_cmd = np.asarray(tau_arm, dtype=np.float64)
-        if self.sysid is not None:
-            st_pre = self.boundary.get_proprioception()
-            tau_cmd = tau_cmd + self.sysid.friction_feedforward_torque(st_pre.qdot)
+        st_pre = self.boundary.get_proprioception() if self.sysid is not None else None
+        if self.sysid is not None and st_pre is not None:
+            raw_ff = self.sysid.friction_feedforward_torque(st_pre.qdot, scale=0.45)
+            # Suppress dead-band sign chatter at rest while keeping low-speed stiction feedforward active
+            moving = np.abs(st_pre.qdot) > 0.008
+            tau_cmd = tau_cmd + np.where(moving, raw_ff, 0.0)
         tau_clipped = np.clip(tau_cmd, -self.boundary.torque_limit, self.boundary.torque_limit)
         self.boundary.step_torque(tau_clipped, float(gripper_half_m))
         st = self.boundary.get_proprioception()
@@ -184,8 +189,43 @@ class UniversalSE3Primitives:
         if est.ready:
             self._observer_initialized = True
             if self.sysid is not None and in_free_air:
-                self.sysid.update_free_air(st.qdot, est.tau_ext_sustained)
+                qddot_inf = float(np.max(np.abs(st.qdot - self._prev_qdot))) / max(self.dt, 1e-6)
+                if qddot_inf < 2.2 and float(np.max(np.abs(est.tau_ext_sustained))) > 0.15:
+                    self.sysid.update_free_air(st.qdot, est.tau_ext_sustained)
+        self._prev_qdot = st.qdot.copy()
         return st, est
+
+    def _evaluate_slip_and_modulate(
+        self,
+        st: ProprioceptiveState,
+        est: MIHCForceEstimate,
+        *,
+        active_grip_half: float,
+        baseline_jaw_w: float,
+        baseline_payload_n: float,
+        slip_streak: int,
+    ) -> tuple[bool, float, int, bool]:
+        """Detect incipient slip early (tighten grip + slow down) OR confirmed payload drop."""
+        jaw_dropped = (baseline_jaw_w > 0.0045) and (st.finger_width_m < 0.0028)
+        cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
+        load_dropped = (
+            (baseline_payload_n > 5.0)
+            and (cur_load_n < min(0.45, 0.12 * baseline_payload_n))
+            and (st.finger_width_m < 0.65 * baseline_jaw_w)
+        )
+        if jaw_dropped or load_dropped:
+            slip_streak += 1
+            return (slip_streak >= 35), active_grip_half, slip_streak, False
+
+        slip_streak = max(0, slip_streak - 1)
+        can_tighten = active_grip_half > 1e-4
+        jaw_creep = can_tighten and (baseline_jaw_w > 0.006) and ((baseline_jaw_w - st.finger_width_m) >= 0.0012)
+        load_dip = can_tighten and (baseline_payload_n > 2.0) and (cur_load_n < 0.70 * baseline_payload_n)
+        if jaw_creep or load_dip:
+            new_grip = max(0.0, active_grip_half - 0.015)
+            self._held_grip_half_m = new_grip
+            return False, new_grip, slip_streak, True
+        return False, active_grip_half, slip_streak, False
 
     def _compliant_hold(
         self,
@@ -254,6 +294,7 @@ class UniversalSE3Primitives:
         total_steps = 0
         contact_streak = 0
         slip_streak = 0
+        active_grip = float(grip_half_m)
 
         for idx in range(1, len(waypoints_q)):
             q_a = st.q.copy()
@@ -272,7 +313,7 @@ class UniversalSE3Primitives:
                 tau = st.h_bias + st.M @ (kq * (q_ref - st.q) + kd * (qd_ref - st.qdot))
                 if f_comp is not None:
                     tau = tau + st.Jp.T @ f_comp
-                st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
+                st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip))
                 total_steps += 1
 
                 if est.ready and total_steps >= 60:
@@ -282,22 +323,24 @@ class UniversalSE3Primitives:
                     if f_mag > unexpected_contact_n:
                         contact_streak += 1
                         if contact_streak >= 28:
-                            st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp)
+                            st, est = self._compliant_hold(steps=100, grip_half_m=active_grip, f_comp=f_comp)
                             return PhysicalEvent.EVENT_UNEXPECTED_CONTACT, st, est, peak_f, total_steps
                     else:
                         contact_streak = max(0, contact_streak - 1)
 
                     if check_slip:
-                        jaw_dropped = (baseline_jaw_w > 0.0045) and (st.finger_width_m < 0.0028)
-                        cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
-                        load_dropped = (baseline_payload_n > 2.2) and (cur_load_n < 0.30 * baseline_payload_n)
-                        if jaw_dropped or load_dropped:
-                            slip_streak += 1
-                            if slip_streak >= 35:
-                                st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m)
-                                return PhysicalEvent.EVENT_SLIP, st, est, peak_f, total_steps
-                        else:
-                            slip_streak = max(0, slip_streak - 1)
+                        dropped, active_grip, slip_streak, _ = self._evaluate_slip_and_modulate(
+                            st,
+                            est,
+                            active_grip_half=active_grip,
+                            baseline_jaw_w=baseline_jaw_w,
+                            baseline_payload_n=baseline_payload_n,
+                            slip_streak=slip_streak,
+                        )
+                        if dropped:
+                            self._held_grip_half_m = 0.04
+                            st, est = self._compliant_hold(steps=100, grip_half_m=0.04)
+                            return PhysicalEvent.EVENT_SLIP, st, est, peak_f, total_steps
 
         # Final short Cartesian pose settle (no obstacles passed so goal-pocket isn't repelled)
         K_settle = np.diag([95.0, 95.0, 105.0])
@@ -418,6 +461,8 @@ class UniversalSE3Primitives:
         if f_comp is not None:
             f_base = -np.asarray(f_comp, dtype=np.float64)
         f_load_z = float(f_comp[2]) if f_comp is not None else 0.0
+        active_grip = float(grip_half_m)
+        slip_slow_steps = 0
         track_every = max(25, self._steps(track_interval_steps))
 
         for step in range(int(max_steps)):
@@ -466,7 +511,10 @@ class UniversalSE3Primitives:
                 v_dir = direct_dir
 
             ramp = min(1.0, (step + 1) / max(10.0, 60.0 * self._step_scale))
-            spd = ramp * min(max_speed, max(0.035, 3.2 * dist))
+            spd_scale = 0.50 if slip_slow_steps > 0 else 1.0
+            if slip_slow_steps > 0:
+                slip_slow_steps -= 1
+            spd = ramp * spd_scale * min(max_speed, max(0.035, 3.2 * dist))
             v_des = spd * v_dir
 
             K_spd = self.field_net.stiffness_at(st.ee_pos, K_grid, obstacles)
@@ -503,7 +551,7 @@ class UniversalSE3Primitives:
                 kp_ori_override=kp_ori,
                 tau_null_extra=tau_whole_arm,
             )
-            st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
+            st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip))
 
             if est.ready and step >= 60:
                 f_ref_base = np.array([0.0, 0.0, -f_load_z], dtype=np.float64) if adapt_vertical_load else f_base
@@ -542,18 +590,22 @@ class UniversalSE3Primitives:
                 else:
                     contact_streak = max(0, contact_streak - 1)
 
-                # Guard 2: slip / dropped payload while carrying
+                # Guard 2: incipient slip arrest + confirmed drop detection while carrying
                 if check_slip:
-                    jaw_dropped = (baseline_jaw_w > 0.0045) and (st.finger_width_m < 0.0028)
-                    cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
-                    load_dropped = (baseline_payload_n > 2.2) and (cur_load_n < 0.30 * baseline_payload_n)
-                    if jaw_dropped or load_dropped:
-                        slip_streak += 1
-                        if slip_streak >= 35:
-                            st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m)
-                            return PhysicalEvent.EVENT_SLIP, st, est, peak_f, step + 1
-                    else:
-                        slip_streak = max(0, slip_streak - 1)
+                    dropped, active_grip, slip_streak, incipient = self._evaluate_slip_and_modulate(
+                        st,
+                        est,
+                        active_grip_half=active_grip,
+                        baseline_jaw_w=baseline_jaw_w,
+                        baseline_payload_n=baseline_payload_n,
+                        slip_streak=slip_streak,
+                    )
+                    if incipient:
+                        slip_slow_steps = max(slip_slow_steps, 60)
+                    if dropped:
+                        self._held_grip_half_m = 0.04
+                        st, est = self._compliant_hold(steps=100, grip_half_m=0.04)
+                        return PhysicalEvent.EVENT_SLIP, st, est, peak_f, step + 1
 
         return PhysicalEvent.EVENT_TIMEOUT, st, est, peak_f, int(max_steps)
 
@@ -1264,7 +1316,10 @@ class UniversalSE3Primitives:
                 return _hover_from_target(live_place_target)
             hover_update_fn = _update_hover
 
-        phase2_contact_thr = max(float(unexpected_contact_n), 15.0 if payload_n > 6.0 else float(unexpected_contact_n))
+        phase2_contact_thr = max(
+            float(unexpected_contact_n),
+            min(22.0, max(16.0, 0.90 * payload_n)) if payload_n > 6.0 else float(unexpected_contact_n),
+        )
         ev, st, est, pf, n_st = self._harmonic_transit(
             hover_goal,
             R_carry,
@@ -1285,6 +1340,8 @@ class UniversalSE3Primitives:
         total_steps += n_st
         peak_f = max(peak_f, pf)
         if ev != PhysicalEvent.SUCCESS:
+            if ev == PhysicalEvent.EVENT_SLIP:
+                self._held_grip_half_m = 0.04
             return PhysicalExecutionResult(
                 primitive="guarded_transport_and_place",
                 event=ev,

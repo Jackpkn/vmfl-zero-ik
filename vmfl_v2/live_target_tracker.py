@@ -17,7 +17,7 @@ object):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -67,11 +67,13 @@ class LiveRGBDTargetTracker:
         *,
         img_width: int = 160,
         img_height: int = 120,
+        frame_transform_fn: Callable[[SanitizedRGBDFrame], SanitizedRGBDFrame] | None = None,
     ) -> None:
         self.boundary = boundary
         self.sig = signature
         self.img_width = int(img_width)
         self.img_height = int(img_height)
+        self.frame_transform_fn = frame_transform_fn
         self.updates_applied: int = 0
         self.last_match_count: int = 0
 
@@ -88,6 +90,7 @@ class LiveRGBDTargetTracker:
         coord_scale: float = 1000.0,
         img_width: int = 160,
         img_height: int = 120,
+        frame_transform_fn: Callable[[SanitizedRGBDFrame], SanitizedRGBDFrame] | None = None,
     ) -> "LiveRGBDTargetTracker":
         """Build tracker state purely from the initial camera observation + VLM 2D box."""
         h_img, w_img = rgbd.depth.shape
@@ -175,7 +178,13 @@ class LiveRGBDTargetTracker:
             bg_luma=bg_luma,
             trackable=is_trackable,
         )
-        return cls(boundary, sig, img_width=img_width, img_height=img_height)
+        return cls(
+            boundary,
+            sig,
+            img_width=img_width,
+            img_height=img_height,
+            frame_transform_fn=frame_transform_fn,
+        )
 
     def update(self, proprio: ProprioceptiveState | None = None) -> np.ndarray | None:
         """Capture fresh RGB-D frame and return updated 3D goal XYZ (or ``None`` if occluded)."""
@@ -187,6 +196,8 @@ class LiveRGBDTargetTracker:
             width=self.img_width,
             height=self.img_height,
         )
+        if self.frame_transform_fn is not None:
+            rgbd = self.frame_transform_fn(rgbd)
         valid = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, p_st.arm_link_spheres, inflate_m=0.022)
 
         # Also mask out held object around end-effector when carrying something

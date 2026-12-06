@@ -24,6 +24,11 @@ from typing import Any
 
 import numpy as np
 
+from vmfl_v2.hand_eye_cal import (
+    ExtrinsicCorrection3D,
+    calibrate_overhead_extrinsics,
+    detect_extrinsic_drift,
+)
 from vmfl_v2.live_target_tracker import LiveRGBDTargetTracker
 from vmfl_v2.rgbd_affordance import (
     GraspPose6D,
@@ -80,6 +85,7 @@ class ClosedLoopPhysicalReasoner:
         img_width: int = 320,
         img_height: int = 240,
         enable_live_tracking: bool = True,
+        enable_auto_extrinsic_cal: bool = True,
     ) -> None:
         if not isinstance(boundary, RobotSensorBoundary):
             raise TypeError(
@@ -99,6 +105,8 @@ class ClosedLoopPhysicalReasoner:
         self.img_width = int(img_width)
         self.img_height = int(img_height)
         self.enable_live_tracking = bool(enable_live_tracking)
+        self.enable_auto_extrinsic_cal = bool(enable_auto_extrinsic_cal)
+        self._extrinsic_corr: dict[str, ExtrinsicCorrection3D] = {}
 
     def run_task(
         self,
@@ -115,6 +123,7 @@ class ClosedLoopPhysicalReasoner:
         last_telemetry: dict[str, Any] | None = None
         total_steps = 0
         status = "MAX_TURNS"
+        drift_checked = False
 
         for turn in range(int(max_turns)):
             # 1. Capture fresh sanitized Dual-View RGB-D (overhead + optional 3/4 perspective) + proprioception
@@ -123,6 +132,31 @@ class ClosedLoopPhysicalReasoner:
                 width=self.img_width,
                 height=self.img_height,
             )
+            proprio = self.boundary.get_proprioception()
+            corr = self._extrinsic_corr.get(self.camera_name)
+            if corr is not None:
+                rgbd = corr.apply(rgbd)
+            elif self.enable_auto_extrinsic_cal and not drift_checked:
+                drift_checked = True
+                plane_chk = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
+                if detect_extrinsic_drift(rgbd, proprio, plane_chk):
+                    corr = calibrate_overhead_extrinsics(
+                        self.primitives,
+                        self.synthesizer,
+                        camera_name=self.camera_name,
+                        width=min(self.img_width, 240),
+                        height=min(self.img_height, 180),
+                    )
+                    self._extrinsic_corr[self.camera_name] = corr
+                    rgbd = corr.apply(
+                        self.boundary.capture_rgbd(
+                            camera_name=self.camera_name,
+                            width=self.img_width,
+                            height=self.img_height,
+                        )
+                    )
+                    proprio = self.boundary.get_proprioception()
+
             aux_rgb: np.ndarray | None = None
             if self.aux_camera_name:
                 try:
@@ -134,7 +168,6 @@ class ClosedLoopPhysicalReasoner:
                     aux_rgb = aux_frame.rgb
                 except Exception:
                     aux_rgb = None
-            proprio = self.boundary.get_proprioception()
             image_axes = describe_image_world_axes(rgbd)
             proprio_summary = {
                 "ee_pos_m": [round(float(x), 3) for x in proprio.ee_pos],
@@ -226,6 +259,7 @@ class ClosedLoopPhysicalReasoner:
                         pose_6d,
                         table_plane,
                         proprio,
+                        frame_transform_fn=(corr.apply if corr is not None else None),
                     )
                     goal_update_fn = tracker.update
 
@@ -281,6 +315,7 @@ class ClosedLoopPhysicalReasoner:
                         pose_6d,
                         table_plane,
                         proprio,
+                        frame_transform_fn=(corr.apply if corr is not None else None),
                     )
                     place_tracker_fn = place_tracker.update
 
@@ -359,6 +394,7 @@ class ClosedLoopPhysicalReasoner:
             last_telemetry = exec_result.to_vlm_telemetry()
             st_post = self.boundary.get_proprioception()
             holding_after = bool(0.004 < st_post.finger_width_m < 0.072)
+            last_telemetry["holding_after"] = holding_after
             # Store strictly FACTUAL executed outcomes (never unexecuted future-plan prose!)
             # plus brief grasp context only for what was actually grasped, so the model remembers
             # why it picked up an object without confusing planned slides with executed slides.
@@ -379,11 +415,18 @@ class ClosedLoopPhysicalReasoner:
                 on_turn_status(turn, prim, exec_result.event.value, exec_result.message[:80])
 
             # 4. Physical Interrupt Bridge -> retract arm out of camera line-of-sight on empty-hand
-            #    grasp misses so the fresh RGB frame for VLM re-reasoning is completely unobstructed!
+            #    grasp misses or after completing a placement so the next scene capture is unobstructed.
             if exec_result.event != PhysicalEvent.SUCCESS:
                 interrupts.append(exec_result.event.value)
-                if clear_view_on_interrupt or exec_result.event == PhysicalEvent.EVENT_GRASP_MISS:
+                if clear_view_on_interrupt or exec_result.event in (
+                    PhysicalEvent.EVENT_GRASP_MISS,
+                    PhysicalEvent.EVENT_SLIP,
+                ) or (exec_result.event == PhysicalEvent.EVENT_UNEXPECTED_CONTACT and not holding_after):
                     self.primitives.release_and_clear_view()
+                if exec_result.event == PhysicalEvent.EVENT_GRASP_MISS and self.camera_name not in self._extrinsic_corr:
+                    drift_checked = False
+            elif prim in ("guarded_transport_and_place", "deformable_route", "pivot_and_pour") and not holding_after:
+                self.primitives.release_and_clear_view()
 
         return EpisodeTrace(
             task_prompt=task_prompt,

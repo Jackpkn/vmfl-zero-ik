@@ -97,6 +97,23 @@ def _non_arm_point_mask(
         r2 = float(radius + inflate_m) ** 2
         d2 = np.sum((pts_hw3 - c[None, None, :]) ** 2, axis=-1)
         mask &= d2 > r2
+    # Mask sequential kinematic arm capsules (closes gaps along long forearm/upper-arm links)
+    if len(arm_link_spheres) >= 2 and np.any(mask):
+        pts_flat = pts_hw3[mask]
+        keep_flat = np.ones(pts_flat.shape[0], dtype=bool)
+        n_seg = max(0, len(arm_link_spheres) - 2)
+        for idx in range(n_seg):
+            a = np.asarray(arm_link_spheres[idx][0], dtype=np.float64)
+            b = np.asarray(arm_link_spheres[idx + 1][0], dtype=np.float64)
+            ba = b - a
+            seg_l2 = float(np.dot(ba, ba))
+            if 0.0009 < seg_l2 < 0.34:
+                pa = pts_flat - a[None, :]
+                t = np.clip((pa @ ba) / seg_l2, 0.0, 1.0)
+                closest = a[None, :] + t[:, None] * ba[None, :]
+                r_cap = max(float(arm_link_spheres[idx][1]), float(arm_link_spheres[idx + 1][1])) + float(inflate_m)
+                keep_flat &= np.sum((pts_flat - closest) ** 2, axis=1) > (r_cap * r_cap)
+        mask[mask] = keep_flat
     return mask
 
 
@@ -541,6 +558,30 @@ class RGBDAffordanceSynthesizer:
             inner_val = crop_val[mr : ch - mr or ch, mc : cw - mc or cw]
             inner_pts = crop_pts[mr : ch - mr or ch, mc : cw - mc or cw][inner_val]
             surf_pts = inner_pts if inner_pts.shape[0] >= 5 else pts_all
+            # Reject transient overhead occluders (held objects / arm links) while supporting elevated shelves
+            h_surf = plane.signed_height(surf_pts)
+            h_low = float(np.percentile(h_surf, 15.0))
+            if h_low > 0.14:
+                # Try uncropped points near the tabletop plane first
+                h_all_pts = plane.signed_height(pts_all)
+                low_pts = pts_all[h_all_pts <= 0.06]
+                if low_pts.shape[0] >= 4:
+                    surf_pts = low_pts
+                elif float(np.linalg.norm(rgbd.cam_pos)) > 0.05:
+                    # Drop zone is occluded by arm/held object: project visible rays down onto RANSAC plane
+                    rays = surf_pts - rgbd.cam_pos[None, :]
+                    denom = rays @ plane.normal
+                    num = -(float(np.dot(plane.normal, rgbd.cam_pos)) + float(plane.offset))
+                    valid_ray = np.abs(denom) > 1e-4
+                    if np.any(valid_ray):
+                        t_hit = num / denom[valid_ray]
+                        hit_mask = t_hit > 0.05
+                        if np.any(hit_mask):
+                            surf_pts = rgbd.cam_pos[None, :] + t_hit[hit_mask, None] * rays[valid_ray][hit_mask]
+            else:
+                low_mask = h_surf <= (h_low + 0.045)
+                if int(np.sum(low_mask)) >= 5:
+                    surf_pts = surf_pts[low_mask]
 
             pos = np.median(surf_pts, axis=0)
             # Estimate local surface normal from SVD of local patch
@@ -609,7 +650,14 @@ class RGBDAffordanceSynthesizer:
             seg_mask = self.mask_segmenter.segment(rgbd, box_yxyx, fg_full_mask, coord_scale=coord_scale)
             seg_crop = seg_mask[r0:r1, c0:c1] & crop_val
             seg_pts = crop_pts[seg_crop]
-            if seg_pts.shape[0] >= 6:
+            if seg_pts.shape[0] >= 6 and obj_pts.shape[0] >= 6:
+                _, _, omaj, omin = self._horizontal_pca(obj_pts, plane.normal)
+                _, _, smaj, smin = self._horizontal_pca(seg_pts, plane.normal)
+                # Guard against specular depth holes splitting a single compact vessel into one thin wall
+                split_hollow = omaj <= 0.088 and (min(smaj, smin) < 0.62 * max(min(omaj, omin), 1e-4))
+                if not split_hollow:
+                    obj_pts = seg_pts
+            elif seg_pts.shape[0] >= 6:
                 obj_pts = seg_pts
 
         # General 3D Protruding-Ridge Extraction for ``handle_pull`` (ZERO color masks, ZERO hardcoding!):
@@ -625,8 +673,12 @@ class RGBDAffordanceSynthesizer:
             if all_fg.shape[0] >= 20:
                 seed_xy = np.median(obj_pts[:, :2], axis=0)
                 seed_z = float(np.median(obj_pts[:, 2]))
-                d_nb = np.linalg.norm(all_fg[:, :2] - seed_xy[None, :], axis=1)
-                nb_pts = all_fg[d_nb < 0.18]
+                nb_pts = self._isolate_core_cluster(
+                    all_fg,
+                    obj_pts.mean(axis=0),
+                    jump_radius_m=0.045,
+                    max_radius_m=0.18,
+                )
                 if nb_pts.shape[0] >= 20:
                     parent_xy = np.mean(nb_pts[:, :2], axis=0)
                     raw_out_xy = seed_xy - parent_xy
@@ -701,16 +753,21 @@ class RGBDAffordanceSynthesizer:
                 direction_hint=dir_vec,
             )
 
-        # Upper-cap isolation for solid objects (body_pinch / top_grasp):
-        # Keeps the top ~28 mm band of the foreground object so stacked objects (e.g. a box on
-        # top of another box or inside a drawer tray) are cleanly separated from support surfaces
-        # and lower walls underneath them — zero color masks, pure 3D geometry!
+        # Upper-cap isolation for stacked objects: only slice the top 28 mm cap when lower points
+        # clearly fan out onto a wider supporting base/tray (> 1.35x wider than cap); otherwise
+        # keep top 65 mm so sparse/specular walls (e.g. hollow glasses) stay symmetric across height.
         if aff in ("body_pinch", "top_grasp") and obj_pts.shape[0] >= 10:
             h_tmp = plane.signed_height(obj_pts)
             h_peak = float(np.percentile(h_tmp, 95))
-            cap_pts = obj_pts[h_tmp >= (h_peak - 0.028)]
-            if cap_pts.shape[0] >= 6:
-                obj_pts = cap_pts
+            cap_tight = obj_pts[h_tmp >= (h_peak - 0.028)]
+            cap_wide = obj_pts[h_tmp >= (h_peak - 0.065)]
+            if cap_tight.shape[0] >= 6:
+                _, _, maj_t, _ = self._horizontal_pca(cap_tight, plane.normal)
+                _, _, maj_full, _ = self._horizontal_pca(obj_pts, plane.normal)
+                if maj_full > 1.35 * max(maj_t, 1e-4):
+                    obj_pts = cap_tight
+                elif cap_wide.shape[0] >= 6:
+                    obj_pts = cap_wide
 
         h_obj = plane.signed_height(obj_pts)
         h_min = float(np.percentile(h_obj, 5))
@@ -857,7 +914,7 @@ class RGBDAffordanceSynthesizer:
             y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
             proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
             span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
-            width_m = float(np.clip(max(sp_min, span_jaw) + 0.028, 0.042, 0.080))
+            width_m = float(np.clip(max(sp_min, span_jaw) + 0.032, 0.044, 0.080))
         else:  # top_grasp
             y_hint = e_min if aspect > 1.08 else default_y
             y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
