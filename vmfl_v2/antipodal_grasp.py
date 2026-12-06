@@ -163,7 +163,7 @@ def needs_antipodal_fallback(
     max_graspable_span_m: float = 0.068,
 ) -> bool:
     """Detect whether a global-PCA grasp has empty air, excess width, or collision."""
-    if nominal_swept_collisions > 0 or open_width_m > 0.079:
+    if nominal_swept_collisions > 0:
         return True
     corridor_cnt, corridor_span = count_pinch_corridor_points(
         grasp_pos, grasp_rot, open_width_m, obj_pts

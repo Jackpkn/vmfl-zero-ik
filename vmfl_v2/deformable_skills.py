@@ -119,18 +119,24 @@ def extract_deformable_grasp_pose(
         dh = direction_hint / float(np.linalg.norm(direction_hint))
         chosen_pt = end_a if float(np.dot(end_a, dh)) >= float(np.dot(end_b, dh)) else end_b
 
-    # Slightly step inward along local strand (~11 mm) so fingertips don't skim off the exact tip pixel
+    # Slightly step inward along local strand (~14 mm) so fingertips don't skim off the exact tip pixel
     dists_to_tip = np.linalg.norm(pts_all - chosen_pt[None, :], axis=1)
-    tip_patch = pts_all[dists_to_tip <= 0.022]
+    tip_patch = pts_all[dists_to_tip <= 0.024]
     if tip_patch.shape[0] < 4:
         order = np.argsort(dists_to_tip)
         tip_patch = pts_all[order[: min(8, pts_all.shape[0])]]
 
+    # Use slightly larger inward strand neck (16..55 mm) to resolve strand tangent unambiguously
+    # even when a cloth ribbon is slightly wider than 22 mm!
+    inward_band = pts_all[(dists_to_tip >= 0.016) & (dists_to_tip <= 0.055)]
+    if inward_band.shape[0] >= 4:
+        tangent = np.median(inward_band, axis=0) - chosen_pt
+    else:
+        patch_center_tmp = np.median(tip_patch, axis=0)
+        rel = tip_patch - patch_center_tmp[None, :]
+        _, _, vt = np.linalg.svd(rel, full_matrices=False)
+        tangent = vt[0]
     patch_center = np.median(tip_patch, axis=0)
-    # Local PCA of end segment -> major eigenvector = fiber tangent, orthogonal = pinch axis
-    rel = tip_patch - patch_center[None, :]
-    _, _, vt = np.linalg.svd(rel, full_matrices=False)
-    tangent = vt[0]
     tangent = tangent - float(np.dot(tangent, table_plane.normal)) * table_plane.normal
     if float(np.linalg.norm(tangent)) < 1e-6:
         tangent = np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -140,11 +146,12 @@ def extract_deformable_grasp_pose(
     y_hint /= max(float(np.linalg.norm(y_hint)), 1e-9)
     proj_y = (tip_patch - patch_center[None, :]) @ y_hint
     strand_width = float(np.percentile(proj_y, 94) - np.percentile(proj_y, 6)) if tip_patch.shape[0] >= 4 else 0.020
-    grip_w = float(np.clip(strand_width + 0.024, 0.034, 0.072))
+    grip_w = float(np.clip(strand_width + 0.034, 0.042, 0.078))
 
     h_patch = table_plane.signed_height(tip_patch)
     h_top = float(np.percentile(h_patch, 92))
-    h_grasp = max(0.008, 0.50 * h_top)
+    # Panda finger pads extend 18 mm below ee_tip; keeping >= 18 mm avoids smashing tabletop
+    h_grasp = max(0.018, 0.55 * h_top)
     z_plane = -(
         table_plane.offset
         + table_plane.normal[0] * patch_center[0]

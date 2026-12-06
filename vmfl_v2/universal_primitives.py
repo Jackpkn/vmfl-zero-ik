@@ -290,7 +290,7 @@ class UniversalSE3Primitives:
                     if check_slip:
                         jaw_dropped = (baseline_jaw_w > 0.0045) and (st.finger_width_m < 0.0028)
                         cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
-                        load_dropped = (baseline_payload_n > 1.5) and (cur_load_n < 0.30 * baseline_payload_n)
+                        load_dropped = (baseline_payload_n > 2.2) and (cur_load_n < 0.30 * baseline_payload_n)
                         if jaw_dropped or load_dropped:
                             slip_streak += 1
                             if slip_streak >= 35:
@@ -350,6 +350,7 @@ class UniversalSE3Primitives:
         goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
         track_interval_steps: int = 100,
         allow_whole_arm_escape: bool = True,
+        adapt_vertical_load: bool = False,
     ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
         """Collision-free 3D Harmonic PDE transit with tight-clutter RRT escape & live target tracking."""
         goal = np.asarray(goal_pos, dtype=np.float64).copy()
@@ -416,6 +417,7 @@ class UniversalSE3Primitives:
         f_base = np.zeros(3, dtype=np.float64)
         if f_comp is not None:
             f_base = -np.asarray(f_comp, dtype=np.float64)
+        f_load_z = float(f_comp[2]) if f_comp is not None else 0.0
         track_every = max(25, self._steps(track_interval_steps))
 
         for step in range(int(max_steps)):
@@ -479,6 +481,12 @@ class UniversalSE3Primitives:
                 if (obstacles and st.arm_link_jacobians)
                 else None
             )
+            f_comp_cmd = f_comp
+            if adapt_vertical_load:
+                if est.ready:
+                    meas_load_z = float(np.clip(-est.ee_force_sustained[2], 0.0, 24.0))
+                    f_load_z = 0.94 * f_load_z + 0.06 * meas_load_z
+                f_comp_cmd = np.array([0.0, 0.0, f_load_z], dtype=np.float64)
             tau = self.controller.compute_torque(
                 q=st.q,
                 qdot=st.qdot,
@@ -490,7 +498,7 @@ class UniversalSE3Primitives:
                 v_des=v_des,
                 K_spd=K_spd,
                 R_des=R_cmd,
-                f_comp=f_comp,
+                f_comp=f_comp_cmd,
                 pos_corr=pos_corr,
                 kp_ori_override=kp_ori,
                 tau_null_extra=tau_whole_arm,
@@ -498,7 +506,8 @@ class UniversalSE3Primitives:
             st, est = self._step_physics(tau, grip_half_m, in_free_air=(not check_slip))
 
             if est.ready and step >= 60:
-                f_res = est.ee_force_sustained - f_base
+                f_ref_base = np.array([0.0, 0.0, -f_load_z], dtype=np.float64) if adapt_vertical_load else f_base
+                f_res = est.ee_force_sustained - f_ref_base
                 f_mag = float(np.linalg.norm(f_res))
                 peak_f = max(peak_f, f_mag)
 
@@ -508,7 +517,7 @@ class UniversalSE3Primitives:
                 if dist > 0.030 and f_mag > unexpected_contact_n and f_oppose_transit > 0.60 * unexpected_contact_n:
                     contact_streak += 1
                     if contact_streak >= 25:
-                        st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp)
+                        st, est = self._compliant_hold(steps=100, grip_half_m=grip_half_m, f_comp=f_comp_cmd)
                         # Attempt automatic C-space RRT-Connect escape around tight unexpected contact!
                         if allow_whole_arm_escape and obstacles:
                             ee_rad = 0.048 if check_slip else 0.024
@@ -521,7 +530,7 @@ class UniversalSE3Primitives:
                                     goal,
                                     R_des,
                                     grip_half_m=grip_half_m,
-                                    f_comp=f_comp,
+                                    f_comp=f_comp_cmd,
                                     unexpected_contact_n=unexpected_contact_n,
                                     check_slip=check_slip,
                                     baseline_payload_n=baseline_payload_n,
@@ -537,7 +546,7 @@ class UniversalSE3Primitives:
                 if check_slip:
                     jaw_dropped = (baseline_jaw_w > 0.0045) and (st.finger_width_m < 0.0028)
                     cur_load_n = max(0.0, -float(est.ee_force_sustained[2]))
-                    load_dropped = (baseline_payload_n > 1.5) and (cur_load_n < 0.30 * baseline_payload_n)
+                    load_dropped = (baseline_payload_n > 2.2) and (cur_load_n < 0.30 * baseline_payload_n)
                     if jaw_dropped or load_dropped:
                         slip_streak += 1
                         if slip_streak >= 35:
@@ -1166,18 +1175,22 @@ class UniversalSE3Primitives:
             grip_half_m=grip_cmd,
             max_speed=0.16,
             pos_tol_m=0.015,
-            max_steps=1400,
-            unexpected_contact_n=18.0,
+            max_steps=1600,
+            unexpected_contact_n=28.0,
             kp_ori=64.0 if upright_lock else 46.0,
+            adapt_vertical_load=True,
         )
         total_steps += n_st
         peak_f = max(peak_f, pf)
 
-        # Steady hover for 140 ms to measure exact MIHC payload gravity force
+        # Steady hover for 140 ms to measure exact MIHC payload gravity force (with adaptive feedforward!)
         fz_samples: list[float] = []
         p_meas = st.ee_pos.copy()
         K_meas = np.diag([75.0, 75.0, 95.0])
+        fz_hover = max(0.0, -float(est.ee_force_sustained[2])) if est.ready else 0.0
         for _ in range(140):
+            if est.ready:
+                fz_hover = 0.90 * fz_hover + 0.10 * float(np.clip(-est.ee_force_sustained[2], 0.0, 24.0))
             v_des = np.clip(4.0 * (p_meas - st.ee_pos), -0.05, 0.05)
             tau = self.controller.compute_torque(
                 q=st.q,
@@ -1190,6 +1203,7 @@ class UniversalSE3Primitives:
                 v_des=v_des,
                 K_spd=K_meas,
                 R_des=R_carry,
+                f_comp=np.array([0.0, 0.0, fz_hover], dtype=np.float64),
                 kp_ori_override=64.0 if upright_lock else 46.0,
             )
             st, est = self._step_physics(tau, grip_cmd)
@@ -1197,7 +1211,7 @@ class UniversalSE3Primitives:
             if est.ready:
                 fz_samples.append(-float(est.ee_force_sustained[2]))
 
-        payload_n = float(np.clip(np.median(fz_samples) if fz_samples else 0.0, 0.0, 15.0))
+        payload_n = float(np.clip(np.median(fz_samples) if fz_samples else 0.0, 0.0, 24.0))
         self._estimated_payload_n = payload_n
         f_comp = np.array([0.0, 0.0, payload_n], dtype=np.float64)
 
@@ -1250,6 +1264,7 @@ class UniversalSE3Primitives:
                 return _hover_from_target(live_place_target)
             hover_update_fn = _update_hover
 
+        phase2_contact_thr = max(float(unexpected_contact_n), 15.0 if payload_n > 6.0 else float(unexpected_contact_n))
         ev, st, est, pf, n_st = self._harmonic_transit(
             hover_goal,
             R_carry,
@@ -1260,7 +1275,7 @@ class UniversalSE3Primitives:
             max_steps=2800,
             f_comp=f_comp,
             is_heavy=(payload_n > 3.0),
-            unexpected_contact_n=unexpected_contact_n,
+            unexpected_contact_n=phase2_contact_thr,
             check_slip=True,
             baseline_payload_n=payload_n,
             baseline_jaw_w=baseline_jaw_w,
