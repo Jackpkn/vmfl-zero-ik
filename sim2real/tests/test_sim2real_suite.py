@@ -194,3 +194,35 @@ def test_sim2real_zoo_end_to_end_stress_and_mp4_scorecard(tmp_path: Path) -> Non
     assert all(c.passed for c in cards), f"Some S0 zoo scenarios failed: {cards}"
     sc_json = json.loads((tmp_path / "scorecard.json").read_text(encoding="utf-8"))
     assert len(sc_json) == 3
+
+
+def test_view_live_passive_viewer_hook(monkeypatch) -> None:
+    """Verify PassiveViewerSession wraps env.step cleanly, calls sync(), and restores env.step."""
+    from sim2real.view_live import PassiveViewerSession
+
+    class _FakeViewer:
+        def __init__(self) -> None:
+            self.cam = type("Cam", (), {"lookat": np.zeros(3), "azimuth": 0.0, "elevation": 0.0, "distance": 1.0})()
+            self.sync_calls = 0
+            self.closed = False
+
+        def is_running(self) -> bool:
+            return True
+
+        def sync(self) -> None:
+            self.sync_calls += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake = _FakeViewer()
+    monkeypatch.setattr(mujoco.viewer, "launch_passive", lambda _m, _d: fake)
+    env = Sim2RealWorkcellEnv([ZooPlacement("mug_with_handle", "mug_", (0.46, -0.10, 0.0))], seed=5)
+    orig_step = env.step
+    with PassiveViewerSession(env, speed=10.0, sync_stride=2, hold_end_s=0.0) as sess:
+        sess.update_status(0, "approach_and_grasp", "RUNNING", "test")
+        for _ in range(5):
+            env.step(np.zeros(7), 0.04)
+    assert fake.sync_calls == 3  # initial sync + steps 2 & 4
+    assert fake.closed
+    assert env.step == orig_step

@@ -477,6 +477,7 @@ def run_episode(
     heavy_box: bool | None = None,
     img_width: int = 240,
     img_height: int = 180,
+    env_context_factory: Callable[[Sim2RealWorkcellEnv, str, str], Any] | None = None,
 ) -> EpisodeScorecard:
     """Execute one complete Sim-to-Real stress episode end-to-end and return its scorecard."""
     noise_cfg, mismatch_cfg = REGIME_PRESETS[regime]
@@ -522,7 +523,11 @@ def run_episode(
 
     mp4_path: str | None = None
     t0 = time.perf_counter()
-    if record_mp4:
+    if env_context_factory is not None:
+        with env_context_factory(env, prompt, backend.name) as ctx_cb:
+            on_turn = getattr(ctx_cb, "update_status", None)
+            trace = reasoner.run_task(prompt, max_turns=8, on_turn_status=on_turn)
+    elif record_mp4:
         ensure_ffmpeg_on_path()
         out_p = Path(out_dir) / f"{scenario}_{regime}_seed{seed}.mp4"
         with DualViewMP4Recorder(
