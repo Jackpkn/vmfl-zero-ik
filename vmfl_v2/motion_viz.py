@@ -63,9 +63,18 @@ def trace_harmonic_streamline(
 class MotionVizState:
     """Thread-safe container holding the latest planned trajectory, OBBs, pose, and live force."""
 
-    def __init__(self, *, enabled: bool = True, max_trail_points: int = 44) -> None:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        show_obstacles: bool = False,
+        show_debug_extras: bool = False,
+        max_trail_points: int = 44,
+    ) -> None:
         self._lock = threading.Lock()
         self.enabled: bool = bool(enabled)
+        self.show_obstacles: bool = bool(show_obstacles)
+        self.show_debug_extras: bool = bool(show_debug_extras)
         self.planned_path_xyz: np.ndarray = np.zeros((0, 3), dtype=np.float64)
         self.planner_kind: str = "harmonic_pde"  # "harmonic_pde" | "rrt_connect" | "fold_arc"
         self.goal_xyz: np.ndarray | None = None
@@ -192,6 +201,8 @@ class MotionVizState:
         with self._lock:
             return {
                 "enabled": self.enabled,
+                "show_obstacles": self.show_obstacles,
+                "show_debug_extras": self.show_debug_extras,
                 "planned_path_xyz": self.planned_path_xyz.copy(),
                 "planner_kind": self.planner_kind,
                 "goal_xyz": None if self.goal_xyz is None else self.goal_xyz.copy(),
@@ -307,61 +318,59 @@ def render_motion_viz_into_scene(user_scn: Any, state: MotionVizState) -> int:
                 (0.35, 1.0, 0.65, 0.72),
             )
 
-    # 3. Synthesized 6-DoF target pose triad (R=X, G=Y jaw axis, B=Z approach)
-    if snap["target_pos"] is not None:
-        tp = snap["target_pos"]
-        tr = snap["target_rot"] if snap["target_rot"] is not None else np.eye(3, dtype=np.float64)
-        axis_len = 0.052
-        idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0026, tp, tp + axis_len * tr[:, 0], (1.0, 0.2, 0.2, 0.95))
-        idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0026, tp, tp + axis_len * tr[:, 1], (0.2, 1.0, 0.2, 0.95))
-        idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0026, tp, tp + axis_len * tr[:, 2], (0.2, 0.55, 1.0, 0.95))
+    # 3-7. Optional debug overlays (triad, placement rings, MIHC force arrow, obstacle OBBs)
+    if snap["show_debug_extras"]:
+        if snap["target_pos"] is not None:
+            tp = snap["target_pos"]
+            tr = snap["target_rot"] if snap["target_rot"] is not None else np.eye(3, dtype=np.float64)
+            axis_len = 0.052
+            idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0026, tp, tp + axis_len * tr[:, 0], (1.0, 0.2, 0.2, 0.95))
+            idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0026, tp, tp + axis_len * tr[:, 1], (0.2, 1.0, 0.2, 0.95))
+            idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0026, tp, tp + axis_len * tr[:, 2], (0.2, 0.55, 1.0, 0.95))
 
-    # 4. Placement safety footprint ring (green = safe, red = occupied/unstable) & free slot ring
-    if snap["placement_ring_xyz"] is not None:
-        ring_rgba = (0.15, 0.95, 0.35, 0.92) if snap["placement_safe"] else (1.0, 0.15, 0.15, 0.95)
-        idx = _add_ring(user_scn, idx, snap["placement_ring_xyz"], snap["placement_ring_radius"], ring_rgba, width=0.0032)
+        if snap["placement_ring_xyz"] is not None:
+            ring_rgba = (0.15, 0.95, 0.35, 0.92) if snap["placement_safe"] else (1.0, 0.15, 0.15, 0.95)
+            idx = _add_ring(user_scn, idx, snap["placement_ring_xyz"], snap["placement_ring_radius"], ring_rgba, width=0.0032)
 
-    if snap["free_slot_xyz"] is not None:
-        idx = _add_ring(
-            user_scn,
-            idx,
-            snap["free_slot_xyz"],
-            snap["free_slot_radius"],
-            (0.20, 0.92, 0.78, 0.65),
-            n_seg=12,
-            width=0.0020,
-        )
+        if snap["free_slot_xyz"] is not None:
+            idx = _add_ring(
+                user_scn,
+                idx,
+                snap["free_slot_xyz"],
+                snap["free_slot_radius"],
+                (0.20, 0.92, 0.78, 0.65),
+                n_seg=12,
+                width=0.0020,
+            )
 
-    # 5. Live MIHC sensorless external force vector arrow at EE
-    if snap["ee_pos"] is not None:
-        f_vec = snap["ee_force_n"]
-        f_mag = float(np.linalg.norm(f_vec))
-        if f_mag > 0.8:
-            arrow_len = min(0.18, 0.015 * f_mag)
-            f_end = snap["ee_pos"] + arrow_len * (f_vec / f_mag)
-            f_rgba = (1.0, 0.25, 0.10, 0.95) if f_mag > 8.0 else (1.0, 0.85, 0.12, 0.92)
-            idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0045, snap["ee_pos"], f_end, f_rgba)
+        if snap["ee_pos"] is not None:
+            f_vec = snap["ee_force_n"]
+            f_mag = float(np.linalg.norm(f_vec))
+            if f_mag > 0.8:
+                arrow_len = min(0.18, 0.015 * f_mag)
+                f_end = snap["ee_pos"] + arrow_len * (f_vec / f_mag)
+                f_rgba = (1.0, 0.25, 0.10, 0.95) if f_mag > 8.0 else (1.0, 0.85, 0.12, 0.92)
+                idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0045, snap["ee_pos"], f_end, f_rgba)
 
-    # 6. Active whole-arm ESDF repulsion arrows
-    for l_pos, r_vec in snap["repulsion_arrows"]:
-        idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0030, l_pos, l_pos + r_vec, (1.0, 0.35, 0.15, 0.88))
+        for l_pos, r_vec in snap["repulsion_arrows"]:
+            idx = _add_connector(user_scn, idx, mujoco.mjtGeom.mjGEOM_ARROW, 0.0030, l_pos, l_pos + r_vec, (1.0, 0.35, 0.15, 0.88))
 
-    # 7. Perceived 3D obstacle OBBs (translucent boxes drawn last so lines stay crisp)
-    for ctr, he, yaw, fragile in snap["obstacle_obbs"]:
-        if idx >= user_scn.maxgeom:
-            break
-        cy, sy = math.cos(yaw), math.sin(yaw)
-        rot_z = np.array([cy, -sy, 0.0, sy, cy, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-        obb_rgba = (0.20, 0.75, 1.0, 0.22) if fragile else (0.98, 0.32, 0.18, 0.18)
-        mujoco.mjv_initGeom(
-            user_scn.geoms[idx],
-            mujoco.mjtGeom.mjGEOM_BOX,
-            he,
-            ctr,
-            rot_z,
-            np.array(obb_rgba, dtype=np.float32),
-        )
-        idx += 1
+    if snap["show_obstacles"]:
+        for ctr, he, yaw, fragile in snap["obstacle_obbs"]:
+            if idx >= user_scn.maxgeom:
+                break
+            cy, sy = math.cos(yaw), math.sin(yaw)
+            rot_z = np.array([cy, -sy, 0.0, sy, cy, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+            obb_rgba = (0.20, 0.75, 1.0, 0.22) if fragile else (0.98, 0.32, 0.18, 0.18)
+            mujoco.mjv_initGeom(
+                user_scn.geoms[idx],
+                mujoco.mjtGeom.mjGEOM_BOX,
+                he,
+                ctr,
+                rot_z,
+                np.array(obb_rgba, dtype=np.float32),
+            )
+            idx += 1
 
     user_scn.ngeom = idx
     return idx

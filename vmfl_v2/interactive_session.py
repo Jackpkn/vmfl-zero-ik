@@ -480,7 +480,7 @@ class InteractiveRobotSession:
         print("Follow-up commands continue on the live tabletop state (no reset unless you ask).")
         print("Commands: /scene kitchen|clutter|zoo|cloth | /viz | /reset | /randomize | /jam | /clear | /history | /quit")
         if self.viz.enabled:
-            print("3D Viz ON: cyan=PDE path | gold=RRT escape | violet=fold arc | mint=trail | RGB=target | green/red ring=place | yellow=MIHC force | boxes=3D OBBs")
+            print("3D Trajectories ON: cyan=PDE path | gold=RRT escape | violet=fold arc | mint=executed trail (use `/viz full` for OBBs/forces)")
         if self.scene_opts.scene == "kitchen":
             print("Kitchen tabletop: angled drawer, liquid-filled blue pitcher, bowl, red cube, green gem, purple can, coaster.")
         elif self.scene_opts.scene == "clutter":
@@ -505,10 +505,17 @@ class InteractiveRobotSession:
                 print(f"  {idx}. [{item['status']} in {item['turns']}t] {item['task']}")
             return True
         if cmd == "/viz":
-            self.viz.enabled = not self.viz.enabled
+            if len(parts) >= 2 and parts[1].lower() == "full":
+                self.viz.enabled = True
+                self.viz.show_obstacles = not self.viz.show_obstacles
+                self.viz.show_debug_extras = self.viz.show_obstacles
+                mode = "FULL (trajectories + OBBs + forces)" if self.viz.show_obstacles else "TRAJECTORIES ONLY"
+                print(f"3D visualization mode: {mode}.")
+            else:
+                self.viz.enabled = not self.viz.enabled
+                print(f"3D trajectory visualization {'ENABLED' if self.viz.enabled else 'DISABLED'}.")
             if self.viewer is not None:
                 self.viewer.sync_now()
-            print(f"Live 3D motion-planning & force visualization {'ENABLED' if self.viz.enabled else 'DISABLED'}.")
             return True
         if cmd == "/clear":
             assert self.agent is not None

@@ -58,6 +58,14 @@ def test_motion_viz_renders_pde_rrt_obb_triad_ring_and_force_geoms() -> None:
     viz.update_live_state(np.array([0.40, -0.10, 0.20]), np.array([0.0, 0.0, 5.5]))
     viz.update_live_state(np.array([0.44, -0.05, 0.20]), np.array([0.0, 0.0, 6.0]))
 
+    # Default clean trajectory-only mode renders planned path + goal + trail (zero red obstacle boxes!)
+    n_clean = render_motion_viz_into_scene(scn, viz)
+    assert n_clean >= 4 and scn.ngeom == n_clean
+    assert all(int(scn.geoms[i].type) != int(mujoco.mjtGeom.mjGEOM_BOX) for i in range(n_clean))
+
+    # Optional full debug mode enables OBBs, pose triad, safety rings, and MIHC force arrow
+    viz.show_obstacles = True
+    viz.show_debug_extras = True
     n = render_motion_viz_into_scene(scn, viz)
     assert n >= 30 and scn.ngeom == n and n <= scn.maxgeom
 
