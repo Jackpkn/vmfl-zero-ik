@@ -108,27 +108,54 @@ def extract_deformable_grasp_pose(
     finite3 = np.where(np.isfinite(d3), d3, -1.0)
     end_a_idx = int(np.argmax(finite3))
 
-    # Choose between the two geodesic ends based on caller hint or proximity
+    # Choose between true material extremities based on caller hint or proximity.
+    # For solid 2D cloth sheets (wide in both XY axes with material at center), detect all 4
+    # geometric corners so the parallel gripper drops both fingers into open air outside the
+    # pointed corner instead of hitting flat interior fabric.
     end_a = pts[end_a_idx]
     end_b = pts[end_b_idx]
-    chosen_pt = end_a
-    if prefer_end_near is not None:
-        p_pref = np.asarray(prefer_end_near, dtype=np.float64)
-        chosen_pt = end_a if np.linalg.norm(end_a - p_pref) <= np.linalg.norm(end_b - p_pref) else end_b
-    elif direction_hint is not None and float(np.linalg.norm(direction_hint)) > 0.2:
-        dh = direction_hint / float(np.linalg.norm(direction_hint))
-        chosen_pt = end_a if float(np.dot(end_a, dh)) >= float(np.dot(end_b, dh)) else end_b
+    span_xy = np.ptp(pts_all[:, :2], axis=0)
+    has_center_material = int(np.sum(np.linalg.norm(pts_all[:, :2] - med[None, :2], axis=1) <= 0.024)) >= 6
+    is_cloth_sheet = has_center_material and float(min(span_xy[0], span_xy[1])) >= 0.065
 
-    # Slightly step inward along local strand (~14 mm) so fingertips don't skim off the exact tip pixel
+    if is_cloth_sheet:
+        rel_xy = pts_all[:, :2] - med[None, :2]
+        _, _, vt2 = np.linalg.svd(rel_xy, full_matrices=False)
+        p_maj = rel_xy @ vt2[0]
+        p_min = rel_xy @ vt2[1]
+        s_maj = max(float(np.max(np.abs(p_maj))), 1e-4)
+        s_min = max(float(np.max(np.abs(p_min))), 1e-4)
+        corners = [
+            pts_all[int(np.argmax(sm * (p_maj / s_maj) + sn * (p_min / s_min)))]
+            for sm in (1.0, -1.0)
+            for sn in (1.0, -1.0)
+        ]
+        if direction_hint is not None and float(np.linalg.norm(direction_hint)) > 0.2:
+            dh = direction_hint / float(np.linalg.norm(direction_hint))
+            chosen_pt = max(corners, key=lambda c: float(np.dot(c, dh)))
+        elif prefer_end_near is not None:
+            p_pref = np.asarray(prefer_end_near, dtype=np.float64)
+            chosen_pt = min(corners, key=lambda c: float(np.linalg.norm(c[:2] - p_pref[:2])))
+        else:
+            chosen_pt = corners[0]
+    else:
+        chosen_pt = end_a
+        if direction_hint is not None and float(np.linalg.norm(direction_hint)) > 0.2:
+            dh = direction_hint / float(np.linalg.norm(direction_hint))
+            chosen_pt = end_a if float(np.dot(end_a, dh)) >= float(np.dot(end_b, dh)) else end_b
+        elif prefer_end_near is not None:
+            p_pref = np.asarray(prefer_end_near, dtype=np.float64)
+            chosen_pt = end_a if np.linalg.norm(end_a - p_pref) <= np.linalg.norm(end_b - p_pref) else end_b
+
+    # Slightly step inward along local strand/corner so fingertips don't skim off the exact tip pixel
     dists_to_tip = np.linalg.norm(pts_all - chosen_pt[None, :], axis=1)
-    tip_patch = pts_all[dists_to_tip <= 0.024]
+    tip_patch = pts_all[dists_to_tip <= (0.030 if is_cloth_sheet else 0.024)]
     if tip_patch.shape[0] < 4:
         order = np.argsort(dists_to_tip)
         tip_patch = pts_all[order[: min(8, pts_all.shape[0])]]
 
-    # Use slightly larger inward strand neck (16..55 mm) to resolve strand tangent unambiguously
-    # even when a cloth ribbon is slightly wider than 22 mm!
-    inward_band = pts_all[(dists_to_tip >= 0.016) & (dists_to_tip <= 0.055)]
+    # Use slightly larger inward strand neck (16..55 mm) to resolve strand/corner bisector tangent
+    inward_band = pts_all[(dists_to_tip >= 0.016) & (dists_to_tip <= (0.075 if is_cloth_sheet else 0.055))]
     if inward_band.shape[0] >= 4:
         tangent = np.median(inward_band, axis=0) - chosen_pt
     else:
@@ -136,7 +163,11 @@ def extract_deformable_grasp_pose(
         rel = tip_patch - patch_center_tmp[None, :]
         _, _, vt = np.linalg.svd(rel, full_matrices=False)
         tangent = vt[0]
-    patch_center = np.median(tip_patch, axis=0)
+    patch_center = (
+        0.55 * chosen_pt + 0.45 * np.median(tip_patch, axis=0)
+        if is_cloth_sheet
+        else np.median(tip_patch, axis=0)
+    )
     tangent = tangent - float(np.dot(tangent, table_plane.normal)) * table_plane.normal
     if float(np.linalg.norm(tangent)) < 1e-6:
         tangent = np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -146,12 +177,12 @@ def extract_deformable_grasp_pose(
     y_hint /= max(float(np.linalg.norm(y_hint)), 1e-9)
     proj_y = (tip_patch - patch_center[None, :]) @ y_hint
     strand_width = float(np.percentile(proj_y, 94) - np.percentile(proj_y, 6)) if tip_patch.shape[0] >= 4 else 0.020
-    grip_w = float(np.clip(strand_width + 0.034, 0.042, 0.078))
+    grip_w = float(np.clip(strand_width + (0.042 if is_cloth_sheet else 0.034), 0.042, 0.078))
 
     h_patch = table_plane.signed_height(tip_patch)
     h_top = float(np.percentile(h_patch, 92))
-    # Panda finger pads extend 18 mm below ee_tip; keeping >= 18 mm avoids smashing tabletop
-    h_grasp = max(0.018, 0.55 * h_top)
+    # Panda finger pads extend 18 mm below ee_tip; keep fingertips grazing just above table
+    h_grasp = max(0.020, 0.55 * h_top + 0.011) if is_cloth_sheet else max(0.018, 0.55 * h_top)
     z_plane = -(
         table_plane.offset
         + table_plane.normal[0] * patch_center[0]
@@ -193,16 +224,44 @@ def tension_guarded_deformable_route(
     tz = primitives._table_z
     target = np.asarray(target_pos, dtype=np.float64).reshape(3)
 
-    # Low slack-preserving lift so draped segment glides smoothly without stretching pinned anchors
-    lift_z = float(np.clip(max(st.ee_pos[2] + 0.06, tz + drape_clearance_m), tz + 0.06, tz + 0.24))
+    # Smooth parabolic fold arc: lift cleanly up & over the midpoint so cloth folds in half
+    # without dragging the stationary half across the table (also visualizes the fold arc!).
+    fold_dist = float(np.linalg.norm(target[:2] - start_pos[:2]))
+    apex_z = float(
+        np.clip(
+            max(st.ee_pos[2] + 0.055, tz + drape_clearance_m, tz + 0.42 * fold_dist),
+            tz + 0.065,
+            tz + 0.23,
+        )
+    )
+    mid_xy = 0.5 * (start_pos[:2] + target[:2])
+    apex_goal = np.array([float(mid_xy[0]), float(mid_xy[1]), apex_z], dtype=np.float64)
+    hover_goal = np.array(
+        [float(target[0]), float(target[1]), max(tz + 0.065, float(target[2]) + 0.055)],
+        dtype=np.float64,
+    )
+    viz = getattr(primitives, "viz", None)
+    if viz is not None:
+        ts_arc = np.linspace(0.0, 1.0, 18)
+        arc_pts = np.column_stack(
+            [
+                (1.0 - ts_arc) * start_pos[0] + ts_arc * target[0],
+                (1.0 - ts_arc) * start_pos[1] + ts_arc * target[1],
+                (1.0 - ts_arc) * start_pos[2]
+                + ts_arc * max(tz + 0.022, float(target[2]))
+                + 4.0 * ts_arc * (1.0 - ts_arc) * max(0.04, apex_z - max(start_pos[2], float(target[2]))),
+            ]
+        )
+        viz.set_planned_path(arc_pts, planner_kind="fold_arc", goal_xyz=target)
+
     ev, st, est, pf_1, n1 = primitives._harmonic_transit(
-        np.array([st.ee_pos[0], st.ee_pos[1], lift_z], dtype=np.float64),
+        apex_goal if fold_dist >= 0.06 else np.array([st.ee_pos[0], st.ee_pos[1], apex_z], dtype=np.float64),
         R_carry,
         obstacles=(),
         grip_half_m=grip_cmd,
         max_speed=0.14,
-        pos_tol_m=0.016,
-        max_steps=900,
+        pos_tol_m=0.018,
+        max_steps=primitives._steps(1100),
         unexpected_contact_n=max_tension_n,
         allow_whole_arm_escape=False,
     )
@@ -226,7 +285,6 @@ def tension_guarded_deformable_route(
             steps_taken=total_steps,
         )
 
-    hover_goal = np.array([target[0], target[1], max(lift_z, target[2] + 0.06)], dtype=np.float64)
     ev, st, est, pf_2, n2 = primitives._harmonic_transit(
         hover_goal,
         R_carry,
@@ -235,7 +293,7 @@ def tension_guarded_deformable_route(
         grip_half_m=grip_cmd,
         max_speed=0.15,
         pos_tol_m=0.016,
-        max_steps=2000,
+        max_steps=primitives._steps(2000),
         unexpected_contact_n=max_tension_n,
         check_slip=False,
         allow_whole_arm_escape=True,
@@ -310,11 +368,46 @@ def tension_guarded_deformable_route(
     total_steps += nd
 
     if release_on_place:
+        # Smooth release + straight vertical retreat so fingertips never pull the folded cloth edge open
+        st, est = primitives._compliant_hold(steps=primitives._steps(40), grip_half_m=grip_cmd)
         primitives._held_grip_half_m = 0.04
+        primitives._held_bottom_offset_m = 0.0
         primitives._held_payload_local_spheres = []
         primitives._held_obj_points_world = None
-        st, est = primitives._compliant_hold(steps=primitives._steps(110), grip_half_m=0.04)
-        total_steps += primitives._steps(110)
+        open_steps = primitives._steps(130)
+        p_rel = st.ee_pos.copy()
+        K_rel = np.diag([45.0, 45.0, 55.0])
+        for o_step in range(open_steps):
+            frac = min(1.0, (o_step + 1) / float(max(open_steps, 1)))
+            g_open = grip_cmd + frac * (0.04 - grip_cmd)
+            v_des_r = np.clip(3.5 * (p_rel - st.ee_pos), -0.04, 0.04)
+            tau_r = primitives.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des_r,
+                K_spd=K_rel,
+                R_des=R_carry,
+                kp_ori_override=45.0,
+            )
+            st, est = primitives._step_physics(tau_r, g_open)
+        total_steps += primitives._steps(40) + open_steps
+        retreat_z = min(tz + 0.36, float(st.ee_pos[2]) + 0.09)
+        _, st, est, _, n_ret = primitives._harmonic_transit(
+            np.array([float(st.ee_pos[0]), float(st.ee_pos[1]), retreat_z], dtype=np.float64),
+            R_carry,
+            obstacles=(),
+            grip_half_m=0.04,
+            max_speed=0.16,
+            pos_tol_m=0.015,
+            max_steps=primitives._steps(800),
+            allow_whole_arm_escape=False,
+        )
+        total_steps += n_ret
 
     return PhysicalExecutionResult(
         primitive="deformable_route",

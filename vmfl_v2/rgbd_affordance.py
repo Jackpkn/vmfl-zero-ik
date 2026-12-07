@@ -928,11 +928,26 @@ class RGBDAffordanceSynthesizer:
         if aff == "deformable_end":
             from vmfl_v2.deformable_skills import extract_deformable_grasp_pose
 
+            # Grow to the full connected deformable sheet/strand in 3D so tight corner/edge boxes
+            # still see the full geometry and select a true free-air exterior corner/tip!
+            if non_arm_full_cache is None:
+                non_arm_full_cache = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            all_fg_def = rgbd.points_world[non_arm_full_cache]
+            all_fg_def = all_fg_def[plane.signed_height(all_fg_def) > fg_thresh]
+            seed_def = np.median(full_obj_pts, axis=0)
+            def_pts = (
+                self._isolate_core_cluster(all_fg_def, seed_def, jump_radius_m=0.036, max_radius_m=0.24)
+                if all_fg_def.shape[0] >= 6
+                else full_obj_pts
+            )
+            if def_pts.shape[0] < full_obj_pts.shape[0]:
+                def_pts = full_obj_pts
             return extract_deformable_grasp_pose(
-                full_obj_pts,
+                def_pts,
                 plane,
                 ref_ee_rot=ref_rot,
                 direction_hint=dir_vec,
+                prefer_end_near=(box_center_3d if dir_vec is None else None),
             )
 
         # Upper-cap isolation for stacked objects: only slice the top 28 mm cap when lower points

@@ -465,36 +465,57 @@ def build_soft_cloth_spec(
     total_mass_kg: float = 0.12,
     bend_stiffness: float = 0.012,
     bend_damping: float = 0.025,
+    bend_frictionloss: float = 0.0,
+    thickness_z: float = 0.0105,
+    body_rgba: Sequence[float] = (0.78, 0.24, 0.74, 1.0),
+    wing_rgba: Sequence[float] | None = None,
+    hem_rgba: Sequence[float] | None = None,
 ) -> mujoco.MjSpec:
-    """Compliant articulated cloth/pouch sheet built cleanly with hinges + soft contact.
+    """Compliant articulated cloth/towel sheet built cleanly with hinges + soft contact.
 
     Uses multi-link compliant fabric ribs along both axes so MuJoCo's CPU ``mj_multiRay``
     observes real shifting RGB-D geometry (unlike ``<flexcomp>``, which returns ``geom=-1``
-    on ``mj_multiRay``), while curling/draping smoothly under gravity and pinch pulls.
+    on ``mj_multiRay``), while curling, draping, and folding smoothly under gravity and pinch pulls.
     """
     spec = mujoco.MjSpec()
     spec.modelname = "soft_cloth"
-    rgba = [0.78, 0.24, 0.74, 1.0]
+    rgba_main = [float(v) for v in body_rgba]
+    rgba_wing = [float(v) for v in wing_rgba] if wing_rgba is not None else [
+        max(0.0, rgba_main[0] - 0.08),
+        max(0.0, rgba_main[1] - 0.04),
+        max(0.0, rgba_main[2] - 0.08),
+        rgba_main[3],
+    ]
+    rgba_hem = [float(v) for v in hem_rgba] if hem_rgba is not None else rgba_main
     friction = [0.95, 0.06, 0.015]
     cloth_solref = [0.008, 1.2]
     node_mass = float(total_mass_kg) / float(max(1, n_x * n_y))
+    hz_spine = float(thickness_z)
+    hz_wing = max(0.0055, 0.85 * hz_spine)
 
     # Central spine along X + flexible side wings along +-Y on every spine segment
     center_j = n_y // 2
     prev_body = None
+    prev_wings: dict[tuple[str, int], Any] = {}
     for ix in range(n_x):
+        is_hem = (ix == 0) or (ix == n_x - 1)
         if ix == 0:
-            b = spec.worldbody.add_body(name=f"spine_{ix}", pos=[-0.5 * (n_x - 1) * patch_step_x, 0.0, 0.011])
+            b = spec.worldbody.add_body(
+                name=f"spine_{ix}",
+                pos=[-0.5 * (n_x - 1) * patch_step_x, 0.0, hz_spine + 0.0005],
+            )
             b.add_freejoint(name="free")
         else:
             b = prev_body.add_body(name=f"spine_{ix}", pos=[patch_step_x, 0.0, 0.0])
-            b.add_joint(
+            j_sp = b.add_joint(
                 name=f"flex_x_{ix}",
                 type=mujoco.mjtJoint.mjJNT_BALL,
                 stiffness=float(bend_stiffness),
                 damping=float(bend_damping),
                 armature=0.001,
             )
+            if bend_frictionloss > 0.0:
+                j_sp.frictionloss = float(bend_frictionloss)
             spec.add_exclude(bodyname1=prev_body.name, bodyname2=b.name)
         b.mass = node_mass
         b.ipos = [0.0, 0.0, 0.0]
@@ -503,33 +524,38 @@ def build_soft_cloth_spec(
             name=f"c_{ix}_{center_j}",
             type=mujoco.mjtGeom.mjGEOM_BOX,
             pos=[0.0, 0.0, 0.0],
-            size=[0.46 * patch_step_x, 0.46 * patch_step_y, 0.0105],
+            size=[0.46 * patch_step_x, 0.46 * patch_step_y, hz_spine],
             mass=0.0,
             friction=friction,
             condim=4,
             solref=cloth_solref,
             solimp=_SOLIMP,
-            rgba=rgba,
+            rgba=rgba_hem if is_hem else rgba_main,
             contype=1,
             conaffinity=1,
             group=1,
         )
         # Side drape flaps (+Y and -Y hinged ribbons off each spine segment)
+        cur_wings: dict[tuple[str, int], Any] = {}
         for sign, side_tag in ((1.0, "pos"), (-1.0, "neg")):
             parent_wing = b
             steps_out = (n_y - 1 - center_j) if sign > 0 else center_j
             for k in range(1, steps_out + 1):
                 wb = parent_wing.add_body(name=f"wing_{ix}_{side_tag}_{k}", pos=[0.0, sign * patch_step_y, 0.0])
-                wb.add_joint(
+                j_w = wb.add_joint(
                     name=f"flex_y_{ix}_{side_tag}_{k}",
                     type=mujoco.mjtJoint.mjJNT_HINGE,
                     axis=[1.0, 0.0, 0.0],
-                    range=[-2.6, 2.6],
+                    range=[-2.8, 2.8],
                     stiffness=float(bend_stiffness),
                     damping=float(bend_damping),
                     armature=0.0008,
                 )
+                if bend_frictionloss > 0.0:
+                    j_w.frictionloss = float(bend_frictionloss)
                 spec.add_exclude(bodyname1=parent_wing.name, bodyname2=wb.name)
+                if (side_tag, k) in prev_wings:
+                    spec.add_exclude(bodyname1=prev_wings[(side_tag, k)].name, bodyname2=wb.name)
                 wb.mass = node_mass
                 wb.ipos = [0.0, 0.0, 0.0]
                 wb.inertia = [1.5e-6, 1.5e-6, 2.0e-6]
@@ -537,18 +563,20 @@ def build_soft_cloth_spec(
                     name=f"w_{ix}_{side_tag}_{k}",
                     type=mujoco.mjtGeom.mjGEOM_BOX,
                     pos=[0.0, 0.0, 0.0],
-                    size=[0.44 * patch_step_x, 0.46 * patch_step_y, 0.0085],
+                    size=[0.44 * patch_step_x, 0.46 * patch_step_y, hz_wing],
                     mass=0.0,
                     friction=friction,
                     condim=4,
                     solref=cloth_solref,
                     solimp=_SOLIMP,
-                    rgba=[0.70, 0.20, 0.66, 1.0],
+                    rgba=rgba_hem if is_hem else rgba_wing,
                     contype=1,
                     conaffinity=1,
                     group=1,
                 )
+                cur_wings[(side_tag, k)] = wb
                 parent_wing = wb
+        prev_wings = cur_wings
         prev_body = b
     return spec
 

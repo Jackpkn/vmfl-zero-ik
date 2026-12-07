@@ -64,11 +64,14 @@ AVAILABLE PRIMITIVES:
              "params": {"angle_rad": 2.0, "rate": 0.70}
 
 7. "deformable_route":
-   Move/drape a currently held flexible strand/edge endpoint safely onto a target zone
-   with low drape height and 1 kHz MIHC tension ceiling (use after grasping "deformable_end").
+   Move, fold, or drape a currently held flexible cloth/garment edge or strand smoothly along a
+   parabolic fold arc onto a target zone with tension protection (use after grasping "deformable_end").
+   To fold a cloth/towel in half: first call "approach_and_grasp" with "affordance_type": "deformable_end"
+   and a tight "box_yxyx" on ONE edge/hem (or "direction" pointing toward that end), then call
+   "deformable_route" with "box_yxyx" on the OPPOSITE edge/hem.
    Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (destination target),
              "affordance_type": "flat_surface",
-             "params": {"drape_clearance_m": 0.075, "max_tension_n": 9.0}
+             "params": {"drape_clearance_m": 0.085, "max_tension_n": 9.0}
 
 8. "move_blocker":
    Grasp a clutter/blocking object ("target_id" or "box_yxyx") and automatically relocate it to
