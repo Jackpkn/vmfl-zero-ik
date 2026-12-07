@@ -106,6 +106,7 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
     DEFAULT_MODELS: tuple[str, ...] = (
         "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
     )
 
@@ -284,26 +285,50 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
 class GeminiVisionBackend(VLMReasonerBackend):
     """Heavy reasoning backend via Google AI Studio REST API (``GEMINI_API_KEY``)."""
 
+    DEFAULT_MODELS: tuple[str, ...] = (
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+    )
+
     def __init__(
         self,
         *,
         model: str | None = None,
         api_key: str | None = None,
+        thinking_level: str = "MEDIUM",
         draw_grid: bool = True,
         timeout_s: float = 45.0,
     ) -> None:
-        self.model = model or _lookup_secret(("GEMINI_MODEL",)) or "gemini-4-argon"
+        self.model = model or _lookup_secret(("GEMINI_MODEL",)) or self.DEFAULT_MODELS[0]
         self._api_key = api_key or _lookup_secret(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+        self.thinking_level = str(thinking_level)
         self.draw_grid = bool(draw_grid)
         self.timeout_s = float(timeout_s)
+        self._last_served_model: str = self.model
+        self._cooldown_until: dict[str, float] = {}
 
     @property
     def name(self) -> str:
-        return f"gemini_vision:{self.model}"
+        return f"gemini_vision:{self._last_served_model}"
 
     @classmethod
     def is_available(cls) -> bool:
         return bool(_lookup_secret(("GEMINI_API_KEY", "GOOGLE_API_KEY")))
+
+    def _generation_config(self, target_model: str) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "temperature": 0.1,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+        }
+        m_low = target_model.lower()
+        if any(k in m_low for k in ("gemini-4", "gemini-3", "argon", "hydrogen", "carbon")):
+            cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        elif "2.5" in m_low:
+            cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        return cfg
 
     def decide_next_action(
         self,
@@ -350,17 +375,35 @@ class GeminiVisionBackend(VLMReasonerBackend):
             )
         parts.append({"text": user_text})
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "system_instruction": {"parts": [{"text": GENERIC_PHYSICAL_REASONER_PROMPT}]},
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": 2048,
-                "responseMimeType": "application/json",
-            },
-        }
-        resp = requests.post(url, params={"key": self._api_key}, json=payload, timeout=self.timeout_s)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini Vision API failed (HTTP {resp.status_code}): {resp.text[:320]}")
-        return parse_vlm_json_decision(_extract_non_thought_text(resp.json()))
+        candidates = [self.model] + [m for m in self.DEFAULT_MODELS if m != self.model]
+        now = time.time()
+        ordered = [m for m in candidates if now >= self._cooldown_until.get(m, 0.0)]
+        cooled = [m for m in candidates if m not in ordered]
+        candidates = ordered + cooled
+
+        last_err = ""
+        for cand_model in candidates:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
+            payload = {
+                "system_instruction": {"parts": [{"text": GENERIC_PHYSICAL_REASONER_PROMPT}]},
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": self._generation_config(cand_model),
+            }
+            resp = None
+            max_attempts = 2 if cand_model == candidates[0] else 1
+            for attempt in range(max_attempts):
+                resp = requests.post(url, params={"key": self._api_key}, json=payload, timeout=self.timeout_s)
+                if resp.status_code == 200:
+                    self._last_served_model = cand_model
+                    self._cooldown_until.pop(cand_model, None)
+                    return parse_vlm_json_decision(_extract_non_thought_text(resp.json()))
+                last_err = f"model={cand_model} HTTP {resp.status_code}: {resp.text[:240]}"
+                if resp.status_code in (429, 503) and attempt + 1 < max_attempts:
+                    time.sleep(1.5)
+                    continue
+                if resp.status_code == 429:
+                    self._cooldown_until[cand_model] = time.time() + 45.0
+                break
+            if resp is not None and resp.status_code not in (404, 429, 503):
+                break
+        raise RuntimeError(f"Gemini Vision API failed ({last_err})")

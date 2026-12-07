@@ -42,7 +42,7 @@ def create_vlm_backend(
     if m == "vertex":
         return VertexAIGeminiBackend(model=model, thinking_level=thinking_level)
     if m == "gemini":
-        return GeminiVisionBackend(model=model)
+        return GeminiVisionBackend(model=model, thinking_level=thinking_level)
     if m == "anthropic":
         return AnthropicClaudeBackend(model=model, base_url=base_url)
     if m == "openai":
@@ -55,7 +55,7 @@ def create_vlm_backend(
         if VertexAIGeminiBackend.is_available():
             return VertexAIGeminiBackend(model=model, thinking_level=thinking_level)
         if GeminiVisionBackend.is_available():
-            return GeminiVisionBackend(model=model)
+            return GeminiVisionBackend(model=model, thinking_level=thinking_level)
         if AnthropicClaudeBackend.is_available():
             return AnthropicClaudeBackend(model=model, base_url=base_url)
         if OpenAICompatibleVLMBackend.is_available():
