@@ -105,6 +105,7 @@ class ClosedLoopPhysicalReasoner:
         enable_live_tracking: bool = True,
         enable_auto_extrinsic_cal: bool = True,
         enable_som_overlay: bool = True,
+        viz: Any = None,
     ) -> None:
         if not isinstance(boundary, RobotSensorBoundary):
             raise TypeError(
@@ -128,6 +129,9 @@ class ClosedLoopPhysicalReasoner:
         self.enable_som_overlay = bool(enable_som_overlay)
         self.scene_memory = PersistentSceneMemory()
         self._extrinsic_corr: dict[str, ExtrinsicCorrection3D] = {}
+        self.viz = viz
+        if viz is not None:
+            self.primitives.viz = viz
 
     def find_free_placement_slot(
         self,
@@ -304,6 +308,10 @@ class ClosedLoopPhysicalReasoner:
             )
             som_detections: list[SoMDetection] = build_som_detections(rgbd, pre_obbs)
             som_by_id = {d.mark_id: d for d in som_detections}
+            if self.viz is not None and self.viz.enabled:
+                self.viz.set_obstacles(pre_obbs)
+                self.viz.set_placement_footprint(None)
+                self.viz.update_live_state(proprio.ee_pos, None)
             self.scene_memory.update_from_detections(
                 turn,
                 som_detections,
@@ -350,6 +358,10 @@ class ClosedLoopPhysicalReasoner:
                     )
                     if free_box is not None:
                         proprio_summary["free_placement_box_yxyx"] = list(free_box)
+                    if self.viz is not None and self.viz.enabled:
+                        self.viz.set_free_slot(slot_hint.world_xyz, radius_m=max(0.032, held_rad_now))
+            elif self.viz is not None and self.viz.enabled:
+                self.viz.set_free_slot(None)
 
             # 2. Ask pluggable VLM backend for next universal primitive (Dual-View + SoM + Scene Memory!)
             if on_turn_status is not None:
@@ -502,6 +514,8 @@ class ClosedLoopPhysicalReasoner:
                         direction_hint=decision.direction,
                         extra_points_world=aux_fg_pts,
                     )
+                    if self.viz is not None and self.viz.enabled:
+                        self.viz.set_target_pose(pose_6d.position, pose_6d.rotation)
                     obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
                         rgbd,
                         proprio,
@@ -648,6 +662,15 @@ class ClosedLoopPhysicalReasoner:
                             allow_stacking=allow_stacking,
                             targeted_object_id=decision.target_id,
                         )
+                        if self.viz is not None and self.viz.enabled:
+                            self.viz.set_target_pose(pose_6d.position, pose_6d.rotation)
+                            self.viz.set_placement_footprint(
+                                pose_6d.position,
+                                radius_m=held_rad_c + 0.010,
+                                is_safe=safety.is_safe,
+                            )
+                            if safety.suggested_slot_xyz is not None:
+                                self.viz.set_free_slot(safety.suggested_slot_xyz, radius_m=max(0.032, held_rad_c))
                         if not safety.is_safe:
                             exec_result = PhysicalExecutionResult(
                                 primitive="guarded_transport_and_place",
@@ -986,12 +1009,15 @@ class ClosedLoopPhysicalReasoner:
                         exclude_cluster_points=self.primitives._held_obj_points_world,
                         precomputed_fg_pts=pre_fg_pts,
                     )
+                    if self.viz is not None and self.viz.enabled:
+                        self.viz.set_target_pose(pose_6d.position, pose_6d.rotation)
                     exec_result = tension_guarded_deformable_route(
                         self.primitives,
                         pose_6d.position,
                         obstacles=obstacles,
-                        drape_clearance_m=float(decision.params.get("drape_clearance_m", 0.075)),
-                        max_tension_n=float(decision.params.get("max_tension_n", 9.0)),
+                        esdf=scene_esdf,
+                        drape_clearance_m=float(decision.params.get("drape_clearance_m", 0.095)),
+                        max_tension_n=float(decision.params.get("max_tension_n", 14.0)),
                         release_on_place=bool(decision.params.get("release_on_place", True)),
                     )
 

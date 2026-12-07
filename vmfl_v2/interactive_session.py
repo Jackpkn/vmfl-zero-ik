@@ -37,13 +37,14 @@ import numpy as np
 
 from vmfl_v2.closed_loop_agent import ClosedLoopPhysicalReasoner, EpisodeTrace
 from vmfl_v2.kitchen_env import SE3KitchenEnv
+from vmfl_v2.motion_viz import MotionVizState, render_motion_viz_into_scene
 from vmfl_v2.run_live_reasoner import build_scene_config, setup_jammed_drawer_scene
 from vmfl_v2.sensor_boundary import RealRobotSensorBoundary
 from vmfl_v2.video_recorder import DualViewMP4Recorder
 from vmfl_v2.vlm_reasoner import VLMPlanDecision, VLMReasonerBackend, create_vlm_backend
 
 
-AVAILABLE_SCENES: tuple[str, ...] = ("kitchen", "clutter", "zoo")
+AVAILABLE_SCENES: tuple[str, ...] = ("kitchen", "clutter", "zoo", "cloth")
 _OBSERVATION_Q = np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905], dtype=np.float64)
 
 
@@ -133,6 +134,42 @@ def build_interactive_env(opts: SceneSpecOptions) -> Any:
         env.reset(q_init=_OBSERVATION_Q, settle_steps=max(25, int(round(0.05 / dt))))
         return env
 
+    if sc == "cloth":
+        rng = np.random.default_rng(int(opts.seed))
+        cloth_yaw = float(rng.uniform(-25.0, 25.0)) if opts.randomize_scene else 0.0
+        placements = [
+            ZooPlacement(
+                "soft_cloth",
+                "towel_",
+                (0.46, -0.02, 0.0),
+                yaw_deg=cloth_yaw,
+                params={
+                    "n_x": 6,
+                    "n_y": 3,
+                    "patch_step_x": 0.034,
+                    "patch_step_y": 0.036,
+                    "total_mass_kg": 0.22,
+                    "bend_stiffness": 0.0004,
+                    "bend_damping": 0.008,
+                    "bend_frictionloss": 0.0018,
+                    "thickness_z": 0.0080,
+                    "body_rgba": (0.16, 0.52, 0.84, 1.0),
+                    "wing_rgba": (0.14, 0.48, 0.78, 1.0),
+                    "hem_rgba": (0.09, 0.34, 0.68, 1.0),
+                },
+            ),
+        ]
+        env = Sim2RealWorkcellEnv(
+            placements,
+            sensor_noise=noise_cfg,
+            physics_mismatch=mismatch_cfg,
+            include_target_bowl=False,
+            seed=opts.seed,
+            timestep=dt,
+        )
+        env.reset(q_init=_OBSERVATION_Q, settle_steps=max(25, int(round(0.05 / dt))))
+        return env
+
     raise ValueError(f"Unknown scene {opts.scene!r}; choose from {AVAILABLE_SCENES}")
 
 
@@ -145,6 +182,7 @@ class InteractiveMuJoCoViewer:
         *,
         speed: float = 2.0,
         sync_stride: int | None = None,
+        viz: MotionVizState | None = None,
     ) -> None:
         self.env = env
         self.speed = max(0.05, float(speed))
@@ -152,6 +190,7 @@ class InteractiveMuJoCoViewer:
             self.sync_stride = max(1, int(round(0.032 / max(float(env.dt), 1e-4))))
         else:
             self.sync_stride = max(1, int(sync_stride))
+        self.viz = viz
         self._viewer: Any = None
         self._orig_step: Any = None
         self._orig_capture_rgbd: Any = None
@@ -191,6 +230,8 @@ class InteractiveMuJoCoViewer:
                 if self._steps % self.sync_stride == 0:
                     if not self.is_running():
                         raise KeyboardInterrupt("MuJoCo viewer window closed by user.")
+                    if self.viz is not None:
+                        render_motion_viz_into_scene(self._viewer.user_scn, self.viz)
                     self._viewer.sync()
                     now = time.perf_counter()
                     remain = target_dt - (now - self._last_wall)
@@ -217,6 +258,8 @@ class InteractiveMuJoCoViewer:
             if self._lock.acquire(blocking=False):
                 try:
                     if self._viewer is not None and self._viewer.is_running():
+                        if self.viz is not None:
+                            render_motion_viz_into_scene(self._viewer.user_scn, self.viz)
                         self._viewer.sync()
                 except Exception:
                     pass
@@ -227,6 +270,8 @@ class InteractiveMuJoCoViewer:
     def sync_now(self) -> None:
         with self._lock:
             if self._viewer is not None and self._viewer.is_running():
+                if self.viz is not None:
+                    render_motion_viz_into_scene(self._viewer.user_scn, self.viz)
                 self._viewer.sync()
 
     def close(self) -> None:
@@ -263,6 +308,7 @@ class InteractiveRobotSession:
         max_turns: int = 24,
         record_path: str | None = None,
         video_stride: int = 80,
+        enable_viz: bool = True,
     ) -> None:
         self.backend = backend
         self.scene_opts = scene_opts
@@ -273,6 +319,7 @@ class InteractiveRobotSession:
         self.max_turns = int(max_turns)
         self.record_path = record_path
         self.video_stride = int(video_stride)
+        self.viz = MotionVizState(enabled=bool(enable_viz and not headless))
 
         self.env: Any = None
         self.boundary: RealRobotSensorBoundary | None = None
@@ -293,7 +340,9 @@ class InteractiveRobotSession:
             self.backend,
             img_width=self.img_width,
             img_height=self.img_height,
+            viz=self.viz,
         )
+        self.viz.clear_turn()
         self.session_tasks.clear()
 
         if self.record_path:
@@ -307,7 +356,7 @@ class InteractiveRobotSession:
             self.recorder.start()
 
         if not self.headless:
-            self.viewer = InteractiveMuJoCoViewer(self.env, speed=self.speed)
+            self.viewer = InteractiveMuJoCoViewer(self.env, speed=self.speed, viz=self.viz)
             self.viewer.start()
 
     def close_io(self) -> None:
@@ -429,13 +478,17 @@ class InteractiveRobotSession:
         print("======================================================================")
         print("Type ANY complex multi-step natural-language instruction and press Enter.")
         print("Follow-up commands continue on the live tabletop state (no reset unless you ask).")
-        print("Commands: /scene kitchen|clutter|zoo | /reset | /randomize | /jam | /clear | /history | /quit")
+        print("Commands: /scene kitchen|clutter|zoo|cloth | /viz | /reset | /randomize | /jam | /clear | /history | /quit")
+        if self.viz.enabled:
+            print("3D Viz ON: cyan=PDE path | gold=RRT escape | violet=fold arc | mint=trail | RGB=target | green/red ring=place | yellow=MIHC force | boxes=3D OBBs")
         if self.scene_opts.scene == "kitchen":
             print("Kitchen tabletop: angled drawer, liquid-filled blue pitcher, bowl, red cube, green gem, purple can, coaster.")
         elif self.scene_opts.scene == "clutter":
             print("Clutter tabletop: 10 packed objects (green box, tall glass, 2 mugs, 2 stacked bowls, 4 boxes).")
         elif self.scene_opts.scene == "zoo":
             print("Zoo tabletop: tall glass, handled mug, stacked bowls, cargo box, drawer, soft cloth, receiving bowl.")
+        elif self.scene_opts.scene == "cloth":
+            print("Cloth folding tabletop: foldable soft blue towel (20x11 cm) with cream end hems — try 'Fold the cloth in half'!")
 
     def _handle_command(self, cmd_line: str) -> bool:
         parts = cmd_line.split()
@@ -450,6 +503,12 @@ class InteractiveRobotSession:
                 print("(No completed tasks in this session yet.)")
             for idx, item in enumerate(self.session_tasks, 1):
                 print(f"  {idx}. [{item['status']} in {item['turns']}t] {item['task']}")
+            return True
+        if cmd == "/viz":
+            self.viz.enabled = not self.viz.enabled
+            if self.viewer is not None:
+                self.viewer.sync_now()
+            print(f"Live 3D motion-planning & force visualization {'ENABLED' if self.viz.enabled else 'DISABLED'}.")
             return True
         if cmd == "/clear":
             assert self.agent is not None
@@ -534,6 +593,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task", default=None, help="Optional initial natural-language task to run immediately")
     parser.add_argument("--stay-open", action="store_true", help="Drop into interactive Task> REPL after --task finishes")
     parser.add_argument("--headless", action="store_true", help="Run without interactive 3D GUI window")
+    parser.add_argument("--no-viz", action="store_true", help="Disable live 3D motion-planning, OBB, and MIHC force overlays")
     parser.add_argument("--record", default=None, help="Optional dual-view H.264 MP4 output path")
     args = parser.parse_args(raw_argv)
 
@@ -562,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
         speed=float(args.speed),
         max_turns=int(args.max_turns),
         record_path=args.record,
+        enable_viz=(not bool(args.no_viz)),
     )
 
     if args.task:

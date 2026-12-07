@@ -267,6 +267,8 @@ class UniversalSE3Primitives:
             boundary.get_proprioception
         ).parameters
         self._sysid_step_ctr: int = 0
+        self._viz_step_ctr: int = 0
+        self.viz: Any = None
         self.reset_internal_state()
 
     def held_payload_radius_m(self) -> float:
@@ -347,6 +349,10 @@ class UniversalSE3Primitives:
                     if qddot_inf < 2.2 and float(np.max(np.abs(est.tau_ext_sustained))) > 0.15:
                         self.sysid.update_free_air(st.qdot, est.tau_ext_sustained)
         self._prev_qdot = st.qdot.copy()
+        if self.viz is not None and self.viz.enabled:
+            self._viz_step_ctr += 1
+            if (self._viz_step_ctr & 7) == 0:
+                self.viz.update_live_state(st.ee_pos, est.ee_force_sustained if est.ready else None)
         return st, est
 
     def _evaluate_slip_and_modulate(
@@ -631,6 +637,10 @@ class UniversalSE3Primitives:
                     esdf=esdf,
                 )
                 if rrt_plan.success and len(rrt_plan.waypoints_q) >= 2:
+                    if self.viz is not None and self.viz.enabled:
+                        rrt_xyz = [self.boundary.compute_arm_kinematics(wq)[0] for wq in rrt_plan.waypoints_q]
+                        self.viz.set_planned_path(rrt_xyz, planner_kind="rrt_connect", goal_xyz=goal)
+                        self.viz.set_obstacles(obstacles)
                     return self._execute_joint_waypoints_torque(
                         rrt_plan.waypoints_q,
                         goal,
@@ -647,6 +657,13 @@ class UniversalSE3Primitives:
                     )
 
         R_start = st.ee_rot.copy()
+        if self.viz is not None and self.viz.enabled:
+            from vmfl_v2.motion_viz import trace_harmonic_streamline
+
+            stream_pts = trace_harmonic_streamline(self.pde, u_grid, st.ee_pos, goal)
+            self.viz.set_planned_path(stream_pts, planner_kind="harmonic_pde", goal_xyz=goal)
+            if obstacles:
+                self.viz.set_obstacles(obstacles)
         e_R_total = so3_log_error(R_des, R_start)
         theta_total = float(np.linalg.norm(e_R_total))
         rot_axis_total = e_R_total / max(theta_total, 1e-9)
