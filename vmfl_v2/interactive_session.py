@@ -17,7 +17,7 @@ Usage on macOS (automatically re-execs under ``mjpython`` for interactive GUI):
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import sys
@@ -57,19 +57,22 @@ class SceneSpecOptions:
     randomize_scene: bool = False
     seed: int = 42
     regime: str = "S0_Nominal"
+    timestep: float = 0.002
 
 
 def build_interactive_env(opts: SceneSpecOptions) -> Any:
     """Construct a live physical MuJoCo workcell for ``kitchen``, ``clutter``, or ``zoo``."""
     sc = opts.scene.strip().lower()
+    dt = max(0.0005, min(0.004, float(opts.timestep)))
     if sc == "kitchen":
         cfg = build_scene_config(
             drawer_yaw_deg=opts.drawer_yaw_deg,
             randomize_scene=opts.randomize_scene,
             seed=opts.seed,
         )
+        cfg = replace(cfg, timestep=dt)
         env = SE3KitchenEnv(cfg)
-        env.reset(q_init=_OBSERVATION_Q, settle_steps=40)
+        env.reset(q_init=_OBSERVATION_Q, settle_steps=max(20, int(round(0.04 / dt))))
         if opts.jammed_drawer:
             setup_jammed_drawer_scene(env)
         return env
@@ -91,8 +94,9 @@ def build_interactive_env(opts: SceneSpecOptions) -> Any:
             disturbances=dist_mgr,
             include_target_bowl=include_bowl,
             seed=opts.seed,
+            timestep=dt,
         )
-        env.reset(q_init=_OBSERVATION_Q, settle_steps=50)
+        env.reset(q_init=_OBSERVATION_Q, settle_steps=max(25, int(round(0.05 / dt))))
         return env
 
     if sc == "zoo":
@@ -124,8 +128,9 @@ def build_interactive_env(opts: SceneSpecOptions) -> Any:
             include_target_bowl=True,
             target_bowl_pos=(0.56, 0.21),
             seed=opts.seed,
+            timestep=dt,
         )
-        env.reset(q_init=_OBSERVATION_Q, settle_steps=50)
+        env.reset(q_init=_OBSERVATION_Q, settle_steps=max(25, int(round(0.05 / dt))))
         return env
 
     raise ValueError(f"Unknown scene {opts.scene!r}; choose from {AVAILABLE_SCENES}")
@@ -139,11 +144,14 @@ class InteractiveMuJoCoViewer:
         env: Any,
         *,
         speed: float = 2.0,
-        sync_stride: int = 32,
+        sync_stride: int | None = None,
     ) -> None:
         self.env = env
         self.speed = max(0.05, float(speed))
-        self.sync_stride = max(1, int(sync_stride))
+        if sync_stride is None:
+            self.sync_stride = max(1, int(round(0.032 / max(float(env.dt), 1e-4))))
+        else:
+            self.sync_stride = max(1, int(sync_stride))
         self._viewer: Any = None
         self._orig_step: Any = None
         self._orig_capture_rgbd: Any = None
@@ -521,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--regime", default="S0_Nominal", help="Sim2Real stress regime for clutter/zoo scenes")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--speed", type=float, default=2.0, help="Live 3D playback speed (e.g. 1.0 or 2.0)")
+    parser.add_argument("--timestep", type=float, default=0.002, help="Physics timestep in seconds (0.002 = 500 Hz interactive, 0.001 = 1 kHz)")
     parser.add_argument("--max-turns", type=int, default=24, help="Max closed-loop turns per user task")
     parser.add_argument("--task", default=None, help="Optional initial natural-language task to run immediately")
     parser.add_argument("--stay-open", action="store_true", help="Drop into interactive Task> REPL after --task finishes")
@@ -544,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
         randomize_scene=bool(args.randomize_scene),
         seed=int(args.seed),
         regime=str(args.regime),
+        timestep=float(args.timestep),
     )
     session = InteractiveRobotSession(
         backend,

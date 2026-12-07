@@ -65,8 +65,8 @@ class LiveRGBDTargetTracker:
         boundary: RobotSensorBoundary,
         signature: TargetVisualSignature,
         *,
-        img_width: int = 120,
-        img_height: int = 90,
+        img_width: int = 96,
+        img_height: int = 72,
         frame_transform_fn: Callable[[SanitizedRGBDFrame], SanitizedRGBDFrame] | None = None,
     ) -> None:
         self.boundary = boundary
@@ -88,8 +88,8 @@ class LiveRGBDTargetTracker:
         proprio: ProprioceptiveState | None = None,
         *,
         coord_scale: float = 1000.0,
-        img_width: int = 120,
-        img_height: int = 90,
+        img_width: int = 96,
+        img_height: int = 72,
         frame_transform_fn: Callable[[SanitizedRGBDFrame], SanitizedRGBDFrame] | None = None,
     ) -> "LiveRGBDTargetTracker":
         """Build tracker state purely from the initial camera observation + VLM 2D box."""
@@ -190,7 +190,11 @@ class LiveRGBDTargetTracker:
         """Capture fresh RGB-D frame and return updated 3D goal XYZ (or ``None`` if occluded)."""
         if not self.sig.trackable:
             return None
-        p_st = proprio or self.boundary.get_proprioception()
+        p_st = (
+            proprio
+            if (proprio is not None and proprio.arm_link_spheres)
+            else self.boundary.get_proprioception()
+        )
         rgbd = self.boundary.capture_rgbd(
             camera_name=self.sig.camera_name,
             width=self.img_width,
