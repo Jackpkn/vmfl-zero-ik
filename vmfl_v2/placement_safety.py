@@ -16,7 +16,7 @@ import numpy as np
 
 from vmfl_v2.esdf_grid import FreePlacementSlot, find_free_placement_slot
 from vmfl_v2.rgbd_affordance import TablePlane, _non_arm_point_mask
-from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame
+from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame, project_world_points_to_image
 
 
 @dataclass(frozen=True)
@@ -96,15 +96,9 @@ def project_world_disk_to_box_yxyx(
     )
     pts_w = np.vstack([c[None, :], ring])
 
-    p_cam = (pts_w - rgbd.cam_pos[None, :]) @ rgbd.cam_mat
-    z_cam = -p_cam[:, 2]
-    if not np.all(z_cam > 0.05):
+    v_norm, u_norm, in_front = project_world_points_to_image(rgbd, pts_w, min_depth_m=0.05)
+    if not np.all(in_front):
         return None
-
-    half_h = math.tan(0.5 * math.radians(float(rgbd.fovy_deg)))
-    half_w = half_h * (float(w_img) / float(h_img))
-    u_norm = 0.5 + (p_cam[:, 0] / z_cam) / (2.0 * half_w)
-    v_norm = 0.5 - (p_cam[:, 1] / z_cam) / (2.0 * half_h)
 
     ymin = float(np.clip(np.min(v_norm) * coord_scale, 0.0, coord_scale))
     ymax = float(np.clip(np.max(v_norm) * coord_scale, 0.0, coord_scale))
@@ -129,6 +123,7 @@ def audit_placement_footprint(
     allow_stacking: bool = False,
     targeted_object_id: int | None = None,
     clearance_margin_m: float = 0.010,
+    extra_surface_pts: np.ndarray | None = None,
 ) -> PlacementSafetyReport:
     """Verify a candidate placement surface is unoccupied, clear of neighbor rims, and flat/stable.
 
@@ -154,6 +149,7 @@ def audit_placement_footprint(
     # Distance to closest foreign foreground point (> 1.8 cm above tabletop; ignores thin coasters)
     min_clearance = 1.0
     occ_max_h = 0.0
+    enclosing_sectors = 0
     if fg.shape[0] > 0:
         fg_h = table_plane.signed_height(fg)
         tall_fg = fg[fg_h > max(0.018, 4.0 * table_plane.noise_sigma_m)]
@@ -164,11 +160,23 @@ def audit_placement_footprint(
             if np.any(in_disk):
                 in_h = table_plane.signed_height(tall_fg[in_disk])
                 occ_max_h = float(np.percentile(in_h, 95))
+            # Measure angular wall enclosure around t_pos to distinguish a hollow container interior
+            # (walls enclosing >= 270 deg around an empty flat floor) from a one-sided neighbor clip.
+            in_ring = (d_xy >= 0.72 * r_obj) & (d_xy <= 0.14)
+            if np.any(in_ring):
+                ring_pts = tall_fg[in_ring]
+                ang = np.arctan2(ring_pts[:, 1] - t_pos[1], ring_pts[:, 0] - t_pos[0])
+                sec = np.floor((ang + math.pi) / (math.pi / 4.0)).astype(np.int32) % 8
+                enclosing_sectors = int(np.unique(sec).size)
 
     # Sample ALL non-arm surface points inside the landing base disk to measure flatness / cliff risk
     spheres = proprio.arm_link_spheres if proprio is not None else None
     non_arm = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres, inflate_m=0.022)
     surf_pts = rgbd.points_world[non_arm]
+    if extra_surface_pts is not None:
+        ex_s = np.asarray(extra_surface_pts, dtype=np.float64).reshape(-1, 3)
+        if ex_s.shape[0] > 0:
+            surf_pts = np.vstack([surf_pts, ex_s]) if surf_pts.shape[0] > 0 else ex_s
     surf_span = 0.0
     surf_p10 = h_target
     surf_p90 = h_target
@@ -206,18 +214,54 @@ def audit_placement_footprint(
     # Check 1: Tabletop / cavity-floor placement (`h_target <= 0.025 m`)
     if h_target <= 0.025:
         if occ_max_h > max(0.024, h_target + 0.020):
+            # Allow centered placement strictly INSIDE an enclosing hollow container (bowl/tub/tray)
+            # whose flat interior floor physically fits the held footprint without clipping a wall.
+            hollow_fits = (
+                enclosing_sectors >= 6
+                and min_clearance >= (r_obj + 0.002)
+                and surf_span <= 0.018
+            )
+            snug_hollow_fits = (
+                allow_stacking
+                and enclosing_sectors >= 5
+                and min_clearance >= max(0.024, r_obj - 0.002)
+                and surf_span <= 0.020
+            )
+            if hollow_fits or snug_hollow_fits:
+                return PlacementSafetyReport(
+                    is_safe=True,
+                    reason_code="ok",
+                    reason=(
+                        "Hollow container interior verified clear for held footprint "
+                        f"(inner clearance {min_clearance*100:.1f} cm >= held radius {r_obj*100:.1f} cm)."
+                    ),
+                    occupied_max_height_m=occ_max_h,
+                    surface_height_span_m=surf_span,
+                    min_clearance_m=min_clearance,
+                )
+
             s_xyz, s_box = _suggest_clear_slot()
             code = "occupied_by_object" if min_clearance < 0.55 * r_obj else "edge_clip_collision"
             box_hint = f" Suggested verified clear box_yxyx={list(s_box)}." if s_box is not None else ""
-            return PlacementSafetyReport(
-                is_safe=False,
-                reason_code=code,
-                reason=(
+            if allow_stacking:
+                msg = (
+                    f"Placement spot {t_pos.round(3).tolist()} is NOT clear even with allow_stacking=true: "
+                    f"existing object/wall (height {occ_max_h*100:.1f} cm) intrudes within {min_clearance*100:.1f} cm "
+                    f"(held radius {r_obj*100:.1f} cm, base height span {surf_span*100:.1f} cm). Still holding "
+                    f"object safely — center a tight box strictly on a single wider container interior or "
+                    f"choose an unobstructed flat surface.{box_hint}"
+                )
+            else:
+                msg = (
                     f"Placement spot {t_pos.round(3).tolist()} is NOT clear: existing object "
                     f"(height {occ_max_h*100:.1f} cm) intrudes within {min_clearance*100:.1f} cm "
                     f"(held footprint requires {r_check*100:.1f} cm clearance). Still holding object safely — "
                     f"choose an empty flat tabletop area or move the blocking object first.{box_hint}"
-                ),
+                )
+            return PlacementSafetyReport(
+                is_safe=False,
+                reason_code=code,
+                reason=msg,
                 occupied_max_height_m=occ_max_h,
                 surface_height_span_m=surf_span,
                 min_clearance_m=min_clearance,

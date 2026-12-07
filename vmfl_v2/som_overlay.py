@@ -20,7 +20,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from vmfl_v2.esdf_grid import ObstacleOBB3D
-from vmfl_v2.sensor_boundary import SanitizedRGBDFrame
+from vmfl_v2.sensor_boundary import SanitizedRGBDFrame, project_world_points_to_image
 
 
 # High-contrast visually distinct palette for SoM bounding frames & pill badges
@@ -63,17 +63,7 @@ def _project_world_pts_pinhole(
     rgbd: SanitizedRGBDFrame,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Project world 3D points into normalized ``(y_1000, x_1000, in_front)`` coordinates."""
-    h, w = rgbd.rgb.shape[:2]
-    half_h_tan = math.tan(math.radians(float(rgbd.fovy_deg)) / 2.0)
-    half_w_tan = half_h_tan * (float(w) / max(float(h), 1.0))
-
-    rel = np.asarray(pts_world, dtype=np.float64).reshape(-1, 3) - rgbd.cam_pos[None, :]
-    p_cam = rel @ rgbd.cam_mat  # inverse of dirs_world = dirs_cam @ cam_mat.T
-    z_front = -p_cam[:, 2]
-    ok = z_front > 0.05
-    safe_z = np.where(ok, z_front, 1.0)
-    u_norm = 0.5 + (p_cam[:, 0] / safe_z) / (2.0 * max(half_w_tan, 1e-6))
-    v_norm = 0.5 - (p_cam[:, 1] / safe_z) / (2.0 * max(half_h_tan, 1e-6))
+    v_norm, u_norm, ok = project_world_points_to_image(rgbd, pts_world, min_depth_m=0.05)
     return v_norm * 1000.0, u_norm * 1000.0, ok
 
 

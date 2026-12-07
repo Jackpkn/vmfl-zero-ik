@@ -55,6 +55,7 @@ from vmfl_v2.scene_memory import PersistentSceneMemory
 from vmfl_v2.sensor_boundary import (
     RobotSensorBoundary,
     describe_image_world_axes,
+    project_world_points_to_image,
 )
 from vmfl_v2.som_overlay import SoMDetection, build_som_detections, draw_som_overlay
 from vmfl_v2.universal_primitives import (
@@ -129,9 +130,105 @@ class ClosedLoopPhysicalReasoner:
         self.enable_som_overlay = bool(enable_som_overlay)
         self.scene_memory = PersistentSceneMemory()
         self._extrinsic_corr: dict[str, ExtrinsicCorrection3D] = {}
+        self._unoccluded_scene_pts: np.ndarray | None = None
         self.viz = viz
         if viz is not None:
             self.primitives.viz = viz
+
+    def _update_arm_shadow_infill(
+        self,
+        rgbd: Any,
+        proprio: Any,
+        aux_fg_pts: np.ndarray | None,
+        *,
+        holding_likely: bool,
+    ) -> np.ndarray | None:
+        """Visibility-consistent temporal point-cloud completion strictly inside arm-shadowed rays.
+
+        Live unoccluded RGB-D pixels ALWAYS win (preserving dynamic-scene tracking when objects move).
+        Only rays currently blocked by the robot's own arm links or elevated held payload are
+        backfilled from the most recent unoccluded observation (excluding the held object).
+        """
+        h_img, w_img = rgbd.depth.shape
+        live_non_arm = _non_arm_point_mask(
+            rgbd.points_world,
+            rgbd.valid_mask,
+            proprio.arm_link_spheres,
+            inflate_m=0.022,
+        )
+        live_bg_mask = live_non_arm.copy()
+        held_rad = self.primitives.held_object_centered_radius_m() if holding_likely else 0.0
+        if holding_likely and float(proprio.ee_pos[2]) > 0.08:
+            pts_w = rgbd.points_world
+            d_ee_xy = np.hypot(pts_w[:, :, 0] - proprio.ee_pos[0], pts_w[:, :, 1] - proprio.ee_pos[1])
+            near_held = (d_ee_xy <= max(0.045, held_rad + 0.018)) & (pts_w[:, :, 2] >= proprio.ee_pos[2] - 0.13)
+            live_bg_mask &= ~near_held
+
+        live_pts = rgbd.points_world[live_bg_mask]
+        if aux_fg_pts is not None and aux_fg_pts.shape[0] > 0:
+            live_pts = fuse_point_clouds(live_pts, aux_fg_pts, voxel_downsample_m=0.005)
+        elif live_pts.shape[0] > 0:
+            live_pts = fuse_point_clouds(live_pts, None, voxel_downsample_m=0.005)
+
+        infill_pts: np.ndarray | None = None
+        cached = self._unoccluded_scene_pts
+        if cached is not None and cached.shape[0] > 0 and float(rgbd.fovy_deg) > 1.0 and h_img > 1 and w_img > 1:
+            v_norm, u_norm, in_front = project_world_points_to_image(rgbd, cached, min_depth_m=0.08)
+            if np.any(in_front):
+                cols = np.rint(u_norm[in_front] * (w_img - 1)).astype(np.int32)
+                rows = np.rint(v_norm[in_front] * (h_img - 1)).astype(np.int32)
+                in_img = (rows >= 0) & (rows < h_img) & (cols >= 0) & (cols < w_img)
+                if np.any(in_img):
+                    cand = cached[in_front][in_img]
+                    r_in = rows[in_img]
+                    c_in = cols[in_img]
+                    # Keep ONLY points whose camera ray is currently hidden behind arm / held payload
+                    occluded_now = rgbd.valid_mask[r_in, c_in] & (~live_bg_mask[r_in, c_in])
+                    if np.any(occluded_now):
+                        shadow_pts = cand[occluded_now]
+                        if holding_likely:
+                            shadow_pts = filter_non_held_foreground_points(
+                                shadow_pts,
+                                ee_pos=proprio.ee_pos,
+                                held_obj_points=self.primitives._held_obj_points_world,
+                                held_radius_m=held_rad,
+                            )
+                        if shadow_pts.shape[0] > 0:
+                            infill_pts = shadow_pts
+
+        if live_pts.shape[0] >= 50:
+            self._unoccluded_scene_pts = fuse_point_clouds(live_pts, infill_pts, voxel_downsample_m=0.005)
+        elif infill_pts is not None and infill_pts.shape[0] > 0:
+            self._unoccluded_scene_pts = infill_pts
+
+        if infill_pts is None or infill_pts.shape[0] == 0:
+            return aux_fg_pts
+        if aux_fg_pts is None or aux_fg_pts.shape[0] == 0:
+            return infill_pts
+        return fuse_point_clouds(aux_fg_pts, infill_pts, voxel_downsample_m=0.005)
+
+    def _carve_grasped_object_from_cache(
+        self,
+        pose_6d: GraspPose6D,
+        table_plane: TablePlane,
+    ) -> None:
+        """Remove a freshly grasped object from the arm-shadow infill cache so it never ghosts."""
+        cached = self._unoccluded_scene_pts
+        if cached is None or cached.shape[0] == 0:
+            return
+        keep = np.ones(cached.shape[0], dtype=bool)
+        h_c = table_plane.signed_height(cached)
+        if pose_6d.object_points_world is not None and pose_6d.object_points_world.shape[0] >= 4:
+            obj_vox = np.unique(np.round(pose_6d.object_points_world / 0.010).astype(np.int32), axis=0) * 0.010
+            r2 = 0.022 ** 2
+            for start in range(0, cached.shape[0], 2048):
+                sub = cached[start : start + 2048]
+                d2 = np.sum((sub[:, None, :] - obj_vox[None, :, :]) ** 2, axis=-1)
+                keep[start : start + 2048] &= (np.min(d2, axis=1) > r2) | (h_c[start : start + 2048] <= 0.010)
+        rad = max(0.048, self.primitives.held_object_centered_radius_m() + 0.014)
+        d_xy = np.hypot(cached[:, 0] - pose_6d.position[0], cached[:, 1] - pose_6d.position[1])
+        keep &= ~((d_xy <= rad) & (h_c > 0.012))
+        self._unoccluded_scene_pts = cached[keep]
 
     def find_free_placement_slot(
         self,
@@ -282,6 +379,13 @@ class ClosedLoopPhysicalReasoner:
                     if aux_fg_pts is not None
                     else pending_wrist_pts
                 )
+            # Backfill strictly rays occluded by the robot's own arm links / elevated held payload
+            aux_fg_pts = self._update_arm_shadow_infill(
+                rgbd,
+                proprio,
+                aux_fg_pts,
+                holding_likely=holding_likely,
+            )
             aux_label: str | None = None
             vlm_aux_rgb = aux_rgb
             if pending_wrist_rgb is not None:
@@ -661,6 +765,7 @@ class ClosedLoopPhysicalReasoner:
                             workspace_xy_bounds=self.synthesizer.workspace_xy_bounds,
                             allow_stacking=allow_stacking,
                             targeted_object_id=decision.target_id,
+                            extra_surface_pts=aux_fg_pts,
                         )
                         if self.viz is not None and self.viz.enabled:
                             self.viz.set_target_pose(pose_6d.position, pose_6d.rotation)
@@ -689,6 +794,7 @@ class ClosedLoopPhysicalReasoner:
                                 steps_taken=0,
                                 telemetry={
                                     "reason_code": safety.reason_code,
+                                    "allow_stacking": allow_stacking,
                                     "occupied_max_height_cm": round(safety.occupied_max_height_m * 100.0, 1),
                                     "surface_height_span_cm": round(safety.surface_height_span_m * 100.0, 1),
                                     "min_clearance_cm": round(safety.min_clearance_m * 100.0, 1),
@@ -1067,6 +1173,7 @@ class ClosedLoopPhysicalReasoner:
                 entry["grasped_for"] = decision.affordance_type or "object"
                 if pose_6d is not None:
                     self.scene_memory.record_grasp(turn, pose_6d.position)
+                    self._carve_grasped_object_from_cache(pose_6d, table_plane)
             elif (
                 prim in ("guarded_transport_and_place", "spiral_insert", "move_blocker", "deformable_route")
                 and exec_result.success
@@ -1074,6 +1181,11 @@ class ClosedLoopPhysicalReasoner:
                 and pose_6d is not None
             ):
                 self.scene_memory.record_placement(turn, pose_6d.position, context=prim)
+            if (
+                prim in ("constrained_slide", "constrained_hinge", "move_blocker", "deformable_route")
+                and exec_result.distance_moved_m > 0.015
+            ):
+                self._unoccluded_scene_pts = None
             history.append(entry)
             if on_turn_status is not None:
                 on_turn_status(turn, prim, exec_result.event.value, exec_result.message[:80])

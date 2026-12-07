@@ -357,3 +357,98 @@ def test_tall_green_object_placed_into_yellow_bowl_releases_cleanly() -> None:
     end_pos = env.body_pos("green_box")
     assert float(np.linalg.norm(end_pos[:2] - np.asarray(bowl_xy))) < 0.045
 
+
+def test_clutter_cyan_glass_into_tight_yellow_tub_under_arm_occlusion() -> None:
+    """Placing clutter's cyan glass (r=3.15 cm) into yellow tub (r_inner=4.5 cm) succeeds on Turn 1 despite arm occlusion."""
+    from vmfl_v2.interactive_session import SceneSpecOptions, build_interactive_env
+
+    for mode, target_id, box in (
+        ("merged_som_id", 1, None),
+        ("clipped_box", None, (248.0, 132.0, 388.0, 246.0)),
+    ):
+        env = build_interactive_env(SceneSpecOptions(scene="clutter", seed=42, timestep=0.002))
+        boundary = RealRobotSensorBoundary(env)
+        bowl_xy = env.body_pos("bowls_primary")[:2].copy()
+
+        class _ClutterGlassToTubBackend(VLMReasonerBackend):
+            @property
+            def name(self) -> str:
+                return f"clutter_glass_to_tub_{mode}"
+
+            def decide_next_action(self, **kw: Any) -> VLMPlanDecision:
+                t = int(kw["step_index"])
+                soms = kw.get("som_detections", [])
+                if t == 0:
+                    d = min(
+                        soms,
+                        key=lambda x: float(np.linalg.norm(np.asarray(x["center_xyz_m"][:2]) - np.array([0.48, -0.15]))),
+                    )
+                    return VLMPlanDecision(
+                        reasoning="Grasp the cyan tall glass.",
+                        primitive="approach_and_grasp",
+                        target_id=int(d["id"]),
+                        affordance_type="body_pinch",
+                    )
+                if t == 1:
+                    return VLMPlanDecision(
+                        reasoning="Place the cyan glass inside the yellow tub.",
+                        primitive="guarded_transport_and_place",
+                        target_id=target_id,
+                        box_yxyx=box,
+                        affordance_type="flat_surface",
+                    )
+                return VLMPlanDecision(reasoning="Placed upright inside the yellow tub.", primitive="DONE")
+
+        agent = ClosedLoopPhysicalReasoner(
+            boundary,
+            _ClutterGlassToTubBackend(),
+            img_width=280,
+            img_height=210,
+            enable_auto_extrinsic_cal=False,
+        )
+        trace = agent.run_task("Pick the cyan cylinder and place it in the yellow tub.", max_turns=4)
+
+        assert trace.status == "DONE", f"{mode}: failed status={trace.status}"
+        assert trace.interrupts_encountered == [], f"{mode}: unexpected interrupts={trace.interrupts_encountered}"
+        place_turn = trace.turns[1]
+        assert place_turn.synthesized_pose is not None
+        assert float(np.linalg.norm(place_turn.synthesized_pose.position[:2] - bowl_xy)) < 0.015
+        assert place_turn.execution is not None and place_turn.execution.success
+        assert place_turn.execution.jaw_width_m >= 0.072
+
+        glass_end = env.body_pos("tgt_glass")
+        bowl_end = env.body_pos("bowls_primary")
+        assert float(np.linalg.norm(glass_end[:2] - bowl_end[:2])) < 0.018
+        bid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, "tgt_glass")
+        R_g = env.data.xmat[bid].reshape(3, 3)
+        tilt_deg = float(np.rad2deg(np.arccos(np.clip(R_g[2, 2], -1.0, 1.0))))
+        assert tilt_deg < 10.0, f"{mode}: glass tilted {tilt_deg:.1f} deg"
+
+
+def test_cropped_overhead_projection_and_top_level_param_hoisting() -> None:
+    """Cropped overhead_cam projection matches points_world to <2 px, and VLM parser hoists top-level flags."""
+    from vmfl_v2.interactive_session import SceneSpecOptions, build_interactive_env
+    from vmfl_v2.sensor_boundary import project_world_points_to_image
+    from vmfl_v2.vlm.prompt import parse_vlm_json_decision
+
+    env = build_interactive_env(SceneSpecOptions(scene="clutter", seed=42, timestep=0.002))
+    boundary = RealRobotSensorBoundary(env)
+    rgbd = boundary.capture_rgbd("overhead_cam", 280, 210)
+    h, w = rgbd.depth.shape
+    probe_xyz = np.array([0.36, -0.24, 0.006], dtype=np.float64)
+    d = np.linalg.norm(rgbd.points_world - probe_xyz[None, None, :], axis=-1)
+    r_true, c_true = np.unravel_index(int(np.argmin(d)), d.shape)
+    pt_true = rgbd.points_world[r_true, c_true]
+
+    v_n, u_n, ok = project_world_points_to_image(rgbd, pt_true[None, :])
+    assert bool(ok[0])
+    assert abs(float(v_n[0]) * (h - 1) - r_true) < 1.5
+    assert abs(float(u_n[0]) * (w - 1) - c_true) < 1.5
+
+    dec = parse_vlm_json_decision(
+        '{"reasoning": "stack", "primitive": "guarded_transport_and_place", '
+        '"target_id": 1, "affordance_type": "flat_surface", "allow_stacking": true, "params": {}}'
+    )
+    assert dec.params.get("allow_stacking") is True
+
+

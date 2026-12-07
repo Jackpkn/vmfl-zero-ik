@@ -17,6 +17,7 @@ Any attempt to access simulator ground-truth fields (``body_pos``, ``body_xpos``
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable
 
 import mujoco
@@ -80,6 +81,44 @@ class SanitizedRGBDFrame:
     fovy_deg: float
     camera_name: str
     timestamp_s: float
+    u_crop: tuple[float, float] = (0.0, 1.0)
+    v_crop: tuple[float, float] = (0.0, 1.0)
+
+
+def project_world_points_to_image(
+    rgbd: SanitizedRGBDFrame,
+    pts_world: np.ndarray,
+    *,
+    min_depth_m: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Project metric 3D world points into cropped normalized image coordinates ``(v_norm, u_norm, in_front)``.
+
+    Exact inverse of ``capture_rgbd``'s cropped pinhole ray generation, so projected pixel coordinates
+    match ``rgbd.points_world`` to sub-pixel accuracy on both full-frame and cropped overhead cameras.
+    """
+    pts = np.asarray(pts_world, dtype=np.float64).reshape(-1, 3)
+    n = pts.shape[0]
+    if n == 0 or float(rgbd.fovy_deg) <= 1.0:
+        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool)
+    h_img, w_img = rgbd.depth.shape[:2]
+    if h_img <= 1 or w_img <= 1:
+        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool)
+
+    p_cam = (pts - rgbd.cam_pos[None, :]) @ rgbd.cam_mat
+    z_cam = -p_cam[:, 2]
+    in_front = z_cam > float(min_depth_m)
+    safe_z = np.where(in_front, z_cam, 1.0)
+
+    half_h = math.tan(0.5 * math.radians(float(rgbd.fovy_deg)))
+    half_w = half_h * (float(w_img) / float(h_img))
+    u_full = 0.5 + (p_cam[:, 0] / safe_z) / (2.0 * max(half_w, 1e-6))
+    v_full = 0.5 - (p_cam[:, 1] / safe_z) / (2.0 * max(half_h, 1e-6))
+
+    u0, u1 = float(rgbd.u_crop[0]), float(rgbd.u_crop[1])
+    v0, v1 = float(rgbd.v_crop[0]), float(rgbd.v_crop[1])
+    u_norm = (u_full - u0) / max(u1 - u0, 1e-6)
+    v_norm = (v_full - v0) / max(v1 - v0, 1e-6)
+    return v_norm, u_norm, in_front
 
 
 @dataclass(frozen=True)
@@ -247,14 +286,18 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
 
         def _capture_rgbd(camera_name: str, width: int, height: int) -> SanitizedRGBDFrame:
             if camera_name == "overhead_cam":
+                u_cr = self._overhead_u_crop
+                v_cr = self._overhead_v_crop
                 raw = env.capture_rgbd(
                     "overhead_cam",
                     width=width,
                     height=height,
-                    u_crop=self._overhead_u_crop,
-                    v_crop=self._overhead_v_crop,
+                    u_crop=u_cr,
+                    v_crop=v_cr,
                 )
             else:
+                u_cr = (0.0, 1.0)
+                v_cr = (0.0, 1.0)
                 raw = env.capture_rgbd(camera_name, width=width, height=height)
             if self._denoise_depth:
                 raw = filter_realsense_depth(raw, camera_name=camera_name)
@@ -269,6 +312,8 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
                 fovy_deg=float(raw.fovy_deg),
                 camera_name=str(raw.camera_name),
                 timestamp_s=float(env.data.time),
+                u_crop=u_cr,
+                v_crop=v_cr,
             )
 
         def _step_torque(tau_arm: np.ndarray, gripper_half_m: float) -> None:

@@ -284,7 +284,10 @@ class UniversalSE3Primitives:
         if self._held_obj_points_world is not None and self._held_obj_points_world.shape[0] >= 6:
             xy = self._held_obj_points_world[:, :2]
             ctr = np.median(xy, axis=0)
-            r_p92 = float(np.percentile(np.hypot(xy[:, 0] - ctr[0], xy[:, 1] - ctr[1]), 92))
+            dists = np.hypot(xy[:, 0] - ctr[0], xy[:, 1] - ctr[1])
+            r_med = float(np.median(dists))
+            inliers = dists[dists <= max(0.032, 2.2 * r_med)]
+            r_p92 = float(np.percentile(inliers if inliers.size >= 6 else dists, 92))
             return float(np.clip(r_p92, 0.020, 0.090))
         return float(np.clip(self._last_grasp_radius_m, 0.020, 0.085))
 

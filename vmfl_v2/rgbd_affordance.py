@@ -36,7 +36,7 @@ from vmfl_v2.esdf_grid import (
 )
 from vmfl_v2.pixel_mask_segmenter import BoxMaskSegmenter, ExternalMaskSegmenter, RGBDGeodesicSegmenter
 from vmfl_v2.se3_field_net import ObstacleBox3D
-from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame
+from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame, project_world_points_to_image
 from vmfl_v2.swept_grasp_check import (
     extract_surrounding_clutter_points,
     refine_grasp_yaw_swept_volume,
@@ -683,16 +683,10 @@ class RGBDAffordanceSynthesizer:
                 ex_keep = _non_arm_point_mask(ex[None, :, :], np.ones((1, ex.shape[0]), dtype=bool), spheres, inflate_m=0.024)[0]
                 ex = ex[ex_keep]
             if ex.shape[0] > 0:
-                p_cam = (ex - rgbd.cam_pos[None, :]) @ rgbd.cam_mat
-                z_cam = -p_cam[:, 2]
-                in_front = z_cam > 0.08
+                v_norm, u_norm, in_front = project_world_points_to_image(rgbd, ex, min_depth_m=0.08)
                 if np.any(in_front):
-                    half_h = float(np.tan(0.5 * np.radians(float(rgbd.fovy_deg))))
-                    half_w = half_h * (float(w_img) / float(max(h_img, 1)))
-                    u_norm = 0.5 + (p_cam[in_front, 0] / z_cam[in_front]) / (2.0 * half_w)
-                    v_norm = 0.5 - (p_cam[in_front, 1] / z_cam[in_front]) / (2.0 * half_h)
-                    cols = np.rint(u_norm * (w_img - 1)).astype(np.int32)
-                    rows = np.rint(v_norm * (h_img - 1)).astype(np.int32)
+                    cols = np.rint(u_norm[in_front] * (w_img - 1)).astype(np.int32)
+                    rows = np.rint(v_norm[in_front] * (h_img - 1)).astype(np.int32)
                     in_box = (rows >= r0) & (rows < r1) & (cols >= c0) & (cols < c1)
                     if np.any(in_box):
                         aux_box_pts = ex[in_front][in_box]
@@ -709,11 +703,31 @@ class RGBDAffordanceSynthesizer:
 
         # ---- Case 1: Flat placement / dropoff / interior surface ----
         if aff == "flat_surface":
-            # Use inner 70% of box to avoid border bleed onto neighboring walls/rims
+            # Use inner 70% of box to avoid border bleed onto neighboring walls/rims;
+            # include multi-view / arm-shadow-completed auxiliary points inside that same inner box.
             ch, cw = crop_pts.shape[:2]
             mr, mc = max(0, int(0.15 * ch)), max(0, int(0.15 * cw))
             inner_val = crop_val[mr : ch - mr or ch, mc : cw - mc or cw]
             inner_pts = crop_pts[mr : ch - mr or ch, mc : cw - mc or cw][inner_val]
+            if aux_box_pts.shape[0] > 0:
+                ir0, ir1 = r0 + mr, r1 - mr
+                ic0, ic1 = c0 + mc, c1 - mc
+                if ir1 <= ir0:
+                    ir0, ir1 = r0, r1
+                if ic1 <= ic0:
+                    ic0, ic1 = c0, c1
+                aux_in = (
+                    (aux_box_rc[:, 0] >= ir0)
+                    & (aux_box_rc[:, 0] < ir1)
+                    & (aux_box_rc[:, 1] >= ic0)
+                    & (aux_box_rc[:, 1] < ic1)
+                )
+                if np.any(aux_in):
+                    inner_pts = (
+                        fuse_point_clouds(inner_pts, aux_box_pts[aux_in], voxel_downsample_m=0.004)
+                        if inner_pts.shape[0] > 0
+                        else aux_box_pts[aux_in]
+                    )
             surf_pts = inner_pts if inner_pts.shape[0] >= 5 else pts_all
             # Reject transient overhead occluders (held objects / arm links) while supporting elevated shelves
             h_surf = plane.signed_height(surf_pts)
@@ -742,27 +756,117 @@ class RGBDAffordanceSynthesizer:
 
             pos = np.median(surf_pts, axis=0)
 
-            # Hollow container / tub / bowl cavity centering (pure 3D geometry, zero color):
-            # When the VLM boxes a bowl/tub/open tray from an oblique overhead view, outside
-            # tabletop corners skew `np.median(surf_pts)` onto the near rim. Detect enclosing walls
-            # surrounding a genuinely lower hollow interior floor and snap to the true cavity center!
+            # Hollow container / tub / bowl Pole-of-Inaccessibility centering (pure 3D geometry):
+            # When the VLM boxes a bowl, tub, or open tray (even if slightly off-center, clipped on
+            # one rim, or spanning two adjacent bowls in a merged SoM badge), detect low floor points
+            # surrounded (>= 6 of 8 angular sectors) by raised walls in the full fused 3D cloud and
+            # snap to the exact interior cavity incenter maximizing clearance to every enclosing wall.
             h_box_all = plane.signed_height(pts_all)
-            wall_pts = pts_all[h_box_all > max(0.025, h_low + 0.022)]
-            if wall_pts.shape[0] >= 15:
-                w_lo = np.percentile(wall_pts[:, :2], 5, axis=0)
-                w_hi = np.percentile(wall_pts[:, :2], 95, axis=0)
-                w_span = w_hi - w_lo
-                if float(min(w_span[0], w_span[1])) >= 0.075:
-                    cav_xy = 0.5 * (w_lo + w_hi)
-                    core_r = min(0.035, 0.30 * float(min(w_span[0], w_span[1])))
-                    in_core = np.hypot(pts_all[:, 0] - cav_xy[0], pts_all[:, 1] - cav_xy[1]) <= core_r
-                    if int(np.sum(in_core)) >= 6:
-                        h_wall_p90 = float(np.percentile(plane.signed_height(wall_pts), 90))
-                        h_core_med = float(np.median(h_box_all[in_core]))
-                        if h_core_med < (h_wall_p90 - 0.020):
-                            z_cav = float(np.median(pts_all[in_core, 2]))
-                            pos = np.array([float(cav_xy[0]), float(cav_xy[1]), z_cav], dtype=np.float64)
-                            surf_pts = pts_all[in_core]
+            wall_h_thr = max(0.024, h_low + 0.020)
+            floor_h_thr = max(0.022, h_low + 0.015)
+            box_walls = pts_all[h_box_all > wall_h_thr]
+            box_floor = pts_all[h_box_all <= floor_h_thr]
+            if h_low <= 0.06 and box_walls.shape[0] >= 10 and box_floor.shape[0] >= 6:
+                non_arm_full_flat = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+                scene_pts = rgbd.points_world[non_arm_full_flat]
+                if extra_points_world is not None and extra_points_world.size > 0:
+                    ex_f = np.asarray(extra_points_world, dtype=np.float64).reshape(-1, 3)
+                    if spheres:
+                        ex_k = _non_arm_point_mask(ex_f[None, :, :], np.ones((1, ex_f.shape[0]), dtype=bool), spheres, inflate_m=0.022)[0]
+                        ex_f = ex_f[ex_k]
+                    if ex_f.shape[0] > 0:
+                        scene_pts = np.vstack([scene_pts, ex_f]) if scene_pts.shape[0] > 0 else ex_f
+                if proprio is not None and float(proprio.ee_pos[2]) > 0.095 and scene_pts.shape[0] > 0:
+                    d_ee = np.hypot(scene_pts[:, 0] - proprio.ee_pos[0], scene_pts[:, 1] - proprio.ee_pos[1])
+                    scene_pts = scene_pts[~((d_ee <= 0.068) & (scene_pts[:, 2] >= proprio.ee_pos[2] - 0.13))]
+
+                if scene_pts.shape[0] >= 20:
+                    b_lo = np.min(pts_all[:, :2], axis=0) - 0.14
+                    b_hi = np.max(pts_all[:, :2], axis=0) + 0.14
+                    in_pad = (
+                        (scene_pts[:, 0] >= b_lo[0])
+                        & (scene_pts[:, 0] <= b_hi[0])
+                        & (scene_pts[:, 1] >= b_lo[1])
+                        & (scene_pts[:, 1] <= b_hi[1])
+                    )
+                    loc_scene = scene_pts[in_pad]
+                    h_loc = plane.signed_height(loc_scene)
+                    loc_walls = loc_scene[h_loc > wall_h_thr]
+                    loc_floor = loc_scene[h_loc <= floor_h_thr]
+                    if loc_walls.shape[0] >= 12 and loc_floor.shape[0] >= 6:
+                        w_vox = np.unique(np.rint(loc_walls[:, :2] / 0.005).astype(np.int32), axis=0) * 0.005
+                        f_box_vox = np.unique(np.rint(box_floor[:, :2] / 0.004).astype(np.int32), axis=0) * 0.004
+
+                        def _find_enclosed_incenter(cands_xy: np.ndarray, ref_xy: np.ndarray) -> tuple[np.ndarray, float] | None:
+                            if cands_xy.shape[0] == 0:
+                                return None
+                            dx = w_vox[None, :, 0] - cands_xy[:, None, 0]
+                            dy = w_vox[None, :, 1] - cands_xy[:, None, 1]
+                            dist = np.hypot(dx, dy)
+                            d_near = np.min(dist, axis=1)
+                            keep_c = d_near >= 0.018
+                            if not np.any(keep_c):
+                                return None
+                            c_sub = cands_xy[keep_c]
+                            d_sub = d_near[keep_c]
+                            dx_s = dx[keep_c]
+                            dy_s = dy[keep_c]
+                            in_ring = dist[keep_c] <= 0.14
+                            sec = np.floor((np.arctan2(dy_s, dx_s) + np.pi) / (np.pi / 4.0)).astype(np.int32) % 8
+                            n_sec = np.zeros(c_sub.shape[0], dtype=np.int32)
+                            for s_i in range(8):
+                                n_sec += np.any((sec == s_i) & in_ring, axis=1).astype(np.int32)
+                            enc = n_sec >= 6
+                            if not np.any(enc):
+                                return None
+                            c_enc = c_sub[enc]
+                            d_enc = d_sub[enc]
+                            d_ref = np.hypot(c_enc[:, 0] - ref_xy[0], c_enc[:, 1] - ref_xy[1])
+                            best_i = int(np.argmax(d_enc - 0.005 * d_ref))
+                            best_xy = c_enc[best_i]
+                            best_d = float(d_enc[best_i])
+                            near_pk = (np.hypot(c_enc[:, 0] - best_xy[0], c_enc[:, 1] - best_xy[1]) <= 0.015) & (
+                                d_enc >= best_d - 0.0025
+                            )
+                            return np.mean(c_enc[near_pk], axis=0), best_d
+
+                        box_ref_xy = np.median(box_floor[:, :2], axis=0)
+                        hit = _find_enclosed_incenter(f_box_vox, box_ref_xy)
+                        if hit is not None:
+                            cav_xy, cav_d = hit
+                            # Refine inside the SAME connected cavity in case the VLM box clipped one rim
+                            same_cav_f = loc_floor[
+                                np.hypot(loc_floor[:, 0] - cav_xy[0], loc_floor[:, 1] - cav_xy[1]) <= 0.055
+                            ]
+                            if same_cav_f.shape[0] >= 6:
+                                f_ref_vox = np.unique(np.rint(same_cav_f[:, :2] / 0.004).astype(np.int32), axis=0) * 0.004
+                                # Keep only floor cells reachable from cav_xy without crossing any wall
+                                seg_t = np.linspace(0.2, 0.8, 4)[None, :, None]
+                                seg_pts = cav_xy[None, None, :] + seg_t * (f_ref_vox[:, None, :] - cav_xy[None, None, :])
+                                seg_d = np.min(
+                                    np.hypot(
+                                        seg_pts[:, :, None, 0] - w_vox[None, None, :, 0],
+                                        seg_pts[:, :, None, 1] - w_vox[None, None, :, 1],
+                                    ),
+                                    axis=2,
+                                )
+                                reachable = np.min(seg_d, axis=1) >= 0.012
+                                hit2 = _find_enclosed_incenter(f_ref_vox[reachable], cav_xy)
+                                if hit2 is not None and hit2[1] > cav_d + 0.001:
+                                    cav_xy, cav_d = hit2
+
+                            core_r = min(0.025, 0.70 * cav_d)
+                            in_core = np.hypot(loc_scene[:, 0] - cav_xy[0], loc_scene[:, 1] - cav_xy[1]) <= core_r
+                            ring_walls = loc_walls[
+                                np.hypot(loc_walls[:, 0] - cav_xy[0], loc_walls[:, 1] - cav_xy[1]) <= 0.14
+                            ]
+                            if int(np.sum(in_core)) >= 4 and ring_walls.shape[0] >= 8:
+                                h_wall_p90 = float(np.percentile(plane.signed_height(ring_walls), 90))
+                                h_core_med = float(np.median(h_loc[in_core]))
+                                if h_core_med < (h_wall_p90 - 0.018):
+                                    z_cav = float(np.median(loc_scene[in_core, 2]))
+                                    pos = np.array([float(cav_xy[0]), float(cav_xy[1]), z_cav], dtype=np.float64)
+                                    surf_pts = loc_scene[in_core]
             # Estimate local surface normal from SVD of local patch
             if surf_pts.shape[0] >= 6:
                 centered = surf_pts - pos[None, :]
@@ -839,7 +943,18 @@ class RGBDAffordanceSynthesizer:
                 aux_above = plane.signed_height(aux_box_pts) > fg_thresh
                 in_s = seg_mask[aux_box_rc[:, 0], aux_box_rc[:, 1]] & aux_above
                 if np.any(in_s):
-                    seg_pts = fuse_point_clouds(seg_pts, aux_box_pts[in_s], voxel_downsample_m=0.004)
+                    cand_aux = aux_box_pts[in_s]
+                    if seg_pts.shape[0] >= 6:
+                        # Reject background objects behind the target along the oblique camera ray
+                        # by requiring 3D proximity (<= 2.5 cm) to primary-view target points.
+                        p_vox = np.unique(np.rint(seg_pts / 0.008).astype(np.int32), axis=0) * 0.008
+                        d_aux = np.min(
+                            np.linalg.norm(cand_aux[:, None, :] - p_vox[None, :, :], axis=-1),
+                            axis=1,
+                        )
+                        cand_aux = cand_aux[d_aux <= 0.025]
+                    if cand_aux.shape[0] > 0:
+                        seg_pts = fuse_point_clouds(seg_pts, cand_aux, voxel_downsample_m=0.004)
                 elif seg_pts.shape[0] < 6:
                     # Shadowed object unseen in primary depth -> filter aux points above table
                     aux_fg = aux_box_pts[aux_above]
@@ -849,7 +964,7 @@ class RGBDAffordanceSynthesizer:
                 seg_pts = self._isolate_core_cluster(
                     seg_pts,
                     box_center_3d,
-                    jump_radius_m=0.045,
+                    jump_radius_m=0.045 if aff == "deformable_end" else 0.028,
                     max_radius_m=0.16,
                 )
             if seg_pts.shape[0] >= 6 and obj_pts.shape[0] >= 6:

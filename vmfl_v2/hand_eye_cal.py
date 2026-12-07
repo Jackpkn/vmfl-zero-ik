@@ -81,6 +81,8 @@ class ExtrinsicCorrection3D:
             fovy_deg=rgbd.fovy_deg,
             camera_name=rgbd.camera_name,
             timestamp_s=rgbd.timestamp_s,
+            u_crop=rgbd.u_crop,
+            v_crop=rgbd.v_crop,
         )
 
 

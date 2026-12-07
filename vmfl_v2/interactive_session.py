@@ -393,7 +393,8 @@ class InteractiveRobotSession:
             box_str = f" box={[round(v, 0) for v in dec.box_yxyx]}" if dec.box_yxyx is not None else ""
             aff_str = f" aff={dec.affordance_type}" if dec.affordance_type else ""
             dir_str = f" dir={dec.direction}" if dec.direction else ""
-            print(f"[T{turn}] PLAN      | {dec.primitive}{tid_str}{aff_str}{dir_str}{box_str} ({self.backend.name})", flush=True)
+            prm_str = f" params={dec.params}" if dec.params else ""
+            print(f"[T{turn}] PLAN      | {dec.primitive}{tid_str}{aff_str}{dir_str}{box_str}{prm_str} ({self.backend.name})", flush=True)
             if dec.reasoning:
                 print(f"     REASONING | {dec.reasoning}", flush=True)
 

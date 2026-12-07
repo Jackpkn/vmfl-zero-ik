@@ -327,9 +327,19 @@ class LiveRGBDTargetTracker:
         if shift > 0.24:
             return None
 
-        # Hand-occlusion hysteresis: when the gripper sits within 10.5 cm XY directly over
-        # the target, ignore small (< 3.8 cm) centroid drifts caused by partial finger shadow,
-        # and block large jumps (> 8 cm) when the old target location is currently occluded by the arm!
+        # Hand/forearm-occlusion hysteresis:
+        # 1. If the robot arm or held payload currently shadows >= 15% of the old target disk,
+        #    hold lock instead of drifting onto the remaining unoccluded rim/edge!
+        old_disk = rgbd.valid_mask & (d2_xy <= (max(0.048, self.sig.radius_m) ** 2))
+        n_old_disk = int(np.sum(old_disk))
+        if n_old_disk >= 8:
+            arm_occl_frac = float(np.sum(old_disk & (~valid))) / float(n_old_disk)
+            if arm_occl_frac >= 0.15 and shift < 0.085:
+                return None
+
+        # 2. When the gripper sits within 10.5 cm XY directly over the target, ignore small
+        #    (< 3.8 cm) centroid drifts caused by partial finger shadow, and block large jumps
+        #    (> 8 cm) when the old target location is currently occluded by the arm!
         ee_dist_xy = float(np.linalg.norm(p_st.ee_pos[:2] - self.sig.last_world_pos[:2]))
         min_shift = 0.038 if ee_dist_xy < 0.105 else 0.020
         if shift < min_shift:

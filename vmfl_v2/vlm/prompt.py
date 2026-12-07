@@ -127,12 +127,15 @@ CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
   call "release_and_clear" while hovering directly above the receiving container (that drops it inside!).
 - PLACEMENT OCCUPANCY & STABILITY HYGIENE: NEVER place a held object on top of or clipping another
   object/vessel unless the user explicitly asked to stack onto a wide flat support (set
-  "allow_stacking": true only then). Before placing on a table, visually verify that the destination
-  is genuinely empty with clearance around the held object's footprint; when ROBOT PROPRIOCEPTION
-  provides "free_placement_box_yxyx" (a 3D-verified empty flat spot), prefer it whenever you need an
-  open spot. If "guarded_transport_and_place" returns EVENT_UNEXPECTED_CONTACT because the spot is
-  occupied or unstable, the object is STILL safely held — pick a clear spot or use "suggested_box_yxyx"
-  from telemetry (or move the blocking object first).
+  "params": {"allow_stacking": true} only then). For placing INSIDE a hollow bowl/tub/tray, draw a
+  tight "box_yxyx" strictly on that single container (with "target_id": null if two adjacent bowls
+  share one SoM badge) — onboard 3D geometry automatically centers on the hollow cavity floor. Before
+  placing on a table, visually verify that the destination is genuinely empty with clearance around
+  the held object's footprint; when ROBOT PROPRIOCEPTION provides "free_placement_box_yxyx" (a
+  3D-verified empty flat spot), prefer it whenever you need an open spot. If
+  "guarded_transport_and_place" returns EVENT_UNEXPECTED_CONTACT because the spot is occupied or
+  unstable, the object is STILL safely held — pick a clear spot or use "suggested_box_yxyx" from
+  telemetry (or move the blocking object first).
 - TIGHT BOXES: Draw "box_yxyx" tightly centered on the exact target part in Image 1 (e.g., tightly
   around the protruding handle bar itself for "handle_pull", NOT the whole cabinet).
 - MULTI-STEP GOALS: When the user's goal has multiple sub-goals (e.g., clear an obstruction, open a
@@ -217,6 +220,34 @@ def parse_vlm_json_decision(raw_text: str) -> VLMPlanDecision:
     params = data.get("params") or {}
     if not isinstance(params, dict):
         params = {}
+    else:
+        params = dict(params)
+    # Hoist known primitive parameter keys if a VLM accidentally places them at top-level JSON
+    _TOP_LEVEL_PARAM_KEYS = (
+        "allow_stacking",
+        "use_free_slot",
+        "upright_lock",
+        "touchdown_force",
+        "release_on_place",
+        "max_grip_force",
+        "distance",
+        "max_force",
+        "release_at_end",
+        "hinge_axis",
+        "sweep_angle_rad",
+        "radius_hint_m",
+        "angle_rad",
+        "rate",
+        "drape_clearance_m",
+        "max_tension_n",
+        "standoff_m",
+        "elev_deg",
+        "search_radius_m",
+        "insert_depth_m",
+    )
+    for k in _TOP_LEVEL_PARAM_KEYS:
+        if k in data and k not in params and data[k] is not None:
+            params[k] = data[k]
     return VLMPlanDecision(
         reasoning=str(data.get("reasoning", "")).strip(),
         primitive=primitive,
