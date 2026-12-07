@@ -11,14 +11,16 @@
     frame + physical telemetry and performs causal recovery reasoning.
 
 Backends implementing ``VLMReasonerBackend``:
-  1. ``VertexAIGeminiBackend``     — Vertex AI API Key (Express) OR gcloud ADC OAuth2 Bearer.
-  2. ``GeminiVisionBackend``       — Google AI Studio REST API (``GEMINI_API_KEY``).
-  3. ``AnthropicClaudeBackend``    — Anthropic Messages API (``ANTHROPIC_API_KEY``, e.g. Claude Opus).
-  4. ``OpenAICompatibleVLMBackend``— OpenAI / Astra / OpenRouter / vLLM Chat Completions Vision API.
-  5. ``Qwen25VLBackend``           — Local zero-cost ``Qwen/Qwen2.5-VL-3B-Instruct`` (MPS/CUDA/CPU
-                                     via ``HF_TOKEN``) OR local Ollama fallback.
-  6. ``MockVLMBackend``            — Deterministic zero-API, zero-download backend for ``< 5s``
-                                     pytest / CI verification.
+  1. ``VertexAIGeminiBackend``      — Vertex AI API Key (Express) OR gcloud ADC OAuth2 Bearer.
+  2. ``GeminiVisionBackend``        — Google AI Studio REST API (``GEMINI_API_KEY``).
+  3. ``AnthropicClaudeBackend``     — Anthropic Messages API (``ANTHROPIC_API_KEY``, e.g. Claude Opus).
+  4. ``OpenAICompatibleVLMBackend`` — OpenAI / Astra / OpenRouter / Bedrock Mantle / vLLM Vision API.
+  5. ``AmazonBedrockVLMBackend``    — Amazon Bedrock Runtime Converse API (``AWS_BEARER_TOKEN_BEDROCK``
+                                      or AWS IAM / ``aws login`` / SSO via ``boto3``).
+  6. ``Qwen25VLBackend``            — Local zero-cost ``Qwen/Qwen2.5-VL-3B-Instruct`` (MPS/CUDA/CPU
+                                      via ``HF_TOKEN``) OR local Ollama fallback.
+  7. ``MockVLMBackend``             — Deterministic zero-API, zero-download backend for ``< 5s``
+                                      pytest / CI verification.
 """
 
 from __future__ import annotations
@@ -1067,6 +1069,211 @@ class OpenAICompatibleVLMBackend(VLMReasonerBackend):
 
 
 # ---------------------------------------------------------------------------
+# Backend 2D: Amazon Bedrock Runtime Converse Vision API (Bearer Token / IAM / aws login)
+# ---------------------------------------------------------------------------
+
+_BEDROCK_CACHE_POINT_MARKERS: tuple[str, ...] = ("anthropic.claude", "amazon.nova")
+
+
+class AmazonBedrockVLMBackend(VLMReasonerBackend):
+    """Multimodal Vision Backend via Amazon Bedrock Runtime Converse API (``boto3``).
+
+    Supports both authentication patterns used across AWS environments:
+      - **Bedrock API Key (Bearer Token):** ``AWS_BEARER_TOKEN_BEDROCK`` in env or ``.env``
+        (isolates botocore config/credentials files so stale ``~/.aws`` profiles never interfere).
+      - **Standard AWS Credentials / ``aws login`` / IAM / SSO:** automatic boto3 credential chain
+        (with ``botocore[crt]`` installed for ``aws login`` session support).
+    """
+
+    DEFAULT_MODELS: tuple[str, ...] = (
+        "global.anthropic.claude-sonnet-4-6",
+        "global.anthropic.claude-opus-4-6-v1",
+        "apac.anthropic.claude-sonnet-4-20250514-v1:0",
+        "apac.amazon.nova-pro-v1:0",
+    )
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        region: str | None = None,
+        bearer_token: str | None = None,
+        enable_cache: bool = True,
+        draw_grid: bool = True,
+        timeout_s: float = 60.0,
+        max_tokens: int = 2048,
+    ) -> None:
+        self._explicit_model = bool(model)
+        self.model = model or _lookup_secret(("BEDROCK_MODEL_ID", "AWS_BEDROCK_MODEL_ID")) or self.DEFAULT_MODELS[0]
+        self._bearer_token = bearer_token or _lookup_secret(("AWS_BEARER_TOKEN_BEDROCK",))
+        self.region = region or _lookup_secret(("AWS_REGION", "AWS_DEFAULT_REGION")) or self._detect_aws_region()
+        self.enable_cache = bool(enable_cache)
+        self.draw_grid = bool(draw_grid)
+        self.timeout_s = float(timeout_s)
+        self.max_tokens = int(max_tokens)
+        self._client: Any = None
+        self._last_served_model: str = self.model
+
+    @staticmethod
+    def _detect_aws_region() -> str:
+        try:
+            import boto3
+
+            reg = boto3.Session().region_name
+            if reg:
+                return str(reg)
+        except Exception:
+            pass
+        return "ap-south-1"
+
+    @property
+    def name(self) -> str:
+        auth_mode = "bearer" if self._bearer_token else "iam"
+        return f"bedrock:{self._last_served_model}({self.region},{auth_mode})"
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return bool(_lookup_secret(("AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID")))
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        try:
+            import boto3
+            import botocore.session
+            from botocore.config import Config
+        except ImportError as exc:
+            raise RuntimeError(
+                "AmazonBedrockVLMBackend requires `boto3` and `botocore[crt]` "
+                "(install with `uv add boto3 \"botocore[crt]\"`)."
+            ) from exc
+
+        boto_cfg = Config(
+            read_timeout=int(self.timeout_s),
+            retries={"max_attempts": 5, "mode": "adaptive"},
+        )
+        if self._bearer_token:
+            os.environ["AWS_BEARER_TOKEN_BEDROCK"] = self._bearer_token
+            bc_session = botocore.session.Session()
+            bc_session.set_config_variable("config_file", os.devnull)
+            bc_session.set_config_variable("credentials_file", os.devnull)
+            session = boto3.Session(botocore_session=bc_session)
+            self._client = session.client("bedrock-runtime", region_name=self.region, config=boto_cfg)
+        else:
+            self._client = boto3.client("bedrock-runtime", region_name=self.region, config=boto_cfg)
+        return self._client
+
+    @staticmethod
+    def _build_system_blocks(model_id: str, *, enable_cache: bool) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = [{"text": GENERIC_PHYSICAL_REASONER_PROMPT}]
+        low = model_id.lower()
+        if enable_cache and any(marker in low for marker in _BEDROCK_CACHE_POINT_MARKERS):
+            blocks.append({"cachePoint": {"type": "default"}})
+        return blocks
+
+    @staticmethod
+    def _extract_converse_text(response: dict[str, Any]) -> str:
+        blocks = response.get("output", {}).get("message", {}).get("content", [])
+        texts = [str(b["text"]) for b in blocks if isinstance(b, dict) and "text" in b]
+        return "\n".join(texts).strip()
+
+    def decide_next_action(
+        self,
+        *,
+        rgb: np.ndarray,
+        task_prompt: str,
+        image_axes: dict[str, str],
+        proprio_summary: dict[str, Any],
+        last_telemetry: dict[str, Any] | None = None,
+        history: Sequence[dict[str, Any]] = (),
+        step_index: int = 0,
+        aux_rgb: np.ndarray | None = None,
+        prior_tasks: Sequence[dict[str, Any]] = (),
+        som_detections: Sequence[dict[str, Any]] = (),
+        scene_memory: Sequence[dict[str, Any]] = (),
+        aux_label: str | None = None,
+    ) -> VLMPlanDecision:
+        client = self._get_client()
+        img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
+        png_bytes = rgb_to_png_bytes(img)
+        user_text = build_turn_user_prompt(
+            task_prompt,
+            image_axes,
+            proprio_summary,
+            last_telemetry,
+            history,
+            prior_tasks=prior_tasks,
+            som_detections=som_detections,
+            scene_memory=scene_memory,
+        )
+
+        content: list[dict[str, Any]] = [
+            {
+                "text": "Image 1 (PRIMARY calibrated view with 0..1000 coordinate grid — ALWAYS output target_id or box_yxyx in Image 1 coordinates):"
+            },
+            {"image": {"format": "png", "source": {"bytes": png_bytes}}},
+        ]
+        if aux_rgb is not None:
+            aux_bytes = rgb_to_png_bytes(aux_rgb)
+            lbl = (
+                aux_label
+                or "Image 2 (AUXILIARY view — inspect 3D height, open/closed containers, gripper alignment, and physical obstructions):"
+            )
+            content.extend(
+                [
+                    {"text": lbl},
+                    {"image": {"format": "png", "source": {"bytes": aux_bytes}}},
+                ]
+            )
+        content.append({"text": user_text})
+
+        candidates = [self.model] if self._explicit_model else [self.model] + [
+            m for m in self.DEFAULT_MODELS if m != self.model
+        ]
+
+        last_err = ""
+        for cand_model in candidates:
+            use_cache = self.enable_cache
+            for cache_try in range(2):
+                system_blocks = self._build_system_blocks(cand_model, enable_cache=use_cache)
+                try:
+                    resp = client.converse(
+                        modelId=cand_model,
+                        system=system_blocks,
+                        messages=[{"role": "user", "content": content}],
+                        inferenceConfig={
+                            "maxTokens": self.max_tokens,
+                            "temperature": 0.1,
+                        },
+                    )
+                    self._last_served_model = cand_model
+                    raw_text = self._extract_converse_text(resp)
+                    return parse_vlm_json_decision(raw_text)
+                except Exception as exc:
+                    err_resp = getattr(exc, "response", None)
+                    err_code = str(err_resp.get("Error", {}).get("Code", "")) if isinstance(err_resp, dict) else ""
+                    err_msg = str(err_resp.get("Error", {}).get("Message", str(exc))) if isinstance(err_resp, dict) else str(exc)
+                    last_err = f"model={cand_model} ({err_code or type(exc).__name__}): {err_msg[:260]}"
+                    # Retry once without cachePoint if this model/region doesn't accept prompt caching
+                    if use_cache and cache_try == 0 and err_code == "ValidationException" and "cache" in err_msg.lower():
+                        use_cache = False
+                        continue
+                    # Do NOT fall back across models on credential/auth errors — surface clear fix instructions
+                    if err_code in ("UnrecognizedClientException", "ExpiredTokenException") or any(
+                        tok in err_msg.lower() for tok in ("authentication failed", "expired", "reauthenticate", "aws login")
+                    ):
+                        raise RuntimeError(
+                            f"Amazon Bedrock authentication failed ({last_err}). "
+                            "Run `aws login` to refresh your AWS session or set a valid `AWS_BEARER_TOKEN_BEDROCK` in `.env`."
+                        ) from exc
+                    if err_code in ("ResourceNotFoundException", "AccessDeniedException", "ValidationException") and not self._explicit_model:
+                        break
+                    raise RuntimeError(f"Amazon Bedrock Converse API failed ({last_err})") from exc
+
+        raise RuntimeError(f"Amazon Bedrock Converse API failed across candidate models ({last_err})")
+
+
+# ---------------------------------------------------------------------------
 # Backend 3: Offline / Zero-Cost Local Qwen2.5-VL (Apple M4 MPS / HF or Ollama)
 # ---------------------------------------------------------------------------
 
@@ -1296,6 +1503,7 @@ def create_vlm_backend(
     *,
     model: str | None = None,
     base_url: str | None = None,
+    region: str | None = None,
     thinking_level: str = "MEDIUM",
     mock_plan: Sequence[VLMPlanDecision] | None = None,
     mock_fn: MockPlannerFn | None = None,
@@ -1306,10 +1514,11 @@ def create_vlm_backend(
       - ``"vertex"``:    ``VertexAIGeminiBackend`` (Vertex API Key or gcloud ADC)
       - ``"gemini"``:    ``GeminiVisionBackend`` (``GEMINI_API_KEY``)
       - ``"anthropic"``: ``AnthropicClaudeBackend`` (``ANTHROPIC_API_KEY``, e.g. Claude Opus)
-      - ``"openai"``:    ``OpenAICompatibleVLMBackend`` (OpenAI / Astra / OpenRouter / vLLM)
+      - ``"openai"``:    ``OpenAICompatibleVLMBackend`` (OpenAI / Astra / OpenRouter / Bedrock Mantle / vLLM)
+      - ``"bedrock"``:   ``AmazonBedrockVLMBackend`` (Amazon Bedrock Converse API via Bearer token or AWS IAM/login)
       - ``"qwen"``:      ``Qwen25VLBackend`` (local M4 MPS / Ollama)
       - ``"mock"``:      ``MockVLMBackend`` (deterministic tests)
-      - ``"auto"``:      Vertex AI -> Gemini -> Anthropic -> OpenAI -> Local Qwen2.5-VL
+      - ``"auto"``:      Vertex AI -> Gemini -> Anthropic -> OpenAI -> Bedrock -> Local Qwen2.5-VL
     """
     m = mode.strip().lower()
     if m == "mock":
@@ -1322,6 +1531,8 @@ def create_vlm_backend(
         return AnthropicClaudeBackend(model=model, base_url=base_url)
     if m == "openai":
         return OpenAICompatibleVLMBackend(model=model, base_url=base_url)
+    if m == "bedrock":
+        return AmazonBedrockVLMBackend(model=model, region=region)
     if m == "qwen":
         return Qwen25VLBackend(model_id=model or "Qwen/Qwen2.5-VL-3B-Instruct")
     if m == "auto":
@@ -1333,5 +1544,7 @@ def create_vlm_backend(
             return AnthropicClaudeBackend(model=model, base_url=base_url)
         if OpenAICompatibleVLMBackend.is_available():
             return OpenAICompatibleVLMBackend(model=model, base_url=base_url)
+        if AmazonBedrockVLMBackend.is_available():
+            return AmazonBedrockVLMBackend(model=model, region=region)
         return Qwen25VLBackend(model_id=model or "Qwen/Qwen2.5-VL-3B-Instruct")
     raise ValueError(f"Unknown VLM backend mode: {mode!r}")

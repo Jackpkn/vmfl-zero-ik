@@ -102,8 +102,10 @@ def build_scene_config(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run closed-loop VLM <-> RGB-D PCA <-> SE(3) MIHC agent.")
-    parser.add_argument("--backend", default="auto", choices=("auto", "vertex", "gemini", "qwen"))
+    parser.add_argument("--backend", default="auto", choices=("auto", "vertex", "gemini", "anthropic", "openai", "bedrock", "qwen"))
     parser.add_argument("--model", default=None, help="Optional model override")
+    parser.add_argument("--base-url", default=None, help="Optional API base URL override")
+    parser.add_argument("--aws-region", default=None, help="Optional AWS region for Amazon Bedrock")
     parser.add_argument("--thinking-level", default="MEDIUM", choices=("LOW", "MEDIUM", "HIGH"))
     parser.add_argument("--task", required=True, help="Open-ended natural-language manipulation goal")
     parser.add_argument("--drawer-yaw-deg", type=float, default=None, help="Unknown drawer rotation angle (deg)")
@@ -127,7 +129,13 @@ def main(argv: list[str] | None = None) -> int:
         setup_jammed_drawer_scene(env)
 
     boundary = RealRobotSensorBoundary(env)
-    backend_kwargs = {"thinking_level": args.thinking_level} if args.backend in ("auto", "vertex") else {}
+    backend_kwargs: dict[str, Any] = {}
+    if args.backend in ("auto", "vertex"):
+        backend_kwargs["thinking_level"] = args.thinking_level
+    if args.base_url:
+        backend_kwargs["base_url"] = args.base_url
+    if args.aws_region:
+        backend_kwargs["region"] = args.aws_region
     backend = create_vlm_backend(args.backend, model=args.model, **backend_kwargs)
     agent = ClosedLoopPhysicalReasoner(boundary, backend, img_width=400, img_height=300)
 

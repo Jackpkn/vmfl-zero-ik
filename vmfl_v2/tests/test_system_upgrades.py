@@ -36,6 +36,7 @@ from vmfl_v2.sensor_boundary import RealRobotSensorBoundary
 from vmfl_v2.som_overlay import SoMDetection, build_som_detections, draw_som_overlay
 from vmfl_v2.universal_primitives import PhysicalEvent, UniversalSE3Primitives
 from vmfl_v2.vlm_reasoner import (
+    AmazonBedrockVLMBackend,
     AnthropicClaudeBackend,
     GENERIC_PHYSICAL_REASONER_PROMPT,
     MockVLMBackend,
@@ -544,3 +545,94 @@ def test_anthropic_and_openai_backends_and_prompt_purity() -> None:
         assert post_mock.call_count == 2
         assert post_mock.call_args.args[0] == "https://example.invalid/v1/chat/completions"
         assert "max_tokens" in post_mock.call_args.kwargs["json"]
+
+
+def test_amazon_bedrock_vlm_backend_converse_dual_view_and_caching() -> None:
+    """Verify AmazonBedrockVLMBackend Converse API payload, binary PNG images, cachePoint, and auth handling."""
+    rgb = np.full((64, 80, 3), 120, dtype=np.uint8)
+    aux = np.full((64, 80, 3), 80, dtype=np.uint8)
+    axes = {"+X": "DOWN", "-X": "UP", "+Y": "RIGHT", "-Y": "LEFT", "+Z": "UP"}
+    proprio = {"ee_pos_m": [0.3, 0.0, 0.3], "jaw_width_mm": 80.0, "holding_object_likely": False}
+    som = [{"id": 2, "box_yxyx": [200, 200, 350, 350], "center_xyz_m": [0.48, -0.1, 0.03], "size_cm": [4.5, 4.5, 4.5], "top_z_cm": 5.0}]
+    mem = [{"mem_id": "M1", "status": "occluded_or_contained", "last_xyz_m": [0.35, 0.24, 0.03], "size_cm": [4.5, 4.5, 4.5]}]
+
+    br = create_vlm_backend("bedrock", model="global.anthropic.claude-sonnet-4-6", region="ap-south-1")
+    assert isinstance(br, AmazonBedrockVLMBackend)
+    assert br.region == "ap-south-1"
+    assert "bedrock:global.anthropic.claude-sonnet-4-6" in br.name
+
+    fake_client = MagicMock()
+    fake_client.converse.return_value = {
+        "output": {
+            "message": {
+                "content": [
+                    {"reasoningContent": {"reasoningText": {"text": "Planning grasp for badge 2..."}}},
+                    {
+                        "text": json.dumps(
+                            {
+                                "reasoning": "Grasp SoM badge [2].",
+                                "primitive": "approach_and_grasp",
+                                "target_id": 2,
+                                "box_yxyx": None,
+                                "affordance_type": "top_grasp",
+                                "direction": None,
+                                "params": {},
+                            }
+                        )
+                    },
+                ]
+            }
+        }
+    }
+    br._client = fake_client
+
+    dec = br.decide_next_action(
+        rgb=rgb,
+        aux_rgb=aux,
+        task_prompt="Pick up badge 2",
+        image_axes=axes,
+        proprio_summary=proprio,
+        som_detections=som,
+        scene_memory=mem,
+    )
+    assert dec.primitive == "approach_and_grasp"
+    assert dec.target_id == 2
+
+    call_kw = fake_client.converse.call_args.kwargs
+    assert call_kw["modelId"] == "global.anthropic.claude-sonnet-4-6"
+    # Verify explicit maxTokens is ALWAYS set (Amazon Bedrock throttling guardrail)
+    assert call_kw["inferenceConfig"]["maxTokens"] == 2048
+    # Verify explicit prompt cachePoint block for Claude models
+    assert any("cachePoint" in blk for blk in call_kw["system"])
+    # Verify both primary + auxiliary images are raw PNG bytes
+    user_blocks = call_kw["messages"][0]["content"]
+    img_blocks = [b["image"] for b in user_blocks if "image" in b]
+    assert len(img_blocks) == 2
+    assert img_blocks[0]["format"] == "png"
+    assert isinstance(img_blocks[0]["source"]["bytes"], bytes)
+    assert img_blocks[0]["source"]["bytes"].startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Verify expired token surfaces actionable aws login / AWS_BEARER_TOKEN_BEDROCK message
+    class _FakeExpiredError(Exception):
+        response = {"Error": {"Code": "ExpiredTokenException", "Message": "The security token included in the request is expired."}}
+
+    fake_client.converse.side_effect = _FakeExpiredError()
+    with pytest.raises(RuntimeError, match="aws login"):
+        br.decide_next_action(
+            rgb=rgb,
+            task_prompt="Test expired token",
+            image_axes=axes,
+            proprio_summary=proprio,
+        )
+
+    # Verify real boto3 bedrock-runtime client builds cleanly in isolated bearer-token mode
+    br_bearer = AmazonBedrockVLMBackend(
+        model="global.anthropic.claude-sonnet-4-6",
+        region="ap-south-1",
+        bearer_token="test-bearer-token-placeholder",
+    )
+    client = br_bearer._get_client()
+    assert client.meta.service_model.service_name == "bedrock-runtime"
+    assert client.meta.region_name == "ap-south-1"
+
+

@@ -510,9 +510,10 @@ def main(argv: list[str] | None = None) -> int:
         description="Live zero-hardcode interactive 3D MuJoCo console with real VLM physical reasoning."
     )
     parser.add_argument("--scene", default="kitchen", choices=list(AVAILABLE_SCENES))
-    parser.add_argument("--backend", default="auto", choices=("auto", "vertex", "gemini", "anthropic", "openai", "qwen"))
-    parser.add_argument("--model", default=None, help="Optional VLM model override (e.g. claude-opus-4-6, gpt-5, gemini-4-argon)")
+    parser.add_argument("--backend", default="auto", choices=("auto", "vertex", "gemini", "anthropic", "openai", "bedrock", "qwen"))
+    parser.add_argument("--model", default=None, help="Optional VLM model override (e.g. global.anthropic.claude-sonnet-4-6, claude-opus-4-6, gemini-4-argon)")
     parser.add_argument("--base-url", default=None, help="Optional API base URL override for OpenAI-compatible or Anthropic endpoints")
+    parser.add_argument("--aws-region", default=None, help="Optional AWS region for Amazon Bedrock (e.g. ap-south-1, us-east-1)")
     parser.add_argument("--thinking-level", default="MEDIUM", choices=("LOW", "MEDIUM", "HIGH"))
     parser.add_argument("--drawer-yaw-deg", type=float, default=None, help="Unknown drawer rotation angle (deg)")
     parser.add_argument("--jammed-drawer", action="store_true", help="Start kitchen scene with jammed drawer")
@@ -532,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         backend_kwargs["thinking_level"] = args.thinking_level
     if args.base_url:
         backend_kwargs["base_url"] = args.base_url
+    if args.aws_region:
+        backend_kwargs["region"] = args.aws_region
     backend = create_vlm_backend(args.backend, model=args.model, **backend_kwargs)
 
     opts = SceneSpecOptions(
