@@ -528,6 +528,153 @@ class OnlineConstraintManifoldEstimator:
         return v_des, lat_n
 
 
+class OnlineHingeManifoldEstimator:
+    """Discovers an unknown 3D revolute/hinge arc manifold online from MIHC forces + EE motion.
+
+    Works with ZERO prior knowledge of hinge pivot location, exact door/lid radius, or hinge
+    stiffness:
+      - Maintains unit hinge axis ``axis_hat`` and live unit arc tangent ``t_hat`` orthogonal
+        to ``axis_hat``.
+      - Decomposes external MIHC force into tangential, radial (in hinge plane), and axial
+        components; applies compliant radial + axial admittance so the arm never binds against
+        the rigid door/lid radius.
+      - Bends ``t_hat`` continuously online from BOTH the centripetal radial constraint force
+        ``f_rad`` (which points toward the true unknown pivot!) AND the real moving motion chord,
+        automatically discovering the true hinge curvature and swing direction.
+    """
+
+    def __init__(
+        self,
+        hinge_axis_world: np.ndarray,
+        tangent_hint: np.ndarray,
+        start_pos: np.ndarray,
+        *,
+        radius_hint_m: float = 0.18,
+        sweep_sign: float = 1.0,
+    ) -> None:
+        a = np.asarray(hinge_axis_world, dtype=np.float64).reshape(3)
+        a_n = float(np.linalg.norm(a))
+        self.axis_hat = a / a_n if a_n > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        t = np.asarray(tangent_hint, dtype=np.float64).reshape(3)
+        t = t - float(np.dot(t, self.axis_hat)) * self.axis_hat
+        t_n = float(np.linalg.norm(t))
+        if t_n < 1e-8:
+            ref = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+            if abs(float(np.dot(ref, self.axis_hat))) > 0.9:
+                ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            t = ref - float(np.dot(ref, self.axis_hat)) * self.axis_hat
+            t_n = float(np.linalg.norm(t))
+        self.t_hat = t / max(t_n, 1e-9)
+        self.t_initial = self.t_hat.copy()
+        self.start_pos = np.asarray(start_pos, dtype=np.float64).reshape(3).copy()
+        self.radius_est_m = max(0.03, float(radius_hint_m))
+        self.sweep_sign = 1.0 if float(sweep_sign) >= 0.0 else -1.0
+
+        self._prev_pos = self.start_pos.copy()
+        self._chord_anchor = self.start_pos.copy()
+        self.arc_length_m = 0.0
+        self.tangent_turn_rad = 0.0
+        self.max_radial_force_n = 0.0
+        self._signed_turn_accum = 0.0
+
+    def _project_unit_tangent(self, vec: np.ndarray) -> np.ndarray:
+        v = vec - float(np.dot(vec, self.axis_hat)) * self.axis_hat
+        n = float(np.linalg.norm(v))
+        if n < 1e-9:
+            return self.t_hat.copy()
+        return v / n
+
+    def update(
+        self,
+        ee_pos: np.ndarray,
+        f_ext_mihc: np.ndarray,
+        *,
+        dt: float = 0.001,
+        tangential_speed: float = 0.080,
+        admittance_gain: float = 0.020,
+    ) -> tuple[np.ndarray, float, float]:
+        """Return ``(v_des_3d, radial_force_n, opposing_tangential_force_n)``."""
+        p = np.asarray(ee_pos, dtype=np.float64).reshape(3)
+        f = np.asarray(f_ext_mihc, dtype=np.float64).reshape(3)
+
+        # Track incremental planar arc displacement
+        step_dp = p - self._prev_pos
+        step_dp_plane = step_dp - float(np.dot(step_dp, self.axis_hat)) * self.axis_hat
+        ds_forward = max(0.0, float(np.dot(step_dp_plane, self.t_hat)))
+        self.arc_length_m += ds_forward
+        self._prev_pos = p.copy()
+
+        # Force decomposition: tangential, axial (along hinge pin), radial (in hinge plane)
+        f_tan_scalar = float(np.dot(f, self.t_hat))
+        f_tan = f_tan_scalar * self.t_hat
+        f_ax = float(np.dot(f, self.axis_hat)) * self.axis_hat
+        f_rad = f - f_tan - f_ax
+        rad_n = float(np.linalg.norm(f_rad))
+        oppose_n = max(0.0, -f_tan_scalar)
+        self.max_radial_force_n = max(self.max_radial_force_n, rad_n)
+
+        t_prev = self.t_hat.copy()
+
+        # 1. Nominal kinematic curvature advance along estimated arc radius
+        if ds_forward > 1e-6 and self.radius_est_m > 0.025:
+            dtheta_nom = self.sweep_sign * (ds_forward / self.radius_est_m)
+            # Small nominal turn (capped to avoid overshoot if actual radius is larger)
+            dtheta_nom = float(np.clip(dtheta_nom, -0.02, 0.02))
+            self.t_hat = self._project_unit_tangent(rot_axis_angle(self.axis_hat, 0.45 * dtheta_nom) @ self.t_hat)
+
+        # 2. Online geodesic bend toward centripetal radial constraint force (auto-discovers pivot side!)
+        if rad_n > 1.0:
+            t_cand = self.t_hat + (0.30 * dt) * (f_rad / max(rad_n, 1.0)) * min(rad_n, 10.0)
+            self.t_hat = self._project_unit_tangent(t_cand)
+
+        # 3. Online sliding-window chord refinement from actual low-resistance planar motion
+        chord_vec = p - self._chord_anchor
+        chord_plane = chord_vec - float(np.dot(chord_vec, self.axis_hat)) * self.axis_hat
+        chord_len = float(np.linalg.norm(chord_plane))
+        if chord_len >= 0.014:
+            chord_dir = chord_plane / chord_len
+            if float(np.dot(chord_dir, self.t_hat)) > 0.30:
+                self.t_hat = self._project_unit_tangent(0.84 * self.t_hat + 0.16 * chord_dir)
+                # Update effective radius estimate from observed turn vs chord length
+                sin_turn = float(np.dot(np.cross(self.t_initial, self.t_hat), self.axis_hat))
+                cos_turn = float(np.clip(np.dot(self.t_initial, self.t_hat), -1.0, 1.0))
+                total_turn = abs(math.atan2(sin_turn, cos_turn))
+                if total_turn > 0.08 and self.arc_length_m > 0.025:
+                    r_obs = float(np.clip(self.arc_length_m / total_turn, 0.04, 0.70))
+                    self.radius_est_m = 0.85 * self.radius_est_m + 0.15 * r_obs
+                    if abs(sin_turn) > 0.08:
+                        self.sweep_sign = 1.0 if sin_turn >= 0.0 else -1.0
+            self._chord_anchor = p.copy()
+
+        # Accumulate exact signed tangent turn angle around axis_hat
+        d_sin = float(np.dot(np.cross(t_prev, self.t_hat), self.axis_hat))
+        d_cos = float(np.clip(np.dot(t_prev, self.t_hat), -1.0, 1.0))
+        self._signed_turn_accum += math.atan2(d_sin, d_cos)
+        self.tangent_turn_rad = abs(self._signed_turn_accum)
+
+        # 4. Compliant radial + axial velocity relief + gentle axial plane hold
+        v_adm_rad = np.clip(admittance_gain * f_rad, -0.10, 0.10)
+        v_adm_ax = np.clip(0.45 * admittance_gain * f_ax, -0.04, 0.04)
+        ax_err = float(np.dot(self.start_pos - p, self.axis_hat))
+        v_ax_hold = float(np.clip(3.2 * ax_err, -0.05, 0.05)) * self.axis_hat
+
+        v_des = tangential_speed * self.t_hat + v_adm_rad + v_adm_ax + v_ax_hold
+        return v_des, rad_n, oppose_n
+
+    @property
+    def signed_turn_rad(self) -> float:
+        return float(self._signed_turn_accum)
+
+    @property
+    def estimated_swept_angle_rad(self) -> float:
+        """Best online estimate of swept hinge angle [rad] (max of tangent turn & arc/radius)."""
+        arc_angle = self.arc_length_m / max(self.radius_est_m, 0.03)
+        if self.tangent_turn_rad > 0.12:
+            return float(0.60 * self.tangent_turn_rad + 0.40 * arc_angle)
+        return float(max(self.tangent_turn_rad, arc_angle))
+
+
 # ---------------------------------------------------------------------------
 # 6. Full 6-DoF Zero-IK SE(3) Riemannian Torque Controller
 # ---------------------------------------------------------------------------

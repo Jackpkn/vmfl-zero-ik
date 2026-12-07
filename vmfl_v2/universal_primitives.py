@@ -1,6 +1,6 @@
-"""4 Universal Parametric SE(3) Force-Motion Primitives with 1 kHz MIHC Interrupts.
+"""7 Universal Parametric SE(3) Force-Motion & Active-Vision Primitives (1 kHz MIHC).
 
-Replaces task-specific hardcoded Python scripts with 4 general geometric/force primitives
+Replaces task-specific hardcoded Python scripts with general geometric/force primitives
 powered strictly by the clean physics core in ``vmfl_v2.se3_field_net`` and gated behind
 ``RealRobotSensorBoundary`` (ZERO simulator ground-truth reads):
 
@@ -8,6 +8,9 @@ powered strictly by the clean physics core in ``vmfl_v2.se3_field_net`` and gate
   2. ``constrained_slide(axis_vec, distance, max_force, compliance_axis)``
   3. ``guarded_transport_and_place(target_pose_6d, upright_lock, touchdown_force)``
   4. ``pivot_and_pour(axis_point, angle_rad, rate)``
+  5. ``constrained_hinge(hinge_axis_world, tangent_hint, sweep_angle_rad, radius_hint_m)``
+  6. ``spiral_insert(target_pose_6d, search_radius_m, insert_depth_m, max_force)``
+  7. ``inspect_viewpoint(look_at_xyz, standoff_m, elev_deg)``
 
 Every primitive monitors the 1 kHz sensorless MIHC generalized-momentum observer and
 immediately transitions into compliant hold on real physical anomalies:
@@ -35,6 +38,7 @@ from vmfl_v2.se3_field_net import (
     ObstacleBox3D,
     OnlineBroydenVisualPullback,
     OnlineConstraintManifoldEstimator,
+    OnlineHingeManifoldEstimator,
     SE3HarmonicPDE3D,
     SE3RiemannianController,
     SE3VoxelFieldNet3D,
@@ -795,7 +799,70 @@ class UniversalSE3Primitives:
                         st, est = self._compliant_hold(steps=100, grip_half_m=0.04)
                         return PhysicalEvent.EVENT_SLIP, st, est, peak_f, step + 1
 
+        # Tight-cavity / wrist-margin settle acceptance: if the arm actually reached within ~2 cm
+        # and slowed cleanly near goal (e.g. cavity rim or soft joint-limit pull), accept arrival.
+        final_dist = float(np.linalg.norm(goal - st.ee_pos))
+        final_ori_err = float(np.linalg.norm(so3_log_error(R_des, st.ee_rot)))
+        final_vel = float(np.linalg.norm(st.Jp @ st.qdot))
+        if final_dist < max(pos_tol_m * 1.5, 0.021) and final_ori_err < 0.22 and final_vel < 0.055:
+            return PhysicalEvent.SUCCESS, st, est, peak_f, int(max_steps)
+
         return PhysicalEvent.EVENT_TIMEOUT, st, est, peak_f, int(max_steps)
+
+    def _select_best_symmetric_wrist_rot(
+        self,
+        goal_pos: np.ndarray,
+        R_des: np.ndarray,
+        q_cur: np.ndarray,
+        ee_rot_cur: np.ndarray,
+    ) -> np.ndarray:
+        """Choose between ``R_des`` and its 180-deg parallel-jaw symmetry ``R_des @ diag(-1,-1,1)``.
+
+        Eliminates arbitrary PCA eigenvector sign flips that wind Panda joint 7 against its
+        hard stop (``±2.897 rad``) during subsequent sideways transports.
+        """
+        R_orig = np.asarray(R_des, dtype=np.float64).reshape(3, 3)
+        R_flip = R_orig @ np.diag([-1.0, -1.0, 1.0])
+        q_lo = self.boundary.q_min + 0.04
+        q_hi = self.boundary.q_max - 0.04
+        g = np.asarray(goal_pos, dtype=np.float64).reshape(3)
+
+        def _eval_branch(R_cand: np.ndarray) -> tuple[bool, float, float, float]:
+            q = np.clip(np.asarray(q_cur, dtype=np.float64).copy(), q_lo, q_hi)
+            for _ in range(18):
+                ee_p, ee_r, Jp, Jr, _ = self.boundary.compute_arm_kinematics(q)
+                ep = g - ee_p
+                er = so3_log_error(R_cand, ee_r)
+                if float(np.linalg.norm(ep)) < 0.008 and float(np.linalg.norm(er)) < 0.08:
+                    break
+                J = np.vstack([Jp, Jr])
+                J_pinv = J.T @ np.linalg.inv(J @ J.T + 0.003 * np.eye(6))
+                e6 = np.concatenate([np.clip(ep, -0.08, 0.08), np.clip(er, -0.35, 0.35)])
+                N = np.eye(7) - J_pinv @ J
+                dq = 0.85 * (J_pinv @ e6) + 0.15 * (N @ (self.boundary.q_home - q))
+                q = np.clip(q + dq, q_lo, q_hi)
+            ee_p, ee_r, _, _, _ = self.boundary.compute_arm_kinematics(q)
+            ok = float(np.linalg.norm(g - ee_p)) < 0.030 and float(np.linalg.norm(so3_log_error(R_cand, ee_r))) < 0.22
+            margin_j7 = float(min(q[6] - self.boundary.q_min[6], self.boundary.q_max[6] - q[6]))
+            min_margin = float(min(np.min(q - self.boundary.q_min), np.min(self.boundary.q_max - q)))
+            rot_travel = float(np.linalg.norm(so3_log_error(R_cand, ee_rot_cur)))
+            return ok, margin_j7, min_margin, rot_travel
+
+        ok0, j7_0, mm_0, tr_0 = _eval_branch(R_orig)
+        ok1, j7_1, mm_1, tr_1 = _eval_branch(R_flip)
+        if ok1 and not ok0:
+            return R_flip
+        if not ok1:
+            return R_orig
+        # Switch to 180-deg symmetric branch if joint-7 margin improves meaningfully, or if
+        # both branches are safely centered and the flipped branch avoids an unnecessary 180° twist.
+        if j7_1 > j7_0 + 0.30 and mm_1 >= mm_0 - 0.10:
+            return R_flip
+        if j7_0 < 0.55 and j7_1 > 0.80:
+            return R_flip
+        if j7_0 >= 0.85 and j7_1 >= 0.85 and tr_1 < tr_0 - 0.65:
+            return R_flip
+        return R_orig
 
     # -----------------------------------------------------------------------
     # Primitive 1: approach_and_grasp
@@ -833,6 +900,8 @@ class UniversalSE3Primitives:
             return pg
 
         pre_grasp = _pregrasp_from_pos(live_grasp_pos)
+        if pose_6d.affordance_type in ("top_grasp", "body_pinch"):
+            R_des = self._select_best_symmetric_wrist_rot(pre_grasp, R_des, st.q, st.ee_rot)
         pre_grasp_update_fn = None
         if goal_update_fn is not None:
             def _update_pre_grasp(st_cur: ProprioceptiveState) -> np.ndarray | None:
@@ -2014,6 +2083,982 @@ class UniversalSE3Primitives:
                 "weight_before_n": round(w_before, 2),
                 "weight_after_n": round(w_after, 2),
                 "poured_weight_drop_n": round(weight_drop, 2),
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # Primitive 5: constrained_hinge (Doors, Hinged Lids, Rotary Knobs/Caps)
+    # -----------------------------------------------------------------------
+
+    def constrained_hinge(
+        self,
+        hinge_axis_world: Sequence[float] | np.ndarray,
+        tangent_hint: Sequence[float] | np.ndarray | None = None,
+        *,
+        sweep_angle_rad: float = 0.95,
+        radius_hint_m: float = 0.18,
+        max_force: float = 20.0,
+        angular_speed: float = 0.55,
+        admittance_gain: float = 0.022,
+        max_steps: int = 3600,
+        holding_handle: bool = True,
+        release_at_end: bool = False,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 5: Compliant circular-arc hinge swing OR rotary knob/cap twist.
+
+        Automatically selects between:
+          - **Rotary knob / cap twist** (``radius_hint_m <= 0.025``): pure compliant SO(3)
+            rotation around ``hinge_axis_world`` with soft lateral admittance.
+          - **Hinged door / flip-lid arc** (``radius_hint_m > 0.025``): online circular-arc
+            manifold discovery via ``OnlineHingeManifoldEstimator`` that adapts to unknown
+            pivot radius, hinge side, and stiffness using radial MIHC forces + motion chords.
+        """
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        R_start = st.ee_rot.copy()
+        grip_cmd = self._held_grip_half_m if holding_handle else 0.002
+
+        a_vec = np.asarray(hinge_axis_world, dtype=np.float64).reshape(3)
+        a_n = float(np.linalg.norm(a_vec))
+        axis_hat = a_vec / a_n if a_n > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        raw_angle = float(sweep_angle_rad)
+        if raw_angle < 0.0:
+            axis_hat = -axis_hat
+            raw_angle = -raw_angle
+        target_angle = float(np.clip(raw_angle, 0.12, 2.60))
+        rad_hint = max(0.0, float(radius_hint_m))
+        n_steps_budget = self._steps(int(max_steps))
+
+        peak_force_n = 0.0
+        peak_oppose_n = 0.0
+        jam_force_streak = 0
+        slip_streak = 0
+
+        # ---- Mode A: In-Place Rotary Knob / Bottle-Cap Twist ----
+        if rad_hint <= 0.025:
+            R_prev = R_start.copy()
+            achieved_angle = 0.0
+            theta_ref = 0.0
+            angle_checkpoint = 0.0
+            stall_steps = 0
+            peak_torque_nm = 0.0
+            max_torque_nm = float(np.clip(0.18 * float(max_force), 1.6, 5.5))
+
+            for step in range(n_steps_budget):
+                d_ang = float(np.dot(so3_log_error(st.ee_rot, R_prev), axis_hat))
+                achieved_angle += d_ang
+                R_prev = st.ee_rot.copy()
+
+                if achieved_angle >= target_angle - 0.05:
+                    st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=grip_cmd)
+                    if release_at_end:
+                        self._held_grip_half_m = 0.04
+                        st, est = self._compliant_hold(steps=self._steps(90), grip_half_m=0.04)
+                    return PhysicalExecutionResult(
+                        primitive="constrained_hinge",
+                        event=PhysicalEvent.SUCCESS,
+                        success=True,
+                        message=(
+                            f"Completed rotary twist ({math.degrees(achieved_angle):.1f} / "
+                            f"{math.degrees(target_angle):.1f} deg, peak {peak_force_n:.1f} N)."
+                        ),
+                        start_pos=start_pos,
+                        end_pos=st.ee_pos.copy(),
+                        distance_moved_m=float(abs(achieved_angle)),
+                        target_distance_m=target_angle,
+                        peak_force_n=peak_force_n,
+                        final_force_vec=est.ee_force_sustained.copy(),
+                        estimated_payload_n=self._estimated_payload_n,
+                        refined_axis=axis_hat.copy(),
+                        jaw_width_m=st.finger_width_m,
+                        steps_taken=step + 1,
+                        telemetry={
+                            "mode": "rotary_twist",
+                            "swept_angle_deg": round(math.degrees(achieved_angle), 1),
+                            "target_angle_deg": round(math.degrees(target_angle), 1),
+                            "peak_opposing_torque_nm": round(peak_torque_nm, 2),
+                        },
+                    )
+
+                f_ext = est.ee_force_sustained if est.ready else np.zeros(3, dtype=np.float64)
+                f_mag = float(np.linalg.norm(f_ext))
+                peak_force_n = max(peak_force_n, f_mag)
+                m_oppose = 0.0
+                if est.ready:
+                    J_full = np.vstack([st.Jp, st.Jr])
+                    w_ext = np.linalg.solve(
+                        J_full @ J_full.T + 1e-3 * np.eye(6),
+                        J_full @ est.tau_ext_sustained,
+                    )
+                    m_oppose = max(0.0, -float(np.dot(w_ext[3:], axis_hat)))
+                    peak_torque_nm = max(peak_torque_nm, m_oppose)
+
+                ramp = min(1.0, (step + 1) / max(15.0, 60.0 * self._step_scale))
+                theta_ref = min(
+                    target_angle + 0.08,
+                    max(theta_ref + ramp * float(angular_speed) * self.dt, achieved_angle + 0.14),
+                )
+                R_des = rot_axis_angle(axis_hat, theta_ref) @ R_start
+                v_des = np.clip(2.8 * (start_pos - st.ee_pos) + admittance_gain * f_ext, -0.05, 0.05)
+                tau = self.controller.compute_torque(
+                    q=st.q,
+                    qdot=st.qdot,
+                    ee_rot=st.ee_rot,
+                    Jp=st.Jp,
+                    Jr=st.Jr,
+                    M=st.M,
+                    h_bias=st.h_bias,
+                    v_des=v_des,
+                    K_spd=np.diag([48.0, 48.0, 48.0]),
+                    R_des=R_des,
+                    kp_ori_override=54.0,
+                )
+                st, est = self._step_physics(tau, grip_cmd)
+
+                if est.ready and step >= self._steps(80):
+                    if f_mag > max_force or m_oppose > max_torque_nm:
+                        jam_force_streak += 1
+                    else:
+                        jam_force_streak = max(0, jam_force_streak - 1)
+                    if step % max(40, self._steps(200)) == 0:
+                        if (achieved_angle - angle_checkpoint) < 0.025 and (
+                            (theta_ref - achieved_angle) > 0.10 or m_oppose > 0.45 * max_torque_nm
+                        ):
+                            stall_steps += max(40, self._steps(200))
+                        else:
+                            stall_steps = 0
+                        angle_checkpoint = achieved_angle
+
+                    if jam_force_streak >= max(8, self._steps(22)) or (
+                        stall_steps >= self._steps(450) and achieved_angle < 0.80 * target_angle
+                    ):
+                        st, est = self._compliant_hold(steps=self._steps(90), grip_half_m=grip_cmd)
+                        return PhysicalExecutionResult(
+                            primitive="constrained_hinge",
+                            event=PhysicalEvent.EVENT_JAM,
+                            success=False,
+                            message=(
+                                f"Rotary twist halted at {math.degrees(achieved_angle):.1f} deg "
+                                f"due to EVENT_JAM (torque {peak_torque_nm:.2f} N*m, force {peak_force_n:.1f} N)."
+                            ),
+                            start_pos=start_pos,
+                            end_pos=st.ee_pos.copy(),
+                            distance_moved_m=float(abs(achieved_angle)),
+                            target_distance_m=target_angle,
+                            peak_force_n=peak_force_n,
+                            final_force_vec=est.ee_force_sustained.copy(),
+                            estimated_payload_n=self._estimated_payload_n,
+                            refined_axis=axis_hat.copy(),
+                            jaw_width_m=st.finger_width_m,
+                            steps_taken=step + 1,
+                            telemetry={
+                                "mode": "rotary_twist",
+                                "swept_angle_deg": round(math.degrees(achieved_angle), 1),
+                                "peak_opposing_torque_nm": round(peak_torque_nm, 2),
+                            },
+                        )
+
+                    if holding_handle and st.finger_width_m < 0.0028:
+                        slip_streak += 1
+                        if slip_streak >= max(8, self._steps(25)):
+                            st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=0.04)
+                            self._held_grip_half_m = 0.04
+                            return PhysicalExecutionResult(
+                                primitive="constrained_hinge",
+                                event=PhysicalEvent.EVENT_SLIP,
+                                success=False,
+                                message=f"Knob/cap slipped out of jaws at {math.degrees(achieved_angle):.1f} deg.",
+                                start_pos=start_pos,
+                                end_pos=st.ee_pos.copy(),
+                                distance_moved_m=float(abs(achieved_angle)),
+                                target_distance_m=target_angle,
+                                peak_force_n=peak_force_n,
+                                final_force_vec=est.ee_force_sustained.copy(),
+                                estimated_payload_n=0.0,
+                                refined_axis=axis_hat.copy(),
+                                jaw_width_m=st.finger_width_m,
+                                steps_taken=step + 1,
+                            )
+                    else:
+                        slip_streak = 0
+
+            st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=grip_cmd)
+            return PhysicalExecutionResult(
+                primitive="constrained_hinge",
+                event=PhysicalEvent.EVENT_TIMEOUT,
+                success=False,
+                message=(
+                    f"constrained_hinge (rotary_twist) timed out at "
+                    f"{math.degrees(achieved_angle):.1f}/{math.degrees(target_angle):.1f} deg."
+                ),
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(abs(achieved_angle)),
+                target_distance_m=target_angle,
+                peak_force_n=peak_force_n,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=self._estimated_payload_n,
+                refined_axis=axis_hat.copy(),
+                jaw_width_m=st.finger_width_m,
+                steps_taken=n_steps_budget,
+            )
+
+        # ---- Mode B: Hinged Door / Flip-Lid Circular Arc ----
+        if tangent_hint is None:
+            t_init = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+            if abs(float(np.dot(t_init, axis_hat))) > 0.85:
+                t_init = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        else:
+            t_init = np.asarray(tangent_hint, dtype=np.float64).reshape(3)
+
+        manifold = OnlineHingeManifoldEstimator(
+            hinge_axis_world=axis_hat,
+            tangent_hint=t_init,
+            start_pos=start_pos,
+            radius_hint_m=rad_hint,
+            sweep_sign=1.0,
+        )
+        v_tan = float(np.clip(float(angular_speed) * rad_hint, 0.045, 0.125))
+        s_ref = 0.0
+        arc_checkpoint = 0.0
+        stall_steps = 0
+
+        for step in range(n_steps_budget):
+            swept_rad = manifold.estimated_swept_angle_rad
+            target_arc_m = target_angle * manifold.radius_est_m
+            if swept_rad >= target_angle - 0.05 or manifold.arc_length_m >= target_arc_m - 0.008:
+                st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=grip_cmd)
+                if release_at_end:
+                    self._held_grip_half_m = 0.04
+                    st, est = self._compliant_hold(steps=self._steps(90), grip_half_m=0.04)
+                return PhysicalExecutionResult(
+                    primitive="constrained_hinge",
+                    event=PhysicalEvent.SUCCESS,
+                    success=True,
+                    message=(
+                        f"Completed hinged arc sweep ({math.degrees(swept_rad):.1f} / "
+                        f"{math.degrees(target_angle):.1f} deg, arc={manifold.arc_length_m*100:.1f} cm, "
+                        f"peak force {peak_force_n:.1f} N)."
+                    ),
+                    start_pos=start_pos,
+                    end_pos=st.ee_pos.copy(),
+                    distance_moved_m=float(manifold.arc_length_m),
+                    target_distance_m=float(target_arc_m),
+                    peak_force_n=peak_force_n,
+                    final_force_vec=est.ee_force_sustained.copy(),
+                    estimated_payload_n=self._estimated_payload_n,
+                    refined_axis=manifold.t_hat.copy(),
+                    jaw_width_m=st.finger_width_m,
+                    steps_taken=step + 1,
+                    telemetry={
+                        "mode": "arc_hinge",
+                        "swept_angle_deg": round(math.degrees(swept_rad), 1),
+                        "target_angle_deg": round(math.degrees(target_angle), 1),
+                        "estimated_radius_m": round(float(manifold.radius_est_m), 3),
+                        "max_radial_force_n": round(float(manifold.max_radial_force_n), 2),
+                        "peak_opposing_force_n": round(peak_oppose_n, 2),
+                    },
+                )
+
+            f_ext = est.ee_force_sustained if est.ready else np.zeros(3, dtype=np.float64)
+            f_mag = float(np.linalg.norm(f_ext))
+            peak_force_n = max(peak_force_n, f_mag)
+
+            ramp = min(1.0, (step + 1) / max(15.0, 80.0 * self._step_scale))
+            v_des, _, oppose_n = manifold.update(
+                st.ee_pos,
+                f_ext,
+                dt=self.dt,
+                tangential_speed=ramp * v_tan,
+                admittance_gain=admittance_gain,
+            )
+            peak_oppose_n = max(peak_oppose_n, oppose_n)
+
+            # Advancing tangential virtual spring so controller smoothly overcomes hinge friction
+            s_ref = min(
+                target_arc_m + 0.02,
+                max(s_ref + ramp * v_tan * self.dt, manifold.arc_length_m + 0.008),
+            )
+            f_spring_tan = float(np.clip(520.0 * (s_ref - manifold.arc_length_m), -12.0, max_force + 14.0))
+            pos_corr = f_spring_tan * manifold.t_hat
+
+            # Rotate gripper wrist gently with the discovered tangent swing angle
+            R_des = rot_axis_angle(axis_hat, manifold.signed_turn_rad) @ R_start
+            P_tan = np.outer(manifold.t_hat, manifold.t_hat)
+            K_spd = 128.0 * P_tan + 36.0 * (np.eye(3) - P_tan)
+
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_spd,
+                R_des=R_des,
+                pos_corr=pos_corr,
+                kp_ori_override=34.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+
+            if est.ready and step >= self._steps(80):
+                if oppose_n > max_force:
+                    jam_force_streak += 1
+                else:
+                    jam_force_streak = max(0, jam_force_streak - 1)
+
+                if step % max(40, self._steps(200)) == 0:
+                    if (manifold.arc_length_m - arc_checkpoint) < 0.0035 and oppose_n > 0.45 * max_force:
+                        stall_steps += max(40, self._steps(200))
+                    else:
+                        stall_steps = 0
+                    arc_checkpoint = manifold.arc_length_m
+
+                if jam_force_streak >= max(8, self._steps(22)) or (
+                    stall_steps >= self._steps(420) and swept_rad < 0.80 * target_angle
+                ):
+                    st, est = self._compliant_hold(
+                        steps=self._steps(100),
+                        grip_half_m=grip_cmd,
+                        stiffness_diag=(28.0, 28.0, 42.0),
+                        retreat_offset=-0.005 * manifold.t_hat,
+                    )
+                    return PhysicalExecutionResult(
+                        primitive="constrained_hinge",
+                        event=PhysicalEvent.EVENT_JAM,
+                        success=False,
+                        message=(
+                            f"Hinged arc halted at {math.degrees(swept_rad):.1f} deg due to EVENT_JAM "
+                            f"(opposing force {peak_oppose_n:.1f} N > limit {max_force:.1f} N)."
+                        ),
+                        start_pos=start_pos,
+                        end_pos=st.ee_pos.copy(),
+                        distance_moved_m=float(manifold.arc_length_m),
+                        target_distance_m=float(target_arc_m),
+                        peak_force_n=max(peak_force_n, peak_oppose_n),
+                        final_force_vec=est.ee_force_sustained.copy(),
+                        estimated_payload_n=self._estimated_payload_n,
+                        refined_axis=manifold.t_hat.copy(),
+                        jaw_width_m=st.finger_width_m,
+                        steps_taken=step + 1,
+                        telemetry={
+                            "mode": "arc_hinge",
+                            "swept_angle_deg": round(math.degrees(swept_rad), 1),
+                            "peak_opposing_force_n": round(peak_oppose_n, 2),
+                            "max_radial_force_n": round(float(manifold.max_radial_force_n), 2),
+                        },
+                    )
+
+                if holding_handle and st.finger_width_m < 0.0028:
+                    slip_streak += 1
+                    if slip_streak >= max(8, self._steps(25)):
+                        st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=0.04)
+                        self._held_grip_half_m = 0.04
+                        return PhysicalExecutionResult(
+                            primitive="constrained_hinge",
+                            event=PhysicalEvent.EVENT_SLIP,
+                            success=False,
+                            message=f"Hinged handle slipped out of jaws at {math.degrees(swept_rad):.1f} deg.",
+                            start_pos=start_pos,
+                            end_pos=st.ee_pos.copy(),
+                            distance_moved_m=float(manifold.arc_length_m),
+                            target_distance_m=float(target_arc_m),
+                            peak_force_n=peak_force_n,
+                            final_force_vec=est.ee_force_sustained.copy(),
+                            estimated_payload_n=0.0,
+                            refined_axis=manifold.t_hat.copy(),
+                            jaw_width_m=st.finger_width_m,
+                            steps_taken=step + 1,
+                        )
+                else:
+                    slip_streak = 0
+
+        st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=grip_cmd)
+        return PhysicalExecutionResult(
+            primitive="constrained_hinge",
+            event=PhysicalEvent.EVENT_TIMEOUT,
+            success=False,
+            message=(
+                f"constrained_hinge reached step limit at {math.degrees(manifold.estimated_swept_angle_rad):.1f}/"
+                f"{math.degrees(target_angle):.1f} deg."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=float(manifold.arc_length_m),
+            target_distance_m=float(target_angle * manifold.radius_est_m),
+            peak_force_n=peak_force_n,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=self._estimated_payload_n,
+            refined_axis=manifold.t_hat.copy(),
+            jaw_width_m=st.finger_width_m,
+            steps_taken=n_steps_budget,
+        )
+
+    # -----------------------------------------------------------------------
+    # Primitive 6: spiral_insert (Compliant Force-Guided Peg-in-Hole Insertion)
+    # -----------------------------------------------------------------------
+
+    def spiral_insert(
+        self,
+        target_pose_6d: GraspPose6D,
+        *,
+        search_radius_m: float = 0.018,
+        insert_depth_m: float = 0.020,
+        max_force: float = 16.0,
+        down_force_n: float = 4.5,
+        obstacles: Sequence[Any] = (),
+        esdf: VoxelESDF3D | None = None,
+        hover_clearance_m: float = 0.085,
+        release_on_insert: bool = True,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 6: Compliant Archimedean XY spiral search + force-guided insertion.
+
+        Solves sub-2 mm tight peg-in-hole / socket / slot assembly despite millimeter-scale
+        vision calibration uncertainty:
+          1. Collision-free transit above socket rim (with MIHC payload gravity weighing).
+          2. Guarded descent until gentle rim contact (``z_contact``).
+          3. Expanding Archimedean XY spiral search under constant downward bias force and soft
+             orientation compliance until Z drops sharply into the bore.
+          4. Pure lateral admittance centering + downward seating to ``insert_depth_m``.
+        """
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        R_insert = st.ee_rot.copy()
+        # Apply slightly firmer pinch margin during insertion so vertical contact never slips the peg in-hand
+        grip_cmd = max(0.0, self._held_grip_half_m - 0.004)
+        baseline_jaw_w = float(st.finger_width_m)
+        tz = self._table_z
+        total_steps = 0
+        peak_f = 0.0
+
+        tgt_pos = np.asarray(target_pose_6d.position, dtype=np.float64).reshape(3)
+        obj_center_shift_w = R_insert @ self._held_obj_center_offset_local
+        ee_tgt_xy = tgt_pos[:2] - obj_center_shift_w[:2]
+        hover_goal = np.array(
+            [
+                float(ee_tgt_xy[0]),
+                float(ee_tgt_xy[1]),
+                float(np.clip(max(tgt_pos[2] + hover_clearance_m, tz + 0.14), tz + 0.14, tz + 0.42)),
+            ],
+            dtype=np.float64,
+        )
+
+        # Phase 1: Lift if low and far from target socket, then weigh payload via MIHC
+        lift_obs, lift_esdf = _filter_lift_obstacles_and_esdf(
+            obstacles,
+            esdf,
+            st.ee_pos,
+            exclude_cluster_points=self._held_obj_points_world,
+            target_exclude_radius_m=0.020,
+        )
+        if float(np.linalg.norm(hover_goal[:2] - st.ee_pos[:2])) > 0.06 and st.ee_pos[2] < hover_goal[2] - 0.02:
+            lift_goal = np.array([st.ee_pos[0], st.ee_pos[1], max(st.ee_pos[2] + 0.10, hover_goal[2])], dtype=np.float64)
+            lift_goal[2] = min(tz + 0.42, float(lift_goal[2]))
+            ev, st, est, pf, n_st = self._harmonic_transit(
+                lift_goal,
+                R_insert,
+                obstacles=lift_obs,
+                esdf=lift_esdf,
+                esdf_escape_lift=True,
+                grip_half_m=grip_cmd,
+                max_speed=0.16,
+                pos_tol_m=0.016,
+                max_steps=1400,
+                unexpected_contact_n=24.0,
+                kp_ori=60.0,
+                adapt_vertical_load=True,
+            )
+            total_steps += n_st
+            peak_f = max(peak_f, pf)
+
+        fz_samples: list[float] = []
+        p_meas = st.ee_pos.copy()
+        fz_hover = max(0.0, self._estimated_payload_n)
+        for _ in range(self._steps(110)):
+            if est.ready:
+                fz_hover = 0.90 * fz_hover + 0.10 * float(np.clip(-est.ee_force_sustained[2], 0.0, 24.0))
+                fz_samples.append(-float(est.ee_force_sustained[2]))
+            v_des = np.clip(4.0 * (p_meas - st.ee_pos), -0.05, 0.05)
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=np.diag([75.0, 75.0, 95.0]),
+                R_des=R_insert,
+                f_comp=np.array([0.0, 0.0, fz_hover], dtype=np.float64),
+                kp_ori_override=60.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+        payload_n = float(np.clip(np.median(fz_samples) if fz_samples else self._estimated_payload_n, 0.0, 24.0))
+        self._estimated_payload_n = payload_n
+        f_comp = np.array([0.0, 0.0, payload_n], dtype=np.float64)
+
+        # Phase 2: Collision-free harmonic transit to hover above socket
+        ev, st, est, pf, n_st = self._harmonic_transit(
+            hover_goal,
+            R_insert,
+            obstacles=lift_obs,
+            esdf=lift_esdf,
+            grip_half_m=grip_cmd,
+            max_speed=0.18,
+            pos_tol_m=0.012,
+            max_steps=2600,
+            f_comp=f_comp,
+            is_heavy=(payload_n > 3.0),
+            unexpected_contact_n=max(14.0, float(max_force)),
+            check_slip=True,
+            baseline_payload_n=payload_n,
+            baseline_jaw_w=baseline_jaw_w,
+            kp_ori=60.0,
+        )
+        total_steps += n_st
+        peak_f = max(peak_f, pf)
+        if ev != PhysicalEvent.SUCCESS:
+            if ev == PhysicalEvent.EVENT_SLIP:
+                self._held_grip_half_m = 0.04
+                self._held_payload_local_spheres = []
+                self._held_obj_points_world = None
+            return PhysicalExecutionResult(
+                primitive="spiral_insert",
+                event=ev,
+                success=False,
+                message=f"Spiral insert approach interrupted by {ev.value} (peak {peak_f:.1f} N).",
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(tgt_pos - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=payload_n,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+            )
+
+        # Phase 3: Guarded vertical touch-down onto rim (or direct insertion if already centered)
+        z_floor_stop = max(tz + 0.012, float(tgt_pos[2]) - float(insert_depth_m) - 0.015)
+        contact_thr = max(2.0, 0.50 * float(down_force_n))
+        z_contact: float | None = None
+        K_touch = np.diag([95.0, 95.0, 68.0])
+        for step in range(self._steps(2200)):
+            err_xy = ee_tgt_xy - st.ee_pos[:2]
+            v_des = np.array(
+                [
+                    float(np.clip(3.2 * err_xy[0], -0.05, 0.05)),
+                    float(np.clip(3.2 * err_xy[1], -0.05, 0.05)),
+                    -0.055,
+                ],
+                dtype=np.float64,
+            )
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_touch,
+                R_des=R_insert,
+                f_comp=f_comp,
+                kp_ori_override=52.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+            if est.ready and step > self._steps(30):
+                df_z = float(est.ee_force_sustained[2]) + payload_n
+                peak_f = max(peak_f, abs(df_z))
+                if df_z >= contact_thr:
+                    z_contact = float(st.ee_pos[2])
+                    break
+            if st.ee_pos[2] <= z_floor_stop:
+                z_contact = float(st.ee_pos[2])
+                break
+
+        if z_contact is None:
+            z_contact = float(st.ee_pos[2])
+
+        # Settle 160 ms on rim at full search downward bias so any finger-pad compliance is absorbed
+        # BEFORE recording z_contact (prevents pad slip on rim from faking bore insertion!).
+        search_down_n = float(np.clip(down_force_n, 1.8, 3.2))
+        f_preload = np.array([0.0, 0.0, payload_n - search_down_n], dtype=np.float64)
+        for _ in range(self._steps(160)):
+            err_xy = ee_tgt_xy - st.ee_pos[:2]
+            v_des = np.array(
+                [float(np.clip(2.5 * err_xy[0], -0.03, 0.03)), float(np.clip(2.5 * err_xy[1], -0.03, 0.03)), -0.012],
+                dtype=np.float64,
+            )
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=np.diag([72.0, 72.0, 46.0]),
+                R_des=R_insert,
+                f_comp=f_preload,
+                kp_ori_override=60.0,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+        z_contact = float(st.ee_pos[2])
+
+        # Phase 4: Constant-linear-speed dense-pitch Archimedean XY spiral + stiff-vertical bore seating
+        center_xy = st.ee_pos[:2].copy()
+        max_r = float(np.clip(search_radius_m, 0.006, 0.045))
+        req_depth = float(np.clip(insert_depth_m, 0.008, 0.060))
+        dr_per_turn = 0.0026  # 2.6 mm radial spacing guarantees capture for >= 1.5 mm radial clearance
+        n_turns = max(5.0, max_r / dr_per_turn)
+        phi_max = 2.0 * math.pi * n_turns
+        v_spiral_lin = 0.030  # m/s constant tangential sweep speed
+        spiral_steps = self._steps(12000)
+        phi = 0.0
+        in_bore = False
+        seated = False
+        jam_streak = 0
+        slip_streak = 0
+        bore_steps = 0
+        max_z_drop = 0.0
+
+        # If peg already plunged straight into socket during touch-down (below tgt_pos[2] - 0.5*depth)
+        if z_contact <= float(tgt_pos[2]) - 0.55 * req_depth:
+            seated = True
+            max_z_drop = float(tgt_pos[2]) - z_contact
+
+        for step in range(spiral_steps):
+            if seated:
+                break
+            f_ext = est.ee_force_sustained if est.ready else np.zeros(3, dtype=np.float64)
+            f_xy = f_ext[:2]
+            df_z = float(f_ext[2]) + payload_n
+            f_xy_mag = float(np.linalg.norm(f_xy))
+            peak_f = max(peak_f, max(f_xy_mag, abs(df_z)))
+
+            z_drop = z_contact - float(st.ee_pos[2])
+            max_z_drop = max(max_z_drop, z_drop)
+            # True bore entry: significant downward drop past settled rim plane
+            if z_drop >= 0.007:
+                in_bore = True
+
+            if in_bore:
+                bore_steps += 1
+                # Pure lateral admittance with STIFF vertical orientation (prevents rim-corner cocking!)
+                v_xy = np.clip(0.022 * f_xy, -0.035, 0.035)
+                v_des = np.array([v_xy[0], v_xy[1], -0.038], dtype=np.float64)
+                pos_corr = np.zeros(3, dtype=np.float64)
+                K_cur = np.diag([42.0, 42.0, 48.0])
+                f_cmd = np.array([0.0, 0.0, payload_n - max(search_down_n + 1.0, float(down_force_n))], dtype=np.float64)
+                kp_ori_cur = 62.0
+                if z_drop >= req_depth or (
+                    z_drop >= 0.80 * req_depth and bore_steps >= self._steps(220) and df_z >= max(float(down_force_n) + 2.5, 7.5)
+                ):
+                    seated = True
+                    break
+            else:
+                # Constant-linear-speed Archimedean XY spiral while keeping peg strictly vertical
+                r_cur = max_r * (phi / phi_max)
+                dphi = float(np.clip(v_spiral_lin / max(r_cur, 0.0035), 1.6, 8.5)) * self.dt
+                phi = min(phi_max, phi + dphi)
+                r_cur = max_r * (phi / phi_max)
+                ref_xy = center_xy + np.array([r_cur * math.cos(phi), r_cur * math.sin(phi)], dtype=np.float64)
+                err_xy = ref_xy - st.ee_pos[:2]
+                v_xy = np.clip(4.5 * err_xy + 0.008 * f_xy, -0.055, 0.055)
+                v_des = np.array([v_xy[0], v_xy[1], -0.024], dtype=np.float64)
+                pos_corr = np.array(
+                    [
+                        float(np.clip(260.0 * err_xy[0], -10.0, 10.0)),
+                        float(np.clip(260.0 * err_xy[1], -10.0, 10.0)),
+                        0.0,
+                    ],
+                    dtype=np.float64,
+                )
+                K_cur = np.diag([68.0, 68.0, 38.0])
+                f_cmd = np.array([0.0, 0.0, payload_n - search_down_n], dtype=np.float64)
+                kp_ori_cur = 60.0
+                if phi >= phi_max - 1e-4:
+                    break
+
+            tau = self.controller.compute_torque(
+                q=st.q,
+                qdot=st.qdot,
+                ee_rot=st.ee_rot,
+                Jp=st.Jp,
+                Jr=st.Jr,
+                M=st.M,
+                h_bias=st.h_bias,
+                v_des=v_des,
+                K_spd=K_cur,
+                R_des=R_insert,
+                f_comp=f_cmd,
+                pos_corr=pos_corr,
+                kp_ori_override=kp_ori_cur,
+            )
+            st, est = self._step_physics(tau, grip_cmd)
+            total_steps += 1
+
+            if est.ready and step >= self._steps(60):
+                if f_xy_mag > max_force or abs(df_z) > max_force + 6.0:
+                    jam_streak += 1
+                    if jam_streak >= max(10, self._steps(28)):
+                        st, est = self._compliant_hold(steps=self._steps(80), grip_half_m=grip_cmd, f_comp=f_comp)
+                        return PhysicalExecutionResult(
+                            primitive="spiral_insert",
+                            event=PhysicalEvent.EVENT_JAM,
+                            success=False,
+                            message=(
+                                f"Spiral insert halted due to EVENT_JAM "
+                                f"(lateral={f_xy_mag:.1f} N, z_drop={max_z_drop*1000:.1f} mm)."
+                            ),
+                            start_pos=start_pos,
+                            end_pos=st.ee_pos.copy(),
+                            distance_moved_m=float(max_z_drop),
+                            target_distance_m=req_depth,
+                            peak_force_n=peak_f,
+                            final_force_vec=est.ee_force_sustained.copy(),
+                            estimated_payload_n=payload_n,
+                            refined_axis=None,
+                            jaw_width_m=st.finger_width_m,
+                            steps_taken=total_steps,
+                            telemetry={"z_drop_mm": round(max_z_drop * 1000.0, 1), "entered_bore": in_bore},
+                        )
+                else:
+                    jam_streak = max(0, jam_streak - 1)
+
+                if not in_bore and baseline_jaw_w > 0.0045 and st.finger_width_m < 0.0028:
+                    slip_streak += 1
+                    if slip_streak >= max(8, self._steps(25)):
+                        self._held_grip_half_m = 0.04
+                        self._held_payload_local_spheres = []
+                        self._held_obj_points_world = None
+                        st, est = self._compliant_hold(steps=self._steps(70), grip_half_m=0.04)
+                        return PhysicalExecutionResult(
+                            primitive="spiral_insert",
+                            event=PhysicalEvent.EVENT_SLIP,
+                            success=False,
+                            message="Peg slipped out of jaws during spiral search.",
+                            start_pos=start_pos,
+                            end_pos=st.ee_pos.copy(),
+                            distance_moved_m=float(max_z_drop),
+                            target_distance_m=req_depth,
+                            peak_force_n=peak_f,
+                            final_force_vec=est.ee_force_sustained.copy(),
+                            estimated_payload_n=0.0,
+                            refined_axis=None,
+                            jaw_width_m=st.finger_width_m,
+                            steps_taken=total_steps,
+                        )
+                else:
+                    slip_streak = 0
+
+        if not seated:
+            # Retreat slightly above rim so caller can re-localize or retry without dragging
+            retreat_pt = st.ee_pos + np.array([0.0, 0.0, 0.05], dtype=np.float64)
+            _, st, est, _, n_ret = self._harmonic_transit(
+                retreat_pt, R_insert, obstacles=(), grip_half_m=grip_cmd, max_speed=0.14, pos_tol_m=0.016, max_steps=700, f_comp=f_comp
+            )
+            total_steps += n_ret
+            return PhysicalExecutionResult(
+                primitive="spiral_insert",
+                event=PhysicalEvent.EVENT_TIMEOUT,
+                success=False,
+                message=(
+                    f"Spiral search exhausted radius {max_r*1000:.1f} mm without seating "
+                    f"(max z_drop={max_z_drop*1000:.1f}/{req_depth*1000:.1f} mm)."
+                ),
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(max_z_drop),
+                target_distance_m=req_depth,
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=payload_n,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+                telemetry={"z_drop_mm": round(max_z_drop * 1000.0, 1), "entered_bore": in_bore},
+            )
+
+        # Phase 5: Crisp release & vertical retreat after confirmed bore seating
+        if release_on_insert:
+            st, est = self._compliant_hold(steps=self._steps(20), grip_half_m=grip_cmd, f_comp=np.zeros(3))
+            self._held_grip_half_m = 0.04
+            self._estimated_payload_n = 0.0
+            self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
+            self._held_payload_local_spheres = []
+            self._held_obj_points_world = None
+            st, est = self._compliant_hold(steps=self._steps(110), grip_half_m=0.04, f_comp=np.zeros(3))
+            total_steps += self._steps(130)
+            retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
+            retreat_goal[2] = min(tz + 0.40, float(retreat_goal[2]))
+            _, st, est, _, n_ret = self._harmonic_transit(
+                retreat_goal,
+                R_insert,
+                obstacles=(),
+                grip_half_m=0.04,
+                max_speed=0.18,
+                pos_tol_m=0.016,
+                max_steps=900,
+            )
+            total_steps += n_ret
+
+        return PhysicalExecutionResult(
+            primitive="spiral_insert",
+            event=PhysicalEvent.SUCCESS,
+            success=True,
+            message=(
+                f"Spiral insertion seated cleanly (z_drop={max_z_drop*1000:.1f} mm, "
+                f"peak force {peak_f:.1f} N)."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=float(max_z_drop),
+            target_distance_m=req_depth,
+            peak_force_n=peak_f,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=payload_n,
+            refined_axis=None,
+            jaw_width_m=st.finger_width_m,
+            steps_taken=total_steps,
+            telemetry={"z_drop_mm": round(max_z_drop * 1000.0, 1), "entered_bore": True},
+        )
+
+    # -----------------------------------------------------------------------
+    # Primitive 7: inspect_viewpoint (Active Eye-in-Hand Wrist Camera Exploration)
+    # -----------------------------------------------------------------------
+
+    def inspect_viewpoint(
+        self,
+        look_at_xyz: Sequence[float] | np.ndarray,
+        *,
+        standoff_m: float = 0.22,
+        elev_deg: float = 55.0,
+        azimuth_deg: float | None = None,
+        obstacles: Sequence[Any] = (),
+        esdf: VoxelESDF3D | None = None,
+    ) -> PhysicalExecutionResult:
+        """Universal Primitive 7: Move eye-in-hand ``wrist_cam`` to a collision-free vantage point.
+
+        Orients ``wrist_cam``'s true optical axis (``0.28 * x_ee + 0.96 * z_ee``) directly at
+        ``look_at_xyz`` from an elevated oblique standoff so the caller can capture a close-up
+        RGB-D view inside cavities, behind tall clutter, or around obscured handles.
+        """
+        st, est = self._ensure_observer_warm()
+        start_pos = st.ee_pos.copy()
+        tz = self._table_z
+        p_tgt = np.asarray(look_at_xyz, dtype=np.float64).reshape(3)
+        standoff = float(np.clip(standoff_m, 0.14, 0.34))
+        el = math.radians(float(np.clip(elev_deg, 35.0, 82.0)))
+
+        if azimuth_deg is not None:
+            az = math.radians(float(azimuth_deg))
+            horiz = np.array([math.cos(az), math.sin(az)], dtype=np.float64)
+        else:
+            # Default vantage on the robot-facing side of the target (maximizes kinematic reach)
+            to_base = np.array([-float(p_tgt[0]), -float(p_tgt[1])], dtype=np.float64)
+            bn = float(np.linalg.norm(to_base))
+            horiz = to_base / bn if bn > 1e-6 else np.array([-1.0, 0.0], dtype=np.float64)
+
+        b_x, b_y, b_z = self.boundary.workspace_bounds
+        p_view = np.array(
+            [
+                float(np.clip(p_tgt[0] + standoff * math.cos(el) * horiz[0], b_x[0] + 0.02, b_x[1] - 0.02)),
+                float(np.clip(p_tgt[1] + standoff * math.cos(el) * horiz[1], b_y[0] + 0.02, b_y[1] - 0.02)),
+                float(np.clip(p_tgt[2] + standoff * math.sin(el), tz + 0.16, min(b_z[1], tz + 0.42))),
+            ],
+            dtype=np.float64,
+        )
+
+        # Build R_view so wrist_cam optical axis (0.28*x_ee + 0.96*z_ee) aims directly at p_tgt
+        dir_to_tgt = p_tgt - p_view
+        dn = float(np.linalg.norm(dir_to_tgt))
+        dir_to_tgt = dir_to_tgt / dn if dn > 1e-6 else np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+        up_ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        x_base = up_ref - float(np.dot(up_ref, dir_to_tgt)) * dir_to_tgt
+        xn = float(np.linalg.norm(x_base))
+        if xn < 0.15:
+            x_base = np.array([-horiz[0], -horiz[1], 0.0], dtype=np.float64)
+            x_base -= float(np.dot(x_base, dir_to_tgt)) * dir_to_tgt
+            xn = float(np.linalg.norm(x_base))
+        x_base /= max(xn, 1e-9)
+        y_base = np.cross(dir_to_tgt, x_base)
+        y_base /= max(float(np.linalg.norm(y_base)), 1e-9)
+        x_base = np.cross(y_base, dir_to_tgt)
+        R_base = np.column_stack([x_base, y_base, dir_to_tgt])
+        # Compensate for wrist_cam's built-in 16.26° pitch toward +x_ee (0.28*x_ee + 0.96*z_ee)
+        theta_cam = math.atan2(0.28, 0.96)
+        R_view = R_base @ rot_axis_angle(np.array([0.0, 1.0, 0.0], dtype=np.float64), -theta_cam)
+
+        holding = self._held_grip_half_m < 0.036 and self._estimated_payload_n > 0.15
+        f_comp = np.array([0.0, 0.0, self._estimated_payload_n], dtype=np.float64) if holding else None
+        ev, st, est, pf, n_st = self._harmonic_transit(
+            p_view,
+            R_view,
+            obstacles=obstacles,
+            esdf=esdf,
+            grip_half_m=self._held_grip_half_m,
+            max_speed=0.22,
+            pos_tol_m=0.022,
+            max_steps=2200,
+            f_comp=f_comp,
+            unexpected_contact_n=16.0,
+            check_slip=holding,
+            baseline_payload_n=self._estimated_payload_n,
+            baseline_jaw_w=float(st.finger_width_m),
+        )
+        if ev != PhysicalEvent.SUCCESS:
+            return PhysicalExecutionResult(
+                primitive="inspect_viewpoint",
+                event=ev,
+                success=False,
+                message=f"Active viewpoint transit interrupted by {ev.value} (peak {pf:.1f} N).",
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(p_view - start_pos)),
+                peak_force_n=pf,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=self._estimated_payload_n,
+                refined_axis=dir_to_tgt.copy(),
+                jaw_width_m=st.finger_width_m,
+                steps_taken=n_st,
+            )
+
+        # Brief damped settle so eye-in-hand RGB-D snapshot has zero motion blur
+        st, est = self._compliant_hold(steps=self._steps(45), grip_half_m=self._held_grip_half_m, f_comp=f_comp)
+        return PhysicalExecutionResult(
+            primitive="inspect_viewpoint",
+            event=PhysicalEvent.SUCCESS,
+            success=True,
+            message=(
+                f"Positioned eye-in-hand camera at {[round(float(v), 3) for v in st.ee_pos]} "
+                f"inspecting {[round(float(v), 3) for v in p_tgt]}."
+            ),
+            start_pos=start_pos,
+            end_pos=st.ee_pos.copy(),
+            distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+            target_distance_m=float(np.linalg.norm(p_view - start_pos)),
+            peak_force_n=pf,
+            final_force_vec=est.ee_force_sustained.copy(),
+            estimated_payload_n=self._estimated_payload_n,
+            refined_axis=dir_to_tgt.copy(),
+            jaw_width_m=st.finger_width_m,
+            steps_taken=n_st + self._steps(45),
+            telemetry={
+                "look_at_xyz": [round(float(v), 3) for v in p_tgt],
+                "viewpoint_xyz": [round(float(v), 3) for v in st.ee_pos],
             },
         )
 
