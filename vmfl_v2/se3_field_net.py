@@ -60,18 +60,17 @@ def rot_axis_angle(axis: np.ndarray, angle_rad: float) -> np.ndarray:
 def so3_log_error(R_des: np.ndarray, R_cur: np.ndarray) -> np.ndarray:
     """Exact world-frame SO(3) orientation error vector e_R in R^3 driving R_cur -> R_des."""
     R_err = R_des @ R_cur.T
-    tr = float(np.clip(0.5 * (np.trace(R_err) - 1.0), -1.0, 1.0))
+    tr = 0.5 * (float(R_err[0, 0]) + float(R_err[1, 1]) + float(R_err[2, 2]) - 1.0)
+    if tr > 1.0:
+        tr = 1.0
+    elif tr < -1.0:
+        tr = -1.0
     theta = math.acos(tr)
-    if theta < 1e-6:
-        return 0.5 * np.array(
-            [R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]],
-            dtype=np.float64,
-        )
-    s = theta / (2.0 * math.sin(theta))
-    return s * np.array(
-        [R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]],
-        dtype=np.float64,
-    )
+    vx = float(R_err[2, 1]) - float(R_err[1, 2])
+    vy = float(R_err[0, 2]) - float(R_err[2, 0])
+    vz = float(R_err[1, 0]) - float(R_err[0, 1])
+    s = 0.5 if theta < 1e-6 else (theta / (2.0 * math.sin(theta)))
+    return np.array([s * vx, s * vy, s * vz], dtype=np.float64)
 
 
 def box3d_sdf_and_normal(
@@ -396,21 +395,32 @@ class SE3WeakFormObserver:
         dphi = math.pi * np.sin(2.0 * math.pi * s) / ((self.win - 1) * self.dt)
         self._w_phi = phi / float(_trapz(phi, dx=self.dt))
         self._w_dphi = dphi / float(_trapz(phi, dx=self.dt))
+        trap_w = np.full(self.win, self.dt, dtype=np.float64)
+        trap_w[0] *= 0.5
+        trap_w[-1] *= 0.5
+        self._w_phi_t = self._w_phi * trap_w
+        self._w_dphi_t = self._w_dphi * trap_w
 
         si = np.linspace(0.0, 1.0, self.iwin)
         phi_i = np.sin(math.pi * si) ** 2
         dphi_i = math.pi * np.sin(2.0 * math.pi * si) / ((self.iwin - 1) * self.dt)
         self._iw_phi = phi_i / float(_trapz(phi_i, dx=self.dt))
         self._iw_dphi = dphi_i / float(_trapz(phi_i, dx=self.dt))
+        trap_iw = np.full(self.iwin, self.dt, dtype=np.float64)
+        trap_iw[0] *= 0.5
+        trap_iw[-1] *= 0.5
+        self._iw_phi_t = self._iw_phi * trap_iw
+        self._iw_dphi_t = self._iw_dphi * trap_iw
 
-        self._p_hist: deque[np.ndarray] = deque(maxlen=self.win)
-        self._rhs_hist: deque[np.ndarray] = deque(maxlen=self.win)
+        self._p_buf = np.zeros((self.win, 7), dtype=np.float64)
+        self._r_buf = np.zeros((self.win, 7), dtype=np.float64)
+        self._count = 0
+        self._I3_reg = 1e-4 * np.eye(3, dtype=np.float64)
         self._q_prev: np.ndarray | None = None
         self._qd_filt = np.zeros(7, dtype=np.float64)
 
     def reset(self, q_init: np.ndarray) -> None:
-        self._p_hist.clear()
-        self._rhs_hist.clear()
+        self._count = 0
         self._q_prev = np.asarray(q_init, dtype=np.float64).copy()
         self._qd_filt = np.zeros(7, dtype=np.float64)
 
@@ -419,6 +429,8 @@ class SE3WeakFormObserver:
         q_meas: np.ndarray,
         tau_applied: np.ndarray,
         compute_arm_dynamics: Callable,
+        *,
+        nominal_dyn: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> MIHCForceEstimate:
         q_m = np.asarray(q_meas, dtype=np.float64)
         if self._q_prev is None:
@@ -427,40 +439,40 @@ class SE3WeakFormObserver:
         self._q_prev = q_m.copy()
         self._qd_filt = 0.80 * self._qd_filt + 0.20 * qd_raw
 
-        _, _, Jp, _, M, h_bias = compute_arm_dynamics(q_m, self._qd_filt)
+        if nominal_dyn is not None:
+            Jp, M, h_bias = nominal_dyn
+        else:
+            _, _, Jp, _, M, h_bias = compute_arm_dynamics(q_m, self._qd_filt)
         p = M @ self._qd_filt
         # Generalized momentum dynamics: dp/dt = tau_applied - h_bias + tau_ext
         # Weak form: int phi * tau_ext dt = -int dphi * p dt - int phi * (tau_applied - h_bias) dt
         rhs = np.asarray(tau_applied, dtype=np.float64) - h_bias
-        self._p_hist.append(p)
-        self._rhs_hist.append(rhs)
 
-        if len(self._p_hist) < self.win:
-            z3 = np.zeros(3, dtype=np.float64)
-            return MIHCForceEstimate(np.zeros(7), z3, z3, self._qd_filt.copy(), False)
+        if self._count < self.win:
+            self._p_buf[self._count] = p
+            self._r_buf[self._count] = rhs
+            self._count += 1
+            if self._count < self.win:
+                z3 = np.zeros(3, dtype=np.float64)
+                return MIHCForceEstimate(np.zeros(7), z3, z3, self._qd_filt.copy(), False)
+        else:
+            self._p_buf[:-1] = self._p_buf[1:]
+            self._p_buf[-1] = p
+            self._r_buf[:-1] = self._r_buf[1:]
+            self._r_buf[-1] = rhs
 
-        P = np.stack(self._p_hist, axis=0)      # (win, 7)
-        R = np.stack(self._rhs_hist, axis=0)    # (win, 7)
-
-        # Trapezoidal weak-form integration (zero numerical acceleration!)
-        tau_ext = -(
-            _trapz(self._w_dphi[:, None] * P, dx=self.dt, axis=0)
-            + _trapz(self._w_phi[:, None] * R, dx=self.dt, axis=0)
-        )
-        # Fast impact/slip window (difference between recent fast window and sustained baseline)
-        P_fast = P[-self.iwin :]
-        R_fast = R[-self.iwin :]
+        # Exact trapezoidal weak-form integration via pre-weighted dot products
+        tau_ext = -(self._w_dphi_t @ self._p_buf + self._w_phi_t @ self._r_buf)
         tau_fast = -(
-            _trapz(self._iw_dphi[:, None] * P_fast, dx=self.dt, axis=0)
-            + _trapz(self._iw_phi[:, None] * R_fast, dx=self.dt, axis=0)
+            self._iw_dphi_t @ self._p_buf[-self.iwin :]
+            + self._iw_phi_t @ self._r_buf[-self.iwin :]
         )
 
         # Dynamically weighted pseudoinverse Jp^{+T} maps tau_ext -> 3D external EE force
-        JJt = Jp @ Jp.T + 1e-4 * np.eye(3)
-        J_pinv_T = np.linalg.solve(JJt, Jp)  # (3, 7)
-        f_sust = J_pinv_T @ tau_ext
-        f_imp = J_pinv_T @ (tau_fast - tau_ext)
-        return MIHCForceEstimate(tau_ext, f_sust, f_imp, self._qd_filt.copy(), True)
+        JJt = Jp @ Jp.T + self._I3_reg
+        rhs_f = Jp @ np.column_stack((tau_ext, tau_fast - tau_ext))
+        f_both = np.linalg.solve(JJt, rhs_f)
+        return MIHCForceEstimate(tau_ext, f_both[:, 0], f_both[:, 1], self._qd_filt.copy(), True)
 
 
 # ---------------------------------------------------------------------------
@@ -702,6 +714,14 @@ class SE3RiemannianController:
         self.kd_ori = float(kd_ori)
         self.k_null_pos = float(k_null_pos)
         self.k_null_vel = float(k_null_vel)
+        self._eye7 = np.eye(7, dtype=np.float64)
+        self._I7_reg = 1e-4 * self._eye7
+        self._I6_reg = 1.5e-3 * np.eye(6, dtype=np.float64)
+        self._lim_gain = 18.0 * np.minimum(1.0, self.torque_limit / 35.0)
+        self._lim_cap = 0.70 * self.torque_limit
+        self._null_q_cache: np.ndarray | None = None
+        self._null_N_cache: np.ndarray | None = None
+        self._null_sing_cache: float = 1.0
 
     def compute_torque(
         self,
@@ -733,42 +753,52 @@ class SE3RiemannianController:
 
         kp_r = self.kp_ori if kp_ori_override is None else float(kp_ori_override)
         e_R = so3_log_error(R_des, ee_rot)
-        w_ref = np.zeros(3, dtype=np.float64) if omega_ff is None else np.asarray(omega_ff, dtype=np.float64)
-        m_ori = kp_r * e_R + self.kd_ori * (w_ref - w_cur)
+        if omega_ff is None:
+            m_ori = kp_r * e_R - self.kd_ori * w_cur
+        else:
+            m_ori = kp_r * e_R + self.kd_ori * (np.asarray(omega_ff, dtype=np.float64) - w_cur)
 
         tau_task = Jp.T @ f_task + Jr.T @ m_ori
 
-        # Dynamically consistent 6-DoF nullspace projection + soft joint-limit barrier
-        J = np.vstack([Jp, Jr])  # (6, 7)
-        M_inv = np.linalg.inv(M + 1e-4 * np.eye(7))
-        Lam_inv = J @ M_inv @ J.T + 1.5e-3 * np.eye(6)
-        J_bar = M_inv @ J.T @ np.linalg.inv(Lam_inv)
-        N = np.eye(7) - J.T @ J_bar.T
+        # Dynamically consistent 6-DoF nullspace projector + singularity scale (varies slowly with q)
+        if (
+            self._null_q_cache is None
+            or self._null_N_cache is None
+            or float(np.max(np.abs(q - self._null_q_cache))) > 0.003
+        ):
+            J = np.vstack((Jp, Jr))  # (6, 7)
+            M_inv_JT = np.linalg.solve(M + self._I7_reg, J.T)  # (7, 6)
+            Lam_inv = J @ M_inv_JT + self._I6_reg
+            J_bar = np.linalg.solve(Lam_inv, M_inv_JT.T).T  # (7, 6)
+            self._null_N_cache = self._eye7 - J.T @ J_bar.T
+            s_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+            sc = (s_min - 0.025) / 0.065
+            self._null_sing_cache = 0.25 if sc < 0.25 else (1.0 if sc > 1.0 else sc)
+            self._null_q_cache = q.copy()
+        N = self._null_N_cache
+        sing_scale = self._null_sing_cache
 
-        # Torque-budget-aware joint-limit barrier (prevents wrist limits from blasting shoulder joints)
-        tau_lim = np.zeros(7, dtype=np.float64)
+        # Vectorized torque-budget-aware joint-limit barrier
         margin = 0.22
-        for i in range(7):
-            gain_i = 18.0 * min(1.0, float(self.torque_limit[i]) / 35.0)
-            cap_i = 0.70 * float(self.torque_limit[i])
-            d_lo = q[i] - self.q_min[i]
-            d_hi = self.q_max[i] - q[i]
-            if d_lo < margin:
-                tau_lim[i] += min(cap_i, gain_i * (margin - d_lo) / max(d_lo, 0.04))
-            if d_hi < margin:
-                tau_lim[i] -= min(cap_i, gain_i * (margin - d_hi) / max(d_hi, 0.04))
+        d_lo = q - self.q_min
+        d_hi = self.q_max - q
+        tau_lim = np.where(
+            d_lo < margin,
+            np.minimum(self._lim_cap, self._lim_gain * (margin - d_lo) / np.maximum(d_lo, 0.04)),
+            0.0,
+        ) - np.where(
+            d_hi < margin,
+            np.minimum(self._lim_cap, self._lim_gain * (margin - d_hi) / np.maximum(d_hi, 0.04)),
+            0.0,
+        )
 
-        # Attenuate nullspace position/limit push near kinematic singularities and damp fast self-motion
-        s_min = float(np.linalg.svd(J, compute_uv=False)[-1])
-        sing_scale = float(np.clip((s_min - 0.025) / 0.065, 0.25, 1.0))
-        qd_norm = float(np.linalg.norm(qdot))
-        kd_null = self.k_null_vel + 3.0 * max(0.0, qd_norm - 1.6)
+        qd_norm = math.sqrt(float(np.dot(qdot, qdot)))
+        kd_null = self.k_null_vel + (3.0 * (qd_norm - 1.6) if qd_norm > 1.6 else 0.0)
         tau_null_raw = sing_scale * (self.k_null_pos * (self.q_home - q) + tau_lim) - kd_null * qdot
         if tau_null_extra is not None:
             tau_null_raw = tau_null_raw + sing_scale * np.asarray(tau_null_extra, dtype=np.float64)
-        tau_null = N @ tau_null_raw
-        tau = h_bias + tau_task + tau_null
-        return np.clip(tau, -self.torque_limit, self.torque_limit)
+        tau = h_bias + tau_task + N @ tau_null_raw
+        return np.minimum(np.maximum(tau, -self.torque_limit), self.torque_limit)
 
 
 # ---------------------------------------------------------------------------

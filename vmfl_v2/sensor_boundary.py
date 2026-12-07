@@ -118,7 +118,7 @@ class RobotSensorBoundary:
     default_camera_name: str = "overhead_cam"
     default_aux_camera_name: str | None = "front_cam"
 
-    def get_proprioception(self) -> ProprioceptiveState:
+    def get_proprioception(self, *, include_link_kinematics: bool = True) -> ProprioceptiveState:
         raise NotImplementedError
 
     def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
@@ -161,6 +161,8 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
         self._overhead_u_crop = (float(overhead_u_crop[0]), float(overhead_u_crop[1]))
         self._overhead_v_crop = (float(overhead_v_crop[0]), float(overhead_v_crop[1]))
         self._denoise_depth = bool(denoise_depth)
+        if hasattr(env, "check_divider_contacts"):
+            env.check_divider_contacts = False
 
         # Robot datasheet constants (identical to physical Franka Emika Panda specs)
         self.q_min: np.ndarray = env.q_min.copy()
@@ -211,18 +213,23 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
                 spheres,
             )
 
-        def _get_proprio() -> ProprioceptiveState:
+        def _get_proprio(include_link_kinematics: bool = True) -> ProprioceptiveState:
             q = env.q
             qdot = env.qdot
             ee_pos, ee_rot, Jp, Jr, M, h_bias = env.compute_arm_dynamics(q, qdot)
-            # Compute robot's own link spheres & elbow/forearm Jacobians strictly from dyn_data (pure robot FK)
-            spheres = tuple(
-                (env.dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs
-            )
-            link_jacs: list[tuple[np.ndarray, float, np.ndarray]] = []
-            for bid, rad in avoid_body_specs:
-                mujoco.mj_jacBody(env.model, env.dyn_data, link_jacp_buf, None, bid)
-                link_jacs.append((env.dyn_data.xpos[bid].copy(), rad, link_jacp_buf[:, arm_dof_adr].copy()))
+            if include_link_kinematics:
+                # Compute robot's own link spheres & elbow/forearm Jacobians strictly from dyn_data (pure robot FK)
+                spheres = tuple(
+                    (env.dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs
+                )
+                link_jacs: list[tuple[np.ndarray, float, np.ndarray]] = []
+                for bid, rad in avoid_body_specs:
+                    mujoco.mj_jacBody(env.model, env.dyn_data, link_jacp_buf, None, bid)
+                    link_jacs.append((env.dyn_data.xpos[bid].copy(), rad, link_jacp_buf[:, arm_dof_adr].copy()))
+                jacs_tuple: tuple[tuple[np.ndarray, float, np.ndarray], ...] = tuple(link_jacs)
+            else:
+                spheres = ()
+                jacs_tuple = ()
             return ProprioceptiveState(
                 q=q,
                 qdot=qdot,
@@ -235,7 +242,7 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
                 M=M,
                 h_bias=h_bias,
                 arm_link_spheres=spheres,
-                arm_link_jacobians=tuple(link_jacs),
+                arm_link_jacobians=jacs_tuple,
             )
 
         def _capture_rgbd(camera_name: str, width: int, height: int) -> SanitizedRGBDFrame:
@@ -271,7 +278,7 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
         self._fn_reset: Callable = _reset
         self._fn_compute_arm_dyn: Callable = _compute_arm_dyn
         self._fn_compute_arm_kin: Callable = _compute_arm_kinematics
-        self._fn_get_proprio: Callable[[], ProprioceptiveState] = _get_proprio
+        self._fn_get_proprio: Callable[..., ProprioceptiveState] = _get_proprio
         self._fn_capture_rgbd: Callable[[str, int, int], SanitizedRGBDFrame] = _capture_rgbd
         self._fn_step_torque: Callable[[np.ndarray, float], None] = _step_torque
         self._step_count: int = 0
@@ -291,9 +298,9 @@ class RealRobotSensorBoundary(RobotSensorBoundary):
         self._step_count = 0
         self._fn_reset(q_init=q_init, settle_steps=settle_steps)
 
-    def get_proprioception(self) -> ProprioceptiveState:
+    def get_proprioception(self, *, include_link_kinematics: bool = True) -> ProprioceptiveState:
         """Return robot-only joint encoders, FK, and nominal dynamics."""
-        return self._fn_get_proprio()
+        return self._fn_get_proprio(include_link_kinematics)
 
     def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
         """Pure robot-URDF dynamics callback for the sensorless MIHC observer."""

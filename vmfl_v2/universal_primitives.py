@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import inspect
 import math
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -261,6 +262,10 @@ class UniversalSE3Primitives:
         self._held_obj_points_world: np.ndarray | None = None
         self._observer_initialized: bool = False
         self._prev_qdot: np.ndarray = np.zeros(7, dtype=np.float64)
+        self._fast_proprio: bool = "include_link_kinematics" in inspect.signature(
+            boundary.get_proprioception
+        ).parameters
+        self._sysid_step_ctr: int = 0
         self.reset_internal_state()
 
     def held_payload_radius_m(self) -> float:
@@ -300,25 +305,36 @@ class UniversalSE3Primitives:
         *,
         in_free_air: bool = False,
         qdot_pre: np.ndarray | None = None,
+        include_link_kinematics: bool = False,
     ) -> tuple[ProprioceptiveState, MIHCForceEstimate]:
         """Single 1 kHz control + sensorless MIHC observer update."""
         tau_cmd = np.asarray(tau_arm, dtype=np.float64)
-        if self.sysid is not None:
+        if self.sysid is not None and self.sysid.n_updates >= 40:
             qd_pre = self._prev_qdot if qdot_pre is None else qdot_pre
             raw_ff = self.sysid.friction_feedforward_torque(qd_pre, scale=0.45)
             # Suppress dead-band sign chatter at rest while keeping low-speed stiction feedforward active
             moving = np.abs(qd_pre) > 0.008
             tau_cmd = tau_cmd + np.where(moving, raw_ff, 0.0)
-        tau_clipped = np.clip(tau_cmd, -self.boundary.torque_limit, self.boundary.torque_limit)
+        tau_clipped = np.minimum(np.maximum(tau_cmd, -self.boundary.torque_limit), self.boundary.torque_limit)
         self.boundary.step_torque(tau_clipped, float(gripper_half_m))
-        st = self.boundary.get_proprioception()
-        est = self.observer.update(st.q, tau_clipped, self.boundary.compute_nominal_arm_dynamics)
+        if self._fast_proprio:
+            st = self.boundary.get_proprioception(include_link_kinematics=include_link_kinematics)
+        else:
+            st = self.boundary.get_proprioception()
+        est = self.observer.update(
+            st.q,
+            tau_clipped,
+            self.boundary.compute_nominal_arm_dynamics,
+            nominal_dyn=(st.Jp, st.M, st.h_bias),
+        )
         if est.ready:
             self._observer_initialized = True
             if self.sysid is not None and in_free_air:
-                qddot_inf = float(np.max(np.abs(st.qdot - self._prev_qdot))) / max(self.dt, 1e-6)
-                if qddot_inf < 2.2 and float(np.max(np.abs(est.tau_ext_sustained))) > 0.15:
-                    self.sysid.update_free_air(st.qdot, est.tau_ext_sustained)
+                self._sysid_step_ctr += 1
+                if (self._sysid_step_ctr & 3) == 0:
+                    qddot_inf = float(np.max(np.abs(st.qdot - self._prev_qdot))) / max(self.dt, 1e-6)
+                    if qddot_inf < 2.2 and float(np.max(np.abs(est.tau_ext_sustained))) > 0.15:
+                        self.sysid.update_free_air(st.qdot, est.tau_ext_sustained)
         self._prev_qdot = st.qdot.copy()
         return st, est
 
@@ -448,7 +464,12 @@ class UniversalSE3Primitives:
                 tau = st.h_bias + st.M @ (kq * (q_ref - st.q) + kd * (qd_ref - st.qdot))
                 if f_comp is not None:
                     tau = tau + st.Jp.T @ f_comp
-                st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip), qdot_pre=st.qdot)
+                st, est = self._step_physics(
+                    tau,
+                    active_grip,
+                    in_free_air=(not check_slip),
+                    qdot_pre=st.qdot,
+                )
                 total_steps += 1
 
                 if est.ready and total_steps >= 60:
@@ -539,7 +560,7 @@ class UniversalSE3Primitives:
         baseline_jaw_w: float = 0.0,
         kp_ori: float = 52.0,
         goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
-        track_interval_steps: int = 120,
+        track_interval_steps: int = 200,
         allow_whole_arm_escape: bool = True,
         adapt_vertical_load: bool = False,
     ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
@@ -741,7 +762,13 @@ class UniversalSE3Primitives:
                 kp_ori_override=kp_ori,
                 tau_null_extra=tau_whole_arm,
             )
-            st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip), qdot_pre=st.qdot)
+            st, est = self._step_physics(
+                tau,
+                active_grip,
+                in_free_air=(not check_slip),
+                qdot_pre=st.qdot,
+                include_link_kinematics=(bool(obstacles or esdf is not None) and ((step + 1) & 3) == 0),
+            )
 
             if est.ready and step >= 60:
                 f_ref_base = np.array([0.0, 0.0, -f_load_z], dtype=np.float64) if adapt_vertical_load else f_base
@@ -1021,7 +1048,7 @@ class UniversalSE3Primitives:
         touchdown_triggered = False
         desc_err_int = np.zeros(3, dtype=np.float64)
         for step in range(self._steps(1800)):
-            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(60)) == 0):
+            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(100)) == 0):
                 if float(st.ee_pos[2] - live_grasp_pos[2]) > 0.045:
                     upd = goal_update_fn(st)
                     if upd is not None:
@@ -1697,7 +1724,7 @@ class UniversalSE3Primitives:
         touchdown_detected = False
         touchdown_n = 0.0
         for step in range(2000):
-            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(65)) == 0):
+            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(100)) == 0):
                 if float(st.ee_pos[2] - desc_goal[2]) > 0.045:
                     upd_desc = goal_update_fn(st)
                     if upd_desc is not None:
