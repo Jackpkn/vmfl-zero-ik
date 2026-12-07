@@ -644,5 +644,111 @@ def test_clutter_handled_mug_outside_grasp_and_clean_180_inversion() -> None:
     assert max_neighbor_disp < 0.020, f"Neighbor moved by {max_neighbor_disp*100:.2f} cm during inversion"
 
 
+def test_clutter_mug_inplace_inversion_and_hinge_guard_recovery() -> None:
+    """Verify flip-alias hoisting, constrained_hinge free-object guard, and clean in-place 180-deg inversion."""
+    import math
+
+    from vmfl_v2.interactive_session import SceneSpecOptions, build_interactive_env
+    from vmfl_v2.vlm.prompt import parse_vlm_json_decision
+
+    # 1. Alias normalization: flip / upside_down hoist into params["invert"] = True
+    dec_flip = parse_vlm_json_decision(
+        '{"reasoning": "flip cup", "primitive": "guarded_transport_and_place", "use_free_slot": true, "flip": true}'
+    )
+    assert dec_flip.params.get("invert") is True
+    assert dec_flip.params.get("use_free_slot") is True
+
+    # 2. Live 10-object clutter: grasp mug1_mug -> mistakenly try constrained_hinge 180-deg horizontal flip
+    #    (must be cleanly blocked with 0 collision!) -> recover with in-place guarded_transport_and_place(invert=True)
+    env = build_interactive_env(SceneSpecOptions(scene="clutter", seed=42, timestep=0.002))
+    mug_name = "mug1_mug"
+    mug_bid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, mug_name)
+    mug_init_xy = env.data.xpos[mug_bid][:2].copy()
+    other_bodies = [
+        mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, int(env.model.jnt_bodyid[j]))
+        for j in range(env.model.njnt)
+        if env.model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE
+        and mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, int(env.model.jnt_bodyid[j])) != mug_name
+    ]
+    init_other_pos = {
+        b: env.data.xpos[mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, b)].copy()
+        for b in other_bodies
+    }
+
+    class _HingeGuardThenInPlaceInvertBackend(VLMReasonerBackend):
+        def __init__(self) -> None:
+            self.mug_box: tuple[float, float, float, float] | None = None
+
+        @property
+        def name(self) -> str:
+            return "hinge_guard_inplace_invert_test"
+
+        def decide_next_action(self, **kw: Any) -> VLMPlanDecision:
+            t = int(kw["step_index"])
+            if t == 0:
+                soms = kw.get("som_detections", [])
+                best = min(
+                    soms,
+                    key=lambda d: float(np.linalg.norm(np.asarray(d["center_xyz_m"][:2]) - mug_init_xy)),
+                )
+                self.mug_box = tuple(float(v) for v in best["box_yxyx"])
+                return VLMPlanDecision(
+                    reasoning="Grasp mug outside body.",
+                    primitive="approach_and_grasp",
+                    target_id=int(best["id"]),
+                    affordance_type="body_pinch",
+                    params={"max_grip_force": 45.0},
+                )
+            if t == 1:
+                return VLMPlanDecision(
+                    reasoning="Mistakenly attempt constrained_hinge 180-deg flip at table height.",
+                    primitive="constrained_hinge",
+                    direction="+y",
+                    params={"hinge_axis": [0, 1, 0], "sweep_angle_rad": 3.14159, "radius_hint_m": 0.0},
+                )
+            if t == 2:
+                last_t = kw.get("last_telemetry") or {}
+                assert last_t.get("event") == "EVENT_INVALID_ACTION"
+                assert kw["proprio_summary"]["holding_object_likely"] is True
+                return VLMPlanDecision(
+                    reasoning="Recover using guarded_transport_and_place(invert=True) right back in-place.",
+                    primitive="guarded_transport_and_place",
+                    box_yxyx=self.mug_box,
+                    affordance_type="flat_surface",
+                    params={"invert": True, "touchdown_force": 2.0, "release_on_place": True},
+                )
+            return VLMPlanDecision(reasoning="Mug inverted cleanly in-place.", primitive="DONE")
+
+    boundary = RealRobotSensorBoundary(env)
+    agent = ClosedLoopPhysicalReasoner(
+        boundary,
+        _HingeGuardThenInPlaceInvertBackend(),
+        img_width=280,
+        img_height=210,
+        enable_auto_extrinsic_cal=False,
+    )
+    trace = agent.run_task("Invert the orange mug in place without colliding with neighbors.", max_turns=5)
+    assert trace.status == "DONE"
+    assert trace.turns[1].execution is not None
+    assert trace.turns[1].execution.event == PhysicalEvent.EVENT_INVALID_ACTION
+    assert trace.turns[2].execution is not None and trace.turns[2].execution.success
+    assert trace.turns[2].execution.jaw_width_m >= 0.076
+
+    q_hold = env.data.qpos[:7].copy()
+    for _ in range(200):
+        tau = env.data.qfrc_bias[:7] + 60.0 * (q_hold - env.data.qpos[:7]) - 14.0 * env.data.qvel[:7]
+        env.step(tau, 0.04)
+
+    mug_rot = env.data.xmat[mug_bid].reshape(3, 3)
+    tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(mug_rot[2, 2])))))
+    assert tilt_deg >= 170.0, f"In-place mug did not settle inverted (tilt={tilt_deg:.1f} deg)"
+    max_neighbor_disp = max(
+        float(np.linalg.norm(env.data.xpos[mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, b)] - init_other_pos[b]))
+        for b in other_bodies
+    )
+    assert max_neighbor_disp < 0.015, f"Neighbor moved by {max_neighbor_disp*100:.2f} cm"
+
+
+
 
 

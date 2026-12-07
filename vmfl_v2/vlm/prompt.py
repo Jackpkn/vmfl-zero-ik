@@ -127,6 +127,15 @@ CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
 - VESSEL RELEASE HYGIENE: After "pivot_and_pour" succeeds, either emit "DONE" directly or set the
   held vessel gently down on a clear open table surface via "guarded_transport_and_place" — NEVER
   call "release_and_clear" while hovering directly above the receiving container (that drops it inside!).
+- INVERTING / FLIPPING OBJECTS UPSIDE DOWN: To invert or flip a cup, mug, glass, bowl, or block
+  upside down without colliding with neighbors:
+    (1) Grasp the outside body using "approach_and_grasp" with "affordance_type": "body_pinch" or
+        "top_grasp" (prefer outside body grasp over "rim_grasp" when inverting).
+    (2) Call "guarded_transport_and_place" with "params": {"invert": true, "use_free_slot": true}
+        (or provide a clear tabletop "box_yxyx" with "params": {"invert": true} to invert at a
+        specific clear spot).
+  NEVER use "constrained_hinge" to invert or flip a free tabletop object ("constrained_hinge" is
+  strictly for attached hinged doors, lids, and rotary knobs).
 - PLACEMENT OCCUPANCY & STABILITY HYGIENE: NEVER place a held object on top of or clipping another
   object/vessel unless the user explicitly asked to stack onto a wide flat support (set
   "params": {"allow_stacking": true} only then). For placing INSIDE a hollow bowl/tub/tray, draw a
@@ -257,6 +266,11 @@ def parse_vlm_json_decision(raw_text: str) -> VLMPlanDecision:
     for k in _TOP_LEVEL_PARAM_KEYS:
         if k in data and k not in params and data[k] is not None:
             params[k] = data[k]
+    if not params.get("invert") and (
+        bool(data.get("flip")) or bool(data.get("upside_down"))
+        or bool(params.get("flip")) or bool(params.get("upside_down"))
+    ):
+        params["invert"] = True
     return VLMPlanDecision(
         reasoning=str(data.get("reasoning", "")).strip(),
         primitive=primitive,

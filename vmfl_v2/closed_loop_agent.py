@@ -568,9 +568,14 @@ class ClosedLoopPhysicalReasoner:
             exec_result: PhysicalExecutionResult | None = None
 
             try:
-                # Resolve Set-of-Mark target_id -> 3D-grounded 2D box (keeps explicit box for sub-parts like handles)
-                resolved_box = decision.box_yxyx
-                if decision.target_id is not None:
+                # Resolve Set-of-Mark target_id -> 3D-grounded 2D box (keeps explicit box for sub-parts like handles).
+                # When guarded_transport_and_place sets use_free_slot=True, ignore any stale target_id / box_yxyx!
+                use_free_slot_req = (
+                    prim == "guarded_transport_and_place"
+                    and bool(decision.params.get("use_free_slot", False))
+                )
+                resolved_box = None if use_free_slot_req else decision.box_yxyx
+                if decision.target_id is not None and not use_free_slot_req:
                     if decision.affordance_type == "handle_pull" and resolved_box is None:
                         raise ValueError(
                             "handle_pull targets a protruding handle sub-part, not a whole-structure Set-of-Mark badge. "
@@ -682,10 +687,26 @@ class ClosedLoopPhysicalReasoner:
                         hinge_ax = np.array([0.0, 0.0, 1.0], dtype=np.float64)
                     if rad_hint > 0.025 and tan_hint is None:
                         raise ValueError("constrained_hinge arc mode requires initial `direction` tangent hint.")
+                    sweep_req = float(decision.params.get("sweep_angle_rad", 0.95))
+                    ax_n = float(np.linalg.norm(hinge_ax))
+                    ax_z = abs(float(hinge_ax[2])) / max(ax_n, 1e-9)
+                    if (
+                        rad_hint <= 0.025
+                        and ax_z < 0.45
+                        and abs(sweep_req) >= 2.2
+                        and holding_likely
+                        and self.primitives._last_grasp_affordance != "handle_pull"
+                    ):
+                        raise ValueError(
+                            "Do NOT use constrained_hinge to invert or flip a free tabletop object "
+                            "(twisting at table height collides with neighbors). The object is still safely held — "
+                            "call guarded_transport_and_place with params={'invert': true, 'use_free_slot': true} "
+                            "(or a clear target surface box_yxyx with 'invert': true) instead."
+                        )
                     exec_result = self.primitives.constrained_hinge(
                         hinge_axis_world=hinge_ax,
                         tangent_hint=tan_hint,
-                        sweep_angle_rad=float(decision.params.get("sweep_angle_rad", 0.95)),
+                        sweep_angle_rad=sweep_req,
                         radius_hint_m=rad_hint,
                         max_force=float(decision.params.get("max_force", 20.0)),
                         angular_speed=float(decision.params.get("angular_speed", 0.55)),
@@ -701,7 +722,7 @@ class ClosedLoopPhysicalReasoner:
                     use_free_slot = bool(decision.params.get("use_free_slot", False))
                     allow_stacking = bool(decision.params.get("allow_stacking", False))
                     held_rad_c = self.primitives.held_object_centered_radius_m()
-                    if use_free_slot and resolved_box is None:
+                    if use_free_slot:
                         slot_auto = self.find_free_placement_slot(
                             rgbd,
                             proprio,
@@ -829,17 +850,85 @@ class ClosedLoopPhysicalReasoner:
                             )
                             place_tracker_fn = place_tracker.update
 
-                        exec_result = self.primitives.guarded_transport_and_place(
-                            pose_6d,
-                            upright_lock=bool(decision.params.get("upright_lock", True)),
-                            touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
-                            obstacles=obstacles,
-                            esdf=scene_esdf,
-                            release_on_place=bool(decision.params.get("release_on_place", True)),
-                            goal_update_fn=place_tracker_fn,
-                            allow_stacking=allow_stacking,
-                            invert=bool(decision.params.get("invert", False)),
+                        invert_req = bool(
+                            decision.params.get("invert", False)
+                            or decision.params.get("flip", False)
+                            or decision.params.get("upside_down", False)
                         )
+                        # If the held vessel was picked via cavity rim_grasp (one finger inside!) and
+                        # invert=True is requested, set it gently upright at the target spot, re-perceive
+                        # with live overhead RGB-D, switch cleanly to outside body_pinch, and then invert!
+                        if (
+                            invert_req
+                            and self.primitives._last_grasp_affordance == "rim_grasp"
+                            and self.primitives.held_object_centered_radius_m() <= 0.060
+                        ):
+                            set_up = self.primitives.guarded_transport_and_place(
+                                pose_6d,
+                                upright_lock=True,
+                                touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
+                                obstacles=obstacles,
+                                esdf=scene_esdf,
+                                release_on_place=True,
+                                allow_stacking=allow_stacking,
+                                invert=False,
+                            )
+                            if set_up.success:
+                                self.primitives.release_and_clear_view()
+                                p_re = self.boundary.get_proprioception()
+                                rgbd_re = self.boundary.capture_rgbd(
+                                    camera_name=self.camera_name,
+                                    width=self.img_width,
+                                    height=self.img_height,
+                                )
+                                if corr is not None:
+                                    rgbd_re = corr.apply(rgbd_re)
+                                re_box = project_world_disk_to_box_yxyx(
+                                    rgbd_re,
+                                    pose_6d.position,
+                                    radius_m=0.095,
+                                )
+                                if re_box is not None:
+                                    re_pose = self.synthesizer.synthesize_pose_from_2d_box(
+                                        rgbd_re,
+                                        re_box,
+                                        affordance_type="body_pinch",
+                                        proprio=p_re,
+                                        table_plane=table_plane,
+                                    )
+                                    re_obs, re_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                                        rgbd_re,
+                                        p_re,
+                                        table_plane,
+                                        exclude_centers=[re_pose.position],
+                                        exclude_radius_m=0.025,
+                                        exclude_cluster_points=re_pose.object_points_world,
+                                    )
+                                    re_grasp = self.primitives.approach_and_grasp(
+                                        re_pose,
+                                        max_grip_force=45.0,
+                                        obstacles=re_obs,
+                                        esdf=re_esdf,
+                                    )
+                                    if re_grasp.success:
+                                        obstacles, scene_esdf = re_obs, re_esdf
+                                    else:
+                                        exec_result = re_grasp
+                            else:
+                                exec_result = set_up
+
+                        if exec_result is None:
+                            exec_result = self.primitives.guarded_transport_and_place(
+                                pose_6d,
+                                upright_lock=bool(decision.params.get("upright_lock", True)),
+                                touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
+                                obstacles=obstacles,
+                                esdf=scene_esdf,
+                                release_on_place=bool(decision.params.get("release_on_place", True)),
+                                goal_update_fn=place_tracker_fn,
+                                allow_stacking=allow_stacking,
+                                invert=invert_req,
+                            )
 
                 elif prim == "spiral_insert":
                     if resolved_box is None:
