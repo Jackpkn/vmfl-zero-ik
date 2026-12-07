@@ -132,16 +132,20 @@ class ClosedLoopPhysicalReasoner:
         *,
         held_payload_radius: float | None = None,
         extra_points_world: np.ndarray | None = None,
+        precomputed_fg_pts: np.ndarray | None = None,
         avoid_xy: tuple[float, float] | np.ndarray | None = None,
         avoid_radius_m: float = 0.0,
     ) -> FreePlacementSlot:
         """Query deterministic 2D distance-transform tabletop free placement pocket."""
-        fg_pts, _ = self.synthesizer.extract_foreground_points(
-            rgbd,
-            proprio,
-            table_plane,
-            extra_points_world=extra_points_world,
-        )
+        if precomputed_fg_pts is not None:
+            fg_pts = np.asarray(precomputed_fg_pts, dtype=np.float64).reshape(-1, 3)
+        else:
+            fg_pts, _ = self.synthesizer.extract_foreground_points(
+                rgbd,
+                proprio,
+                table_plane,
+                extra_points_world=extra_points_world,
+            )
         est_table_z = -float(table_plane.offset) / max(float(table_plane.normal[2]), 0.5)
         rad = (
             float(held_payload_radius)
@@ -199,6 +203,7 @@ class ClosedLoopPhysicalReasoner:
                 rgbd = corr.apply(rgbd)
 
             # Continuous per-turn Visual-Proprioceptive Residual Monitor (> 12 mm -> immediate re-cal!)
+            table_plane_pre: TablePlane | None = None
             if self.enable_auto_extrinsic_cal:
                 plane_chk = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
                 palm_res_m = measure_ee_visual_residual(rgbd, proprio, plane_chk)
@@ -226,6 +231,8 @@ class ClosedLoopPhysicalReasoner:
                         )
                     )
                     proprio = self.boundary.get_proprioception()
+                else:
+                    table_plane_pre = plane_chk
 
             aux_rgb: np.ndarray | None = None
             aux_fg_pts: np.ndarray | None = None
@@ -253,7 +260,8 @@ class ClosedLoopPhysicalReasoner:
                     aux_rgb = None
                     aux_fg_pts = None
 
-            table_plane_pre = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
+            if table_plane_pre is None:
+                table_plane_pre = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
             est_table_z_pre = -float(table_plane_pre.offset) / max(float(table_plane_pre.normal[2]), 0.5)
             self.primitives.set_table_z(est_table_z_pre)
             holding_likely = bool(0.004 < proprio.finger_width_m < 0.072)
@@ -277,7 +285,7 @@ class ClosedLoopPhysicalReasoner:
             pending_wrist_pts = None
 
             # Pure RGB-D Set-of-Mark (SoM) 3D object tagging + Persistent 3D Scene Memory update
-            # (strictly non-mutating on raw rgbd.rgb so MobileSAM/segmenter sees pristine pixels!)
+            # (skip redundant ESDF build here; reuse pre_fg_pts across free-slot & primitive planning!)
             pre_fg_pts, _ = self.synthesizer.extract_foreground_points(
                 rgbd,
                 proprio,
@@ -285,7 +293,7 @@ class ClosedLoopPhysicalReasoner:
                 extra_points_world=aux_fg_pts,
             )
             pre_obbs = (
-                extract_obb_obstacles_from_points(pre_fg_pts, pad_m=0.006)[0]
+                extract_obb_obstacles_from_points(pre_fg_pts, pad_m=0.006, build_esdf=False)[0]
                 if pre_fg_pts.shape[0] >= 8
                 else []
             )
@@ -314,7 +322,7 @@ class ClosedLoopPhysicalReasoner:
                     rgbd,
                     proprio,
                     table_plane_pre,
-                    extra_points_world=aux_fg_pts,
+                    precomputed_fg_pts=pre_fg_pts,
                 )
                 if slot_hint.is_valid:
                     proprio_summary["free_parking_slot_m"] = [round(float(x), 3) for x in slot_hint.world_xyz]
@@ -477,7 +485,7 @@ class ClosedLoopPhysicalReasoner:
                         exclude_centers=[pose_6d.position],
                         exclude_radius_m=0.020,
                         exclude_cluster_points=pose_6d.object_points_world,
-                        extra_points_world=aux_fg_pts,
+                        precomputed_fg_pts=pre_fg_pts,
                     )
                     # Live ~10 Hz RGB-D tracking for moving grasp targets (excluding offset-pinned handles/rims)
                     goal_update_fn = None
@@ -561,7 +569,7 @@ class ClosedLoopPhysicalReasoner:
                         exclude_centers=[pose_6d.position, proprio.ee_pos],
                         exclude_radius_m=0.025,
                         exclude_cluster_points=self.primitives._held_obj_points_world,
-                        extra_points_world=aux_fg_pts,
+                        precomputed_fg_pts=pre_fg_pts,
                     )
                     place_tracker_fn = None
                     if self.enable_live_tracking:
@@ -605,7 +613,7 @@ class ClosedLoopPhysicalReasoner:
                         exclude_centers=[pose_6d.position, proprio.ee_pos],
                         exclude_radius_m=0.030,
                         exclude_cluster_points=self.primitives._held_obj_points_world,
-                        extra_points_world=aux_fg_pts,
+                        precomputed_fg_pts=pre_fg_pts,
                     )
                     exec_result = self.primitives.spiral_insert(
                         pose_6d,
@@ -643,7 +651,7 @@ class ClosedLoopPhysicalReasoner:
                         exclude_centers=[proprio.ee_pos],
                         exclude_radius_m=0.025,
                         exclude_cluster_points=self.primitives._held_obj_points_world,
-                        extra_points_world=aux_fg_pts,
+                        precomputed_fg_pts=pre_fg_pts,
                     )
                     az_raw = decision.params.get("azimuth_deg")
                     exec_result = self.primitives.inspect_viewpoint(
@@ -719,7 +727,7 @@ class ClosedLoopPhysicalReasoner:
                             rgbd,
                             proprio,
                             table_plane,
-                            extra_points_world=aux_fg_pts,
+                            precomputed_fg_pts=pre_fg_pts,
                             avoid_xy=avoid_center,
                             avoid_radius_m=0.14,
                         )
@@ -743,7 +751,7 @@ class ClosedLoopPhysicalReasoner:
                                 exclude_centers=[slot_pose.position, proprio.ee_pos],
                                 exclude_radius_m=0.025,
                                 exclude_cluster_points=self.primitives._held_obj_points_world,
-                                extra_points_world=aux_fg_pts,
+                                precomputed_fg_pts=pre_fg_pts,
                             )
                         place_res = self.primitives.guarded_transport_and_place(
                             slot_pose,
@@ -795,7 +803,7 @@ class ClosedLoopPhysicalReasoner:
                         exclude_centers=[pose_6d.position, proprio.ee_pos],
                         exclude_radius_m=0.025,
                         exclude_cluster_points=self.primitives._held_obj_points_world,
-                        extra_points_world=aux_fg_pts,
+                        precomputed_fg_pts=pre_fg_pts,
                     )
                     # Target spout pouring point cleanly centered ~6.2 cm above receiving container rim
                     pour_pt = pose_6d.position.copy()
@@ -831,7 +839,7 @@ class ClosedLoopPhysicalReasoner:
                         exclude_centers=[pose_6d.position, proprio.ee_pos],
                         exclude_radius_m=0.025,
                         exclude_cluster_points=self.primitives._held_obj_points_world,
-                        extra_points_world=aux_fg_pts,
+                        precomputed_fg_pts=pre_fg_pts,
                     )
                     exec_result = tension_guarded_deformable_route(
                         self.primitives,

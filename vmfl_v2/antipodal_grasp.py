@@ -239,13 +239,27 @@ class AntipodalGeometricGraspSampler:
             return []
 
         pts = self._subsample_pts(pts_full, limit=220)
+        pts_corridor = self._subsample_pts(pts_full, limit=360)
         normals = estimate_point_normals(pts, view_origin=cam_pos, k_neighbors=10)
         clutter = (
             np.zeros((0, 3), dtype=np.float64)
             if clutter_pts is None
-            else np.asarray(clutter_pts, dtype=np.float64)
+            else self._subsample_pts(np.asarray(clutter_pts, dtype=np.float64), limit=260)
         )
-        env_pts = pts_full if clutter.size == 0 else np.vstack([clutter, pts_full])
+        env_pts = pts_corridor if clutter.size == 0 else np.vstack([clutter, pts_corridor])
+
+        def _pct_sorted(sorted_1d: np.ndarray, q: float) -> float:
+            n_s = sorted_1d.size
+            if n_s == 1:
+                return float(sorted_1d[0])
+            pos = (q / 100.0) * (n_s - 1)
+            lo_idx = int(pos)
+            hi_idx = min(lo_idx + 1, n_s - 1)
+            frac = pos - lo_idx
+            return float(sorted_1d[lo_idx] * (1.0 - frac) + sorted_1d[hi_idx] * frac)
+
+        def _pct(arr_1d: np.ndarray, q: float) -> float:
+            return _pct_sorted(np.sort(arr_1d), q)
 
         com = np.median(pts_full, axis=0)
         scale_obj = max(float(np.linalg.norm(np.ptp(pts_full, axis=0))), 0.05)
@@ -271,9 +285,9 @@ class AntipodalGeometricGraspSampler:
             v_long_3d = evecs[:, 2]
 
             # Local height-aware grasp elevation inside limb neighborhood
-            h_nbr = nbrs @ n_plane
-            h_hi = float(np.percentile(h_nbr, 92))
-            h_lo = float(np.percentile(h_nbr, 8))
+            h_nbr_sorted = np.sort(nbrs @ n_plane)
+            h_hi = _pct_sorted(h_nbr_sorted, 92.0)
+            h_lo = _pct_sorted(h_nbr_sorted, 8.0)
             h_span = h_hi - h_lo
             drop = min(0.020, 0.45 * max(h_span, 0.012))
             grasp_pos = nbr_center + (h_hi - drop - float(np.dot(nbr_center, n_plane))) * n_plane
@@ -329,7 +343,7 @@ class AntipodalGeometricGraspSampler:
                     ys_limb = ys_sorted[lo_i : hi_i + 1]
                     if ys_limb.size < 4:
                         continue
-                    span_y = float(np.percentile(ys_limb, 96) - np.percentile(ys_limb, 4))
+                    span_y = _pct_sorted(ys_limb, 96.0) - _pct_sorted(ys_limb, 4.0)
                     limb_y_center = 0.5 * (float(ys_limb[0]) + float(ys_limb[-1]))
                     cand_pos = grasp_pos + limb_y_center * R[:, 1]
                     if span_y > self.max_graspable_span_m:
@@ -337,7 +351,7 @@ class AntipodalGeometricGraspSampler:
 
                     open_w = float(np.clip(span_y + 0.024, 0.036, self.max_jaw_width_m))
                     corridor_cnt, _ = count_pinch_corridor_points(
-                        cand_pos, R, open_w, pts_full, spec=self.spec
+                        cand_pos, R, open_w, pts_corridor, spec=self.spec
                     )
                     if corridor_cnt < 4:
                         continue
@@ -354,8 +368,8 @@ class AntipodalGeometricGraspSampler:
                     side_neg = ys_slab < -0.002
                     antipodal = 0.0
                     if np.any(side_pos) and np.any(side_neg):
-                        left_align = float(np.percentile(-n_loc_pts[side_neg] @ jaw_y, 75))
-                        right_align = float(np.percentile(n_loc_pts[side_pos] @ jaw_y, 75))
+                        left_align = _pct(-n_loc_pts[side_neg] @ jaw_y, 75.0)
+                        right_align = _pct(n_loc_pts[side_pos] @ jaw_y, 75.0)
                         antipodal = 0.5 * (max(0.0, left_align) + max(0.0, right_align))
                     elif proj_n.size > 0:
                         antipodal = float(np.mean(proj_n))

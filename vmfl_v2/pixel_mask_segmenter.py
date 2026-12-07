@@ -68,7 +68,7 @@ class MobileSAMBoxSegmenter:
     def __init__(
         self,
         *,
-        intra_threads: int = 4,
+        intra_threads: int = 2,
         auto_download: bool = False,
         cache_embeddings: int = 4,
     ) -> None:
@@ -102,6 +102,7 @@ class MobileSAMBoxSegmenter:
 
             so = ort.SessionOptions()
             so.intra_op_num_threads = self._intra_threads
+            so.inter_op_num_threads = 1
             self._enc_sess = ort.InferenceSession(enc_p, sess_options=so, providers=["CPUExecutionProvider"])
             self._dec_sess = ort.InferenceSession(dec_p, sess_options=so, providers=["CPUExecutionProvider"])
             return True
@@ -203,13 +204,107 @@ class ExternalMaskSegmenter:
         min_mask_pixels: int = 8,
         fallback_segmenter: BoxMaskSegmenter | None = None,
         auto_download: bool = False,
+        always_run_sam: bool = False,
     ) -> None:
         self._segment_fn = segment_fn
         self._intersect_fg = bool(intersect_fg)
         self._min_mask_pixels = int(min_mask_pixels)
+        self._always_run_sam = bool(always_run_sam)
         self._mobilesam = None if segment_fn is not None else MobileSAMBoxSegmenter(auto_download=auto_download)
         self._fallback = fallback_segmenter or RGBDGeodesicSegmenter(min_mask_pixels=min_mask_pixels)
         self.last_backend_used: str = "init"
+
+    @staticmethod
+    def _top_two_cc_sizes(mask: np.ndarray) -> tuple[int, int]:
+        """Return sizes of the two largest 4-connected foreground components in a crop mask."""
+        h, w = mask.shape
+        # Downsample very large crops by 2x for sub-millisecond BFS while preserving components
+        if h * w > 2400:
+            mask = mask[::2, ::2]
+            h, w = mask.shape
+        vis = np.zeros((h, w), dtype=bool)
+        rs, cs = np.where(mask)
+        best1 = 0
+        best2 = 0
+        for r0, c0 in zip(rs.tolist(), cs.tolist()):
+            if vis[r0, c0]:
+                continue
+            vis[r0, c0] = True
+            q: deque[tuple[int, int]] = deque([(r0, c0)])
+            sz = 0
+            while q:
+                r, c = q.popleft()
+                sz += 1
+                if r > 0 and mask[r - 1, c] and not vis[r - 1, c]:
+                    vis[r - 1, c] = True
+                    q.append((r - 1, c))
+                if r + 1 < h and mask[r + 1, c] and not vis[r + 1, c]:
+                    vis[r + 1, c] = True
+                    q.append((r + 1, c))
+                if c > 0 and mask[r, c - 1] and not vis[r, c - 1]:
+                    vis[r, c - 1] = True
+                    q.append((r, c - 1))
+                if c + 1 < w and mask[r, c + 1] and not vis[r, c + 1]:
+                    vis[r, c + 1] = True
+                    q.append((r, c + 1))
+            if sz >= best1:
+                best2 = best1
+                best1 = sz
+            elif sz > best2:
+                best2 = sz
+        return best1, best2
+
+    def _box_has_uniform_clutter_ambiguity(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        box_yxyx_1000: tuple[float, float, float, float],
+        fg_mask_full: np.ndarray,
+        m_geo: np.ndarray,
+    ) -> bool:
+        """Return True only when a crop spans multiple uniform-color objects needing SAM separation.
+
+        Single solid objects (bowls, pitchers, drawers, boxes) form one connected unimodal mass
+        and are handled cleanly in ~2-4 ms by ``RGBDGeodesicSegmenter`` without running the
+        heavy ViT-Tiny MobileSAM ONNX encoder on CPU.
+        """
+        h, w = rgbd.depth.shape
+        r0 = int(np.clip(np.floor(box_yxyx_1000[0] / 1000.0 * h), 0, h - 1))
+        r1 = int(np.clip(np.ceil(box_yxyx_1000[2] / 1000.0 * h), r0 + 1, h))
+        c0 = int(np.clip(np.floor(box_yxyx_1000[1] / 1000.0 * w), 0, w - 1))
+        c1 = int(np.clip(np.ceil(box_yxyx_1000[3] / 1000.0 * w), c0 + 1, w))
+        sub_fg = fg_mask_full[r0:r1, c0:c1]
+        if int(np.sum(sub_fg)) < max(24, self._min_mask_pixels):
+            return False
+        sub_pts = rgbd.points_world[r0:r1, c0:c1][sub_fg]
+        span_box = float(max(np.ptp(sub_pts[:, 0]), np.ptp(sub_pts[:, 1])))
+        if span_box <= 0.085:
+            return False
+        sub_rgb = rgbd.rgb[r0:r1, c0:c1][sub_fg].astype(np.float64)
+        std_box = float(np.mean(np.std(sub_rgb, axis=0)))
+        if std_box >= 28.0:
+            return False
+
+        # Case 1: >= 2 substantial separated uniform-color objects inside the coarse box
+        c1_sz, c2_sz = self._top_two_cc_sizes(sub_fg)
+        min_second = 10 if (sub_fg.shape[0] * sub_fg.shape[1] > 2400) else 25
+        if c1_sz > 0 and c2_sz >= max(min_second, int(0.20 * c1_sz)):
+            return True
+
+        # Case 2: flush-touching uniform-color objects where geodesic merged a wide bimodal mass
+        if int(np.sum(m_geo)) >= max(30, self._min_mask_pixels):
+            g_pts = rgbd.points_world[m_geo]
+            span_g = float(max(np.ptp(g_pts[:, 0]), np.ptp(g_pts[:, 1])))
+            if span_g > 0.095:
+                xy = g_pts[:, :2] - g_pts[:, :2].mean(axis=0)
+                _, _, vt = np.linalg.svd(xy, full_matrices=False)
+                proj = xy @ vt[0]
+                hist, _ = np.histogram(proj, bins=9)
+                l_pk = int(hist[:4].max())
+                r_pk = int(hist[5:].max())
+                mid_min = int(hist[2:7].min())
+                if min(l_pk, r_pk) > 0 and (float(mid_min) / float(min(l_pk, r_pk))) < 0.12:
+                    return True
+        return False
 
     def segment(
         self,
@@ -236,7 +331,20 @@ class ExternalMaskSegmenter:
             if int(np.sum(out)) >= self._min_mask_pixels:
                 return out
 
-        if self._mobilesam is not None:
+        # Fast path (~3 ms): run RGB-D geodesic segmentation first and only invoke heavy MobileSAM
+        # ONNX ViT encoder when the crop actually shows uniform-color merged-clutter ambiguity.
+        m_geo = self._fallback.segment(rgbd, box_yxyx, fg_mask_full, coord_scale=coord_scale)
+        n_geo = int(np.sum(m_geo))
+        needs_sam = (
+            self._mobilesam is not None
+            and (
+                self._always_run_sam
+                or n_geo < self._min_mask_pixels
+                or self._box_has_uniform_clutter_ambiguity(rgbd, (ymin, xmin, ymax, xmax), fg_mask_full, m_geo)
+            )
+        )
+
+        if needs_sam and self._mobilesam is not None:
             sam_mask = self._mobilesam.segment(
                 rgbd.rgb,
                 (ymin, xmin, ymax, xmax),
@@ -248,8 +356,6 @@ class ExternalMaskSegmenter:
                 if int(np.sum(out)) >= self._min_mask_pixels:
                     # Cross-check against RGB-D geodesic core so RGB-only SAM never jumps onto
                     # a peripheral neighbor or bleeds across distinct-color / height boundaries.
-                    m_geo = self._fallback.segment(rgbd, box_yxyx, fg_mask_full, coord_scale=coord_scale)
-                    n_geo = int(np.sum(m_geo))
                     overlap = int(np.sum(out & m_geo))
                     bleed_rejected = False
                     if n_geo >= 16 and overlap < 0.25 * n_geo:
@@ -272,9 +378,11 @@ class ExternalMaskSegmenter:
                         return out
                     self.last_backend_used = "rgbd_geodesic_fallback"
                     return m_geo
+            self.last_backend_used = "rgbd_geodesic_fallback"
+            return m_geo
 
         self.last_backend_used = "rgbd_geodesic_fallback"
-        return self._fallback.segment(rgbd, box_yxyx, fg_mask_full, coord_scale=coord_scale)
+        return m_geo
 
 
 class RGBDGeodesicSegmenter:

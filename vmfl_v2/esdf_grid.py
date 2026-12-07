@@ -350,17 +350,61 @@ class VoxelESDF3D:
     def query(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return signed distances ``(N,)`` [m] and unit outward gradients ``(N, 3)``."""
         p = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
-        sd = self._trilinear_values(p)
-        eps = 0.5 * self.resolution
-        grad = np.zeros_like(p)
-        for ax in range(3):
-            dp = np.zeros_like(p)
-            dp[:, ax] = eps
-            grad[:, ax] = (self._trilinear_values(p + dp) - self._trilinear_values(p - dp)) / (2.0 * eps)
-        nrm = np.linalg.norm(grad, axis=-1)
-        nz = nrm > 1e-6
-        grad[nz] /= nrm[nz, None]
-        grad[~nz] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        p_clip = np.minimum(np.maximum(p, self.origin[None, :]), self.max_corner[None, :])
+        out_vec = p - p_clip
+        out_dist = np.sqrt(np.sum(out_vec * out_vec, axis=-1))
+
+        inv_res = 1.0 / self.resolution
+        coords = (p_clip - self.origin[None, :]) * inv_res
+        nx, ny, nz = self.shape
+        i0 = np.minimum(np.maximum(np.floor(coords[:, 0]).astype(np.int32), 0), nx - 2)
+        j0 = np.minimum(np.maximum(np.floor(coords[:, 1]).astype(np.int32), 0), ny - 2)
+        k0 = np.minimum(np.maximum(np.floor(coords[:, 2]).astype(np.int32), 0), nz - 2)
+        tx = np.minimum(np.maximum(coords[:, 0] - i0, 0.0), 1.0)
+        ty = np.minimum(np.maximum(coords[:, 1] - j0, 0.0), 1.0)
+        tz = np.minimum(np.maximum(coords[:, 2] - k0, 0.0), 1.0)
+        omx = 1.0 - tx
+        omy = 1.0 - ty
+        omz = 1.0 - tz
+
+        s = self.sdf
+        i1 = i0 + 1
+        j1 = j0 + 1
+        k1 = k0 + 1
+        s000 = s[i0, j0, k0]
+        s100 = s[i1, j0, k0]
+        s010 = s[i0, j1, k0]
+        s110 = s[i1, j1, k0]
+        s001 = s[i0, j0, k1]
+        s101 = s[i1, j0, k1]
+        s011 = s[i0, j1, k1]
+        s111 = s[i1, j1, k1]
+
+        c00 = s000 * omx + s100 * tx
+        c10 = s010 * omx + s110 * tx
+        c01 = s001 * omx + s101 * tx
+        c11 = s011 * omx + s111 * tx
+        c0 = c00 * omy + c10 * ty
+        c1 = c01 * omy + c11 * ty
+        sd = (c0 * omz + c1 * tz).astype(np.float64)
+
+        gx = (((s100 - s000) * omy + (s110 - s010) * ty) * omz + ((s101 - s001) * omy + (s111 - s011) * ty) * tz) * inv_res
+        gy = ((c10 - c00) * omz + (c11 - c01) * tz) * inv_res
+        gz = (c1 - c0) * inv_res
+        grad = np.stack([gx, gy, gz], axis=-1).astype(np.float64)
+
+        outside = out_dist > 1e-6
+        if np.any(outside):
+            sd[outside] = sd[outside] + out_dist[outside]
+            ov = out_vec[outside]
+            od = out_dist[outside, None]
+            grad[outside] = np.where(np.abs(ov) > 1e-6, ov / od, grad[outside])
+
+        nrm = np.sqrt(np.sum(grad * grad, axis=-1))
+        nz_mask = nrm > 1e-6
+        grad[nz_mask] /= nrm[nz_mask, None]
+        if not np.all(nz_mask):
+            grad[~nz_mask] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         return sd, grad
 
     def sample_cylinder_escape_gradient(
@@ -440,10 +484,11 @@ def extract_obb_obstacles_from_points(
     min_component_points: int = 8,
     clearance_margin: float = 0.012,
     is_fragile: bool = False,
-) -> tuple[list[ObstacleOBB3D], VoxelESDF3D]:
-    """Cluster foreground points at ``resolution`` into tight yaw-aligned OBBs (no AABB merging!) + ESDF."""
+    build_esdf: bool = True,
+) -> tuple[list[ObstacleOBB3D], VoxelESDF3D | None]:
+    """Cluster foreground points at ``resolution`` into tight yaw-aligned OBBs (no AABB merging!) + optional ESDF."""
     pts = np.asarray(foreground_points, dtype=np.float64).reshape(-1, 3)
-    esdf = VoxelESDF3D.from_points(pts, resolution=resolution)
+    esdf = VoxelESDF3D.from_points(pts, resolution=resolution) if build_esdf else None
     if pts.shape[0] < min_component_points:
         return [], esdf
 

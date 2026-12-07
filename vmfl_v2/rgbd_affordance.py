@@ -97,18 +97,23 @@ def _non_arm_point_mask(
 ) -> np.ndarray:
     """Purely geometric URDF self-filter removing the robot's own arm links from raw depth."""
     mask = valid_hw.copy()
-    if not arm_link_spheres:
+    if not arm_link_spheres or not np.any(mask):
         return mask
+
+    pts_flat = pts_hw3[mask]
+    keep_flat = np.ones(pts_flat.shape[0], dtype=bool)
+    px, py, pz = pts_flat[:, 0], pts_flat[:, 1], pts_flat[:, 2]
     for center, radius in arm_link_spheres:
-        c = np.asarray(center, dtype=np.float64)
+        cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
         r2 = float(radius + inflate_m) ** 2
-        d2 = np.sum((pts_hw3 - c[None, None, :]) ** 2, axis=-1)
-        mask &= d2 > r2
+        dx = px - cx
+        dy = py - cy
+        dz = pz - cz
+        keep_flat &= (dx * dx + dy * dy + dz * dz) > r2
+
     # Mask kinematic arm capsules & Panda lateral hand housing bar from FK joints (zero cheats)
     n_sp = len(arm_link_spheres)
-    if n_sp >= 2 and np.any(mask):
-        pts_flat = pts_hw3[mask]
-        keep_flat = np.ones(pts_flat.shape[0], dtype=bool)
+    if n_sp >= 2 and np.any(keep_flat):
         seg_pairs: list[tuple[np.ndarray, np.ndarray, float]] = []
         n_seg = max(0, n_sp - 2)
         for idx in range(n_seg):
@@ -124,7 +129,6 @@ def _non_arm_point_mask(
             p_lf = np.asarray(arm_link_spheres[9][0], dtype=np.float64)
             p_rf = np.asarray(arm_link_spheres[10][0], dtype=np.float64)
             r_fin = max(float(arm_link_spheres[9][1]), float(arm_link_spheres[10][1])) + float(inflate_m)
-            # Filter both fingers AND the lateral 20 cm hand bar (housing spans +-10 cm along jaw Y)
             seg_pairs.append((p_hand, p_lf, r_fin))
             seg_pairs.append((p_hand, p_rf, r_fin))
             mid_f = 0.5 * (p_lf + p_rf)
@@ -142,9 +146,11 @@ def _non_arm_point_mask(
             if 0.0004 < seg_l2 < 0.36:
                 pa = pts_flat - a[None, :]
                 t = np.clip((pa @ ba) / seg_l2, 0.0, 1.0)
-                closest = a[None, :] + t[:, None] * ba[None, :]
-                keep_flat &= np.sum((pts_flat - closest) ** 2, axis=1) > (r_cap * r_cap)
-        mask[mask] = keep_flat
+                dx = pa[:, 0] - t * ba[0]
+                dy = pa[:, 1] - t * ba[1]
+                dz = pa[:, 2] - t * ba[2]
+                keep_flat &= (dx * dx + dy * dy + dz * dz) > (r_cap * r_cap)
+    mask[mask] = keep_flat
     return mask
 
 
@@ -488,14 +494,18 @@ class RGBDAffordanceSynthesizer:
         resolution: float = 0.015,
         pad_m: float = 0.008,
         extra_points_world: np.ndarray | None = None,
+        precomputed_fg_pts: np.ndarray | None = None,
     ) -> tuple[list[ObstacleOBB3D], VoxelESDF3D]:
         """Build yaw-aligned per-component OBBs (8 mm pad) & fine 1.5 cm ESDF from depth clouds."""
-        fg_pts, _ = self.extract_foreground_points(
-            rgbd,
-            proprio,
-            table_plane,
-            extra_points_world=extra_points_world,
-        )
+        if precomputed_fg_pts is not None:
+            fg_pts = np.asarray(precomputed_fg_pts, dtype=np.float64).reshape(-1, 3)
+        else:
+            fg_pts, _ = self.extract_foreground_points(
+                rgbd,
+                proprio,
+                table_plane,
+                extra_points_world=extra_points_world,
+            )
         if fg_pts.shape[0] > 0 and exclude_cluster_points is not None:
             clus = np.asarray(exclude_cluster_points, dtype=np.float64).reshape(-1, 3)
             if clus.shape[0] > 0:
@@ -786,6 +796,7 @@ class RGBDAffordanceSynthesizer:
 
         # Promptable pixel-mask segmentation (explicit SAM2/FastSAM mask or built-in geodesic
         # RGB-D segmenter): separates two distinct objects sitting flush (0 mm gap) inside one box.
+        non_arm_full_cache: np.ndarray | None = None
         if pixel_mask is not None:
             pm = np.asarray(pixel_mask, dtype=bool)
             m_pts = rgbd.points_world[pm & rgbd.valid_mask]
@@ -796,9 +807,9 @@ class RGBDAffordanceSynthesizer:
             if m_pts.shape[0] >= 6:
                 obj_pts = m_pts
         elif aff in ("top_grasp", "body_pinch", "deformable_end"):
-            non_arm_all = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            non_arm_full_cache = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
             h_all_img = plane.signed_height(rgbd.points_world.reshape(-1, 3)).reshape(h_img, w_img)
-            fg_full_mask = non_arm_all & (h_all_img > fg_thresh)
+            fg_full_mask = non_arm_full_cache & (h_all_img > fg_thresh)
             seg_mask = self.mask_segmenter.segment(rgbd, box_yxyx, fg_full_mask, coord_scale=coord_scale)
             seg_crop = seg_mask[r0:r1, c0:c1] & crop_val
             seg_pts = crop_pts[seg_crop]
@@ -836,7 +847,9 @@ class RGBDAffordanceSynthesizer:
         # (stripping mounting posts and cabinet walls even under +/-30 px VLM 2D box jitter!).
         protrusion_out_3d: np.ndarray | None = None
         if aff == "handle_pull" and obj_pts.shape[0] >= 6:
-            non_arm_full = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            if non_arm_full_cache is None:
+                non_arm_full_cache = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            non_arm_full = non_arm_full_cache
             all_valid_pts = rgbd.points_world[non_arm_full]
             all_fg = all_valid_pts[plane.signed_height(all_valid_pts) > fg_thresh]
             if all_fg.shape[0] >= 20:
@@ -1097,7 +1110,9 @@ class RGBDAffordanceSynthesizer:
         swept_yaw_deg = 0.0
         antipodal_used = False
         if aff in ("top_grasp", "body_pinch"):
-            non_arm_full = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            if non_arm_full_cache is None:
+                non_arm_full_cache = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+            non_arm_full = non_arm_full_cache
             all_non_arm_pts = rgbd.points_world[non_arm_full]
             clutter_pts = extract_surrounding_clutter_points(
                 all_non_arm_pts,
