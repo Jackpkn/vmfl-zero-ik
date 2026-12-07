@@ -299,14 +299,15 @@ class UniversalSE3Primitives:
         gripper_half_m: float,
         *,
         in_free_air: bool = False,
+        qdot_pre: np.ndarray | None = None,
     ) -> tuple[ProprioceptiveState, MIHCForceEstimate]:
         """Single 1 kHz control + sensorless MIHC observer update."""
         tau_cmd = np.asarray(tau_arm, dtype=np.float64)
-        st_pre = self.boundary.get_proprioception() if self.sysid is not None else None
-        if self.sysid is not None and st_pre is not None:
-            raw_ff = self.sysid.friction_feedforward_torque(st_pre.qdot, scale=0.45)
+        if self.sysid is not None:
+            qd_pre = self._prev_qdot if qdot_pre is None else qdot_pre
+            raw_ff = self.sysid.friction_feedforward_torque(qd_pre, scale=0.45)
             # Suppress dead-band sign chatter at rest while keeping low-speed stiction feedforward active
-            moving = np.abs(st_pre.qdot) > 0.008
+            moving = np.abs(qd_pre) > 0.008
             tau_cmd = tau_cmd + np.where(moving, raw_ff, 0.0)
         tau_clipped = np.clip(tau_cmd, -self.boundary.torque_limit, self.boundary.torque_limit)
         self.boundary.step_torque(tau_clipped, float(gripper_half_m))
@@ -447,7 +448,7 @@ class UniversalSE3Primitives:
                 tau = st.h_bias + st.M @ (kq * (q_ref - st.q) + kd * (qd_ref - st.qdot))
                 if f_comp is not None:
                     tau = tau + st.Jp.T @ f_comp
-                st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip))
+                st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip), qdot_pre=st.qdot)
                 total_steps += 1
 
                 if est.ready and total_steps >= 60:
@@ -538,7 +539,7 @@ class UniversalSE3Primitives:
         baseline_jaw_w: float = 0.0,
         kp_ori: float = 52.0,
         goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
-        track_interval_steps: int = 100,
+        track_interval_steps: int = 120,
         allow_whole_arm_escape: bool = True,
         adapt_vertical_load: bool = False,
     ) -> tuple[PhysicalEvent, ProprioceptiveState, MIHCForceEstimate, float, int]:
@@ -631,6 +632,8 @@ class UniversalSE3Primitives:
         active_grip = float(grip_half_m)
         slip_slow_steps = 0
         track_every = max(25, self._steps(track_interval_steps))
+        cached_K_spd: np.ndarray | None = None
+        cached_tau_whole_arm: np.ndarray | None = None
 
         for step in range(int(max_steps)):
             if goal_update_fn is not None and step > 0 and (step % track_every == 0):
@@ -657,6 +660,7 @@ class UniversalSE3Primitives:
                             esdf=esdf,
                             payload_dilation_m=payload_dil,
                         )
+                        cached_K_spd = None
 
             err = goal - st.ee_pos
             # Smooth obstacle-aware lift escape: blend [vx_esdf, vy_esdf, +vz] inside 12 cm upper cylinder
@@ -698,18 +702,23 @@ class UniversalSE3Primitives:
             spd = ramp * spd_scale * min(max_speed, max(0.035, 3.2 * dist))
             v_des = spd * v_dir
 
-            K_spd = self.field_net.stiffness_at(st.ee_pos, K_grid, obstacles, esdf=esdf)
+            if cached_K_spd is None or (step & 3) == 0:
+                cached_K_spd = self.field_net.stiffness_at(st.ee_pos, K_grid, obstacles, esdf=esdf)
+            K_spd = cached_K_spd
             if dist < 0.075:
                 err_int = np.clip(err_int + err * self.dt, -0.06, 0.06)
                 pos_corr = np.clip(180.0 * err + 180.0 * err_int, -22.0, 22.0)
             else:
                 err_int *= 0.96
                 pos_corr = None
-            tau_whole_arm = (
-                compute_whole_arm_repulsive_torque(st.arm_link_jacobians, obstacles, esdf=esdf)
-                if ((obstacles or esdf is not None) and st.arm_link_jacobians)
-                else None
-            )
+            if (obstacles or esdf is not None) and st.arm_link_jacobians:
+                if cached_tau_whole_arm is None or (step & 3) == 0:
+                    cached_tau_whole_arm = compute_whole_arm_repulsive_torque(
+                        st.arm_link_jacobians, obstacles, esdf=esdf
+                    )
+                tau_whole_arm = cached_tau_whole_arm
+            else:
+                tau_whole_arm = None
             f_comp_cmd = f_comp
             if adapt_vertical_load:
                 if est.ready:
@@ -732,7 +741,7 @@ class UniversalSE3Primitives:
                 kp_ori_override=kp_ori,
                 tau_null_extra=tau_whole_arm,
             )
-            st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip))
+            st, est = self._step_physics(tau, active_grip, in_free_air=(not check_slip), qdot_pre=st.qdot)
 
             if est.ready and step >= 60:
                 f_ref_base = np.array([0.0, 0.0, -f_load_z], dtype=np.float64) if adapt_vertical_load else f_base

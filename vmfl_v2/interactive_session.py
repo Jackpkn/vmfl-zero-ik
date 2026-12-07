@@ -138,8 +138,8 @@ class InteractiveMuJoCoViewer:
         self,
         env: Any,
         *,
-        speed: float = 1.0,
-        sync_stride: int = 16,
+        speed: float = 2.0,
+        sync_stride: int = 32,
     ) -> None:
         self.env = env
         self.speed = max(0.05, float(speed))
@@ -214,7 +214,7 @@ class InteractiveMuJoCoViewer:
                     pass
                 finally:
                     self._lock.release()
-            time.sleep(0.033)
+            time.sleep(0.10)
 
     def sync_now(self) -> None:
         with self._lock:
@@ -249,9 +249,9 @@ class InteractiveRobotSession:
         scene_opts: SceneSpecOptions,
         *,
         headless: bool = False,
-        speed: float = 1.0,
-        img_width: int = 400,
-        img_height: int = 300,
+        speed: float = 2.0,
+        img_width: int = 280,
+        img_height: int = 210,
         max_turns: int = 24,
         record_path: str | None = None,
         video_stride: int = 80,
@@ -520,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--randomize-scene", action="store_true", help="Randomize unknown object poses & yaw")
     parser.add_argument("--regime", default="S0_Nominal", help="Sim2Real stress regime for clutter/zoo scenes")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--speed", type=float, default=1.0, help="Live 3D playback speed (e.g. 0.5 or 1.0)")
+    parser.add_argument("--speed", type=float, default=2.0, help="Live 3D playback speed (e.g. 1.0 or 2.0)")
     parser.add_argument("--max-turns", type=int, default=24, help="Max closed-loop turns per user task")
     parser.add_argument("--task", default=None, help="Optional initial natural-language task to run immediately")
     parser.add_argument("--stay-open", action="store_true", help="Drop into interactive Task> REPL after --task finishes")

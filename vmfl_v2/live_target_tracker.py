@@ -65,8 +65,8 @@ class LiveRGBDTargetTracker:
         boundary: RobotSensorBoundary,
         signature: TargetVisualSignature,
         *,
-        img_width: int = 160,
-        img_height: int = 120,
+        img_width: int = 120,
+        img_height: int = 90,
         frame_transform_fn: Callable[[SanitizedRGBDFrame], SanitizedRGBDFrame] | None = None,
     ) -> None:
         self.boundary = boundary
@@ -88,8 +88,8 @@ class LiveRGBDTargetTracker:
         proprio: ProprioceptiveState | None = None,
         *,
         coord_scale: float = 1000.0,
-        img_width: int = 160,
-        img_height: int = 120,
+        img_width: int = 120,
+        img_height: int = 90,
         frame_transform_fn: Callable[[SanitizedRGBDFrame], SanitizedRGBDFrame] | None = None,
     ) -> "LiveRGBDTargetTracker":
         """Build tracker state purely from the initial camera observation + VLM 2D box."""
@@ -116,7 +116,7 @@ class LiveRGBDTargetTracker:
         h_all_crop = table_plane.signed_height(crop_pts.reshape(-1, 3)).reshape(crop_pts.shape[:2])
         target_h = float(table_plane.signed_height(pose_6d.position[None, :])[0])
         # Compute surrounding tabletop background prototype cleanly outside the object box
-        full_val = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, spheres)
+        full_val = non_arm
         in_box_mask = np.zeros_like(full_val)
         in_box_mask[r0:r1, c0:c1] = True
         h_full = table_plane.signed_height(rgbd.points_world.reshape(-1, 3)).reshape(rgbd.points_world.shape[:2])
