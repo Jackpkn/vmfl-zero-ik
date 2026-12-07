@@ -332,10 +332,11 @@ class InteractiveRobotSession:
         turns_cap = int(self.max_turns if max_turns is None else max_turns)
 
         def _on_decision(turn: int, dec: VLMPlanDecision) -> None:
+            tid_str = f" id=[{dec.target_id}]" if dec.target_id is not None else ""
             box_str = f" box={[round(v, 0) for v in dec.box_yxyx]}" if dec.box_yxyx is not None else ""
             aff_str = f" aff={dec.affordance_type}" if dec.affordance_type else ""
             dir_str = f" dir={dec.direction}" if dec.direction else ""
-            print(f"[T{turn}] PLAN      | {dec.primitive}{aff_str}{dir_str}{box_str} ({self.backend.name})", flush=True)
+            print(f"[T{turn}] PLAN      | {dec.primitive}{tid_str}{aff_str}{dir_str}{box_str} ({self.backend.name})", flush=True)
             if dec.reasoning:
                 print(f"     REASONING | {dec.reasoning}", flush=True)
 
@@ -509,8 +510,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Live zero-hardcode interactive 3D MuJoCo console with real VLM physical reasoning."
     )
     parser.add_argument("--scene", default="kitchen", choices=list(AVAILABLE_SCENES))
-    parser.add_argument("--backend", default="auto", choices=("auto", "vertex", "gemini", "qwen"))
-    parser.add_argument("--model", default=None, help="Optional VLM model override")
+    parser.add_argument("--backend", default="auto", choices=("auto", "vertex", "gemini", "anthropic", "openai", "qwen"))
+    parser.add_argument("--model", default=None, help="Optional VLM model override (e.g. claude-opus-4-6, gpt-5, gemini-4-argon)")
+    parser.add_argument("--base-url", default=None, help="Optional API base URL override for OpenAI-compatible or Anthropic endpoints")
     parser.add_argument("--thinking-level", default="MEDIUM", choices=("LOW", "MEDIUM", "HIGH"))
     parser.add_argument("--drawer-yaw-deg", type=float, default=None, help="Unknown drawer rotation angle (deg)")
     parser.add_argument("--jammed-drawer", action="store_true", help="Start kitchen scene with jammed drawer")
@@ -525,7 +527,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--record", default=None, help="Optional dual-view H.264 MP4 output path")
     args = parser.parse_args(raw_argv)
 
-    backend_kwargs = {"thinking_level": args.thinking_level} if args.backend in ("auto", "vertex") else {}
+    backend_kwargs: dict[str, Any] = {}
+    if args.backend in ("auto", "vertex"):
+        backend_kwargs["thinking_level"] = args.thinking_level
+    if args.base_url:
+        backend_kwargs["base_url"] = args.base_url
     backend = create_vlm_backend(args.backend, model=args.model, **backend_kwargs)
 
     opts = SceneSpecOptions(

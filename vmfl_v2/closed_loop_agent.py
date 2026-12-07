@@ -20,12 +20,18 @@ Closed-Loop Cycle:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import json
 from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from vmfl_v2.esdf_grid import FreePlacementSlot, find_free_placement_slot, fuse_point_clouds
+from vmfl_v2.esdf_grid import (
+    FreePlacementSlot,
+    extract_obb_obstacles_from_points,
+    find_free_placement_slot,
+    fuse_point_clouds,
+)
 from vmfl_v2.hand_eye_cal import (
     ExtrinsicCorrection3D,
     calibrate_overhead_extrinsics,
@@ -40,10 +46,12 @@ from vmfl_v2.rgbd_affordance import (
     _non_arm_point_mask,
     parse_coarse_direction,
 )
+from vmfl_v2.scene_memory import PersistentSceneMemory
 from vmfl_v2.sensor_boundary import (
     RobotSensorBoundary,
     describe_image_world_axes,
 )
+from vmfl_v2.som_overlay import SoMDetection, build_som_detections, draw_som_overlay
 from vmfl_v2.universal_primitives import (
     PhysicalEvent,
     PhysicalExecutionResult,
@@ -91,6 +99,7 @@ class ClosedLoopPhysicalReasoner:
         img_height: int = 240,
         enable_live_tracking: bool = True,
         enable_auto_extrinsic_cal: bool = True,
+        enable_som_overlay: bool = True,
     ) -> None:
         if not isinstance(boundary, RobotSensorBoundary):
             raise TypeError(
@@ -111,6 +120,8 @@ class ClosedLoopPhysicalReasoner:
         self.img_height = int(img_height)
         self.enable_live_tracking = bool(enable_live_tracking)
         self.enable_auto_extrinsic_cal = bool(enable_auto_extrinsic_cal)
+        self.enable_som_overlay = bool(enable_som_overlay)
+        self.scene_memory = PersistentSceneMemory()
         self._extrinsic_corr: dict[str, ExtrinsicCorrection3D] = {}
 
     def find_free_placement_slot(
@@ -169,6 +180,8 @@ class ClosedLoopPhysicalReasoner:
         status = "MAX_TURNS"
         drift_checked = False
         consecutive_invalid = 0
+        pending_wrist_rgb: np.ndarray | None = None
+        pending_wrist_pts: np.ndarray | None = None
 
         for turn in range(int(max_turns)):
             if should_stop is not None and should_stop():
@@ -244,6 +257,52 @@ class ClosedLoopPhysicalReasoner:
             est_table_z_pre = -float(table_plane_pre.offset) / max(float(table_plane_pre.normal[2]), 0.5)
             self.primitives.set_table_z(est_table_z_pre)
             holding_likely = bool(0.004 < proprio.finger_width_m < 0.072)
+
+            # Fuse any active eye-in-hand wrist_cam depth captured on the previous inspect_viewpoint turn
+            if pending_wrist_pts is not None and pending_wrist_pts.shape[0] > 0:
+                aux_fg_pts = (
+                    fuse_point_clouds(aux_fg_pts, pending_wrist_pts, voxel_downsample_m=0.005)
+                    if aux_fg_pts is not None
+                    else pending_wrist_pts
+                )
+            aux_label: str | None = None
+            vlm_aux_rgb = aux_rgb
+            if pending_wrist_rgb is not None:
+                vlm_aux_rgb = pending_wrist_rgb
+                aux_label = (
+                    "Image 2 (EYE-IN-HAND WRIST CAMERA CLOSE-UP captured from inspect_viewpoint — "
+                    "inspect interior cavities, hidden objects, and fine geometry):"
+                )
+            pending_wrist_rgb = None
+            pending_wrist_pts = None
+
+            # Pure RGB-D Set-of-Mark (SoM) 3D object tagging + Persistent 3D Scene Memory update
+            # (strictly non-mutating on raw rgbd.rgb so MobileSAM/segmenter sees pristine pixels!)
+            pre_fg_pts, _ = self.synthesizer.extract_foreground_points(
+                rgbd,
+                proprio,
+                table_plane_pre,
+                extra_points_world=aux_fg_pts,
+            )
+            pre_obbs = (
+                extract_obb_obstacles_from_points(pre_fg_pts, pad_m=0.006)[0]
+                if pre_fg_pts.shape[0] >= 8
+                else []
+            )
+            som_detections: list[SoMDetection] = build_som_detections(rgbd, pre_obbs)
+            som_by_id = {d.mark_id: d for d in som_detections}
+            self.scene_memory.update_from_detections(
+                turn,
+                som_detections,
+                holding_likely=holding_likely,
+                ee_pos=proprio.ee_pos,
+            )
+            vlm_rgb = (
+                draw_som_overlay(rgbd.rgb, som_detections)
+                if (self.enable_som_overlay and som_detections and getattr(self.backend, "draw_grid", False))
+                else rgbd.rgb
+            )
+
             image_axes = describe_image_world_axes(rgbd)
             proprio_summary: dict[str, Any] = {
                 "ee_pos_m": [round(float(x), 3) for x in proprio.ee_pos],
@@ -260,21 +319,32 @@ class ClosedLoopPhysicalReasoner:
                 if slot_hint.is_valid:
                     proprio_summary["free_parking_slot_m"] = [round(float(x), 3) for x in slot_hint.world_xyz]
 
-            # 2. Ask pluggable VLM backend for next universal primitive (Dual-View!)
+            # 2. Ask pluggable VLM backend for next universal primitive (Dual-View + SoM + Scene Memory!)
             if on_turn_status is not None:
                 on_turn_status(turn, "THINKING", "WAITING", f"Querying {self.backend.name}...")
             vlm_kwargs: dict[str, Any] = {
-                "rgb": rgbd.rgb,
+                "rgb": vlm_rgb,
                 "task_prompt": task_prompt,
                 "image_axes": image_axes,
                 "proprio_summary": proprio_summary,
                 "last_telemetry": last_telemetry,
                 "history": history,
                 "step_index": turn,
-                "aux_rgb": aux_rgb,
+                "aux_rgb": vlm_aux_rgb,
+                "som_detections": [d.to_prompt_dict() for d in som_detections],
+                "scene_memory": self.scene_memory.summarize_for_prompt(),
+                "aux_label": aux_label,
             }
             if prior_tasks:
                 vlm_kwargs["prior_tasks"] = prior_tasks
+            # Keep backwards-compatibility with custom VLMReasonerBackend subclasses omitting newer kwargs
+            try:
+                sig = inspect.signature(self.backend.decide_next_action)
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if not accepts_var_kw:
+                    vlm_kwargs = {k: v for k, v in vlm_kwargs.items() if k in sig.parameters}
+            except (TypeError, ValueError):
+                pass
 
             try:
                 decision = self.backend.decide_next_action(**vlm_kwargs)
@@ -350,6 +420,18 @@ class ClosedLoopPhysicalReasoner:
             exec_result: PhysicalExecutionResult | None = None
 
             try:
+                # Resolve Set-of-Mark target_id -> 3D-grounded 2D box (keeps explicit box for sub-parts like handles)
+                resolved_box = decision.box_yxyx
+                if decision.target_id is not None:
+                    if decision.target_id in som_by_id:
+                        if resolved_box is None or decision.affordance_type != "handle_pull":
+                            resolved_box = som_by_id[decision.target_id].box_yxyx
+                    elif resolved_box is None:
+                        raise ValueError(
+                            f"Unknown Set-of-Mark target_id={decision.target_id}; "
+                            f"valid IDs on Image 1: {sorted(som_by_id.keys())}."
+                        )
+
                 if prim == "release_and_clear":
                     self.primitives.release_and_clear_view()
                     st_after = self.boundary.get_proprioception()
@@ -371,12 +453,12 @@ class ClosedLoopPhysicalReasoner:
                     )
 
                 elif prim == "approach_and_grasp":
-                    if decision.box_yxyx is None:
-                        raise ValueError("approach_and_grasp requires a 2D box_yxyx from the VLM.")
+                    if resolved_box is None:
+                        raise ValueError("approach_and_grasp requires a Set-of-Mark `target_id` or 2D `box_yxyx`.")
                     aff = decision.affordance_type or "body_pinch"
                     pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                         rgbd,
-                        decision.box_yxyx,
+                        resolved_box,
                         affordance_type=aff,
                         proprio=proprio,
                         table_plane=table_plane,
@@ -398,7 +480,7 @@ class ClosedLoopPhysicalReasoner:
                         tracker = LiveRGBDTargetTracker.from_vlm_box(
                             self.boundary,
                             rgbd,
-                            decision.box_yxyx,
+                            resolved_box,
                             pose_6d,
                             table_plane,
                             proprio,
@@ -433,12 +515,34 @@ class ClosedLoopPhysicalReasoner:
                         release_at_end=bool(decision.params.get("release_at_end", False)),
                     )
 
+                elif prim == "constrained_hinge":
+                    rad_hint = float(decision.params.get("radius_hint_m", 0.18))
+                    hinge_ax = parse_coarse_direction(decision.params.get("hinge_axis"))
+                    tan_hint = parse_coarse_direction(decision.direction)
+                    if tan_hint is None:
+                        tan_hint = parse_coarse_direction(decision.params.get("tangent_hint"))
+                    if rad_hint <= 0.025 and hinge_ax is None:
+                        hinge_ax = tan_hint
+                    if hinge_ax is None:
+                        hinge_ax = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    if rad_hint > 0.025 and tan_hint is None:
+                        raise ValueError("constrained_hinge arc mode requires initial `direction` tangent hint.")
+                    exec_result = self.primitives.constrained_hinge(
+                        hinge_axis_world=hinge_ax,
+                        tangent_hint=tan_hint,
+                        sweep_angle_rad=float(decision.params.get("sweep_angle_rad", 0.95)),
+                        radius_hint_m=rad_hint,
+                        max_force=float(decision.params.get("max_force", 20.0)),
+                        angular_speed=float(decision.params.get("angular_speed", 0.55)),
+                        release_at_end=bool(decision.params.get("release_at_end", False)),
+                    )
+
                 elif prim == "guarded_transport_and_place":
-                    if decision.box_yxyx is None:
-                        raise ValueError("guarded_transport_and_place requires a target `box_yxyx`.")
+                    if resolved_box is None:
+                        raise ValueError("guarded_transport_and_place requires a target `target_id` or `box_yxyx`.")
                     pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                         rgbd,
-                        decision.box_yxyx,
+                        resolved_box,
                         affordance_type=decision.affordance_type or "flat_surface",
                         proprio=proprio,
                         table_plane=table_plane,
@@ -459,7 +563,7 @@ class ClosedLoopPhysicalReasoner:
                         place_tracker = LiveRGBDTargetTracker.from_vlm_box(
                             self.boundary,
                             rgbd,
-                            decision.box_yxyx,
+                            resolved_box,
                             pose_6d,
                             table_plane,
                             proprio,
@@ -477,16 +581,106 @@ class ClosedLoopPhysicalReasoner:
                         goal_update_fn=place_tracker_fn,
                     )
 
+                elif prim == "spiral_insert":
+                    if resolved_box is None:
+                        raise ValueError("spiral_insert requires a target socket `target_id` or `box_yxyx`.")
+                    pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                        rgbd,
+                        resolved_box,
+                        affordance_type=decision.affordance_type or "flat_surface",
+                        proprio=proprio,
+                        table_plane=table_plane,
+                        direction_hint=decision.direction,
+                        extra_points_world=aux_fg_pts,
+                    )
+                    obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                        rgbd,
+                        proprio,
+                        table_plane,
+                        exclude_centers=[pose_6d.position, proprio.ee_pos],
+                        exclude_radius_m=0.030,
+                        exclude_cluster_points=self.primitives._held_obj_points_world,
+                        extra_points_world=aux_fg_pts,
+                    )
+                    exec_result = self.primitives.spiral_insert(
+                        pose_6d,
+                        search_radius_m=float(decision.params.get("search_radius_m", 0.018)),
+                        insert_depth_m=float(decision.params.get("insert_depth_m", 0.020)),
+                        max_force=float(decision.params.get("max_force", 16.0)),
+                        down_force_n=float(decision.params.get("down_force_n", 4.5)),
+                        obstacles=obstacles,
+                        esdf=scene_esdf,
+                        release_on_insert=bool(decision.params.get("release_on_insert", True)),
+                    )
+
+                elif prim == "inspect_viewpoint":
+                    look_at_raw = decision.params.get("look_at_xyz")
+                    if isinstance(look_at_raw, (list, tuple)) and len(look_at_raw) == 3:
+                        look_at = np.array([float(v) for v in look_at_raw], dtype=np.float64)
+                    elif decision.target_id is not None and decision.target_id in som_by_id:
+                        look_at = som_by_id[decision.target_id].center_xyz.copy()
+                    elif resolved_box is not None:
+                        pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
+                            rgbd,
+                            resolved_box,
+                            affordance_type="flat_surface",
+                            proprio=proprio,
+                            table_plane=table_plane,
+                            extra_points_world=aux_fg_pts,
+                        )
+                        look_at = pose_6d.position.copy()
+                    else:
+                        raise ValueError("inspect_viewpoint requires `target_id`, `box_yxyx`, or `params.look_at_xyz`.")
+                    obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                        rgbd,
+                        proprio,
+                        table_plane,
+                        exclude_centers=[proprio.ee_pos],
+                        exclude_radius_m=0.025,
+                        exclude_cluster_points=self.primitives._held_obj_points_world,
+                        extra_points_world=aux_fg_pts,
+                    )
+                    az_raw = decision.params.get("azimuth_deg")
+                    exec_result = self.primitives.inspect_viewpoint(
+                        look_at,
+                        standoff_m=float(decision.params.get("standoff_m", 0.22)),
+                        elev_deg=float(decision.params.get("elev_deg", 55.0)),
+                        azimuth_deg=float(az_raw) if az_raw is not None else None,
+                        obstacles=obstacles,
+                        esdf=scene_esdf,
+                    )
+                    if exec_result.success:
+                        try:
+                            wrist_frame = self.boundary.capture_rgbd(
+                                camera_name="wrist_cam",
+                                width=self.img_width,
+                                height=self.img_height,
+                            )
+                            st_w = self.boundary.get_proprioception()
+                            pending_wrist_rgb = wrist_frame.rgb.copy()
+                            w_non_arm = _non_arm_point_mask(
+                                wrist_frame.points_world,
+                                wrist_frame.valid_mask,
+                                st_w.arm_link_spheres,
+                                inflate_m=0.024,
+                            )
+                            raw_w = wrist_frame.points_world[w_non_arm]
+                            if raw_w.shape[0] > 0:
+                                pending_wrist_pts = fuse_point_clouds(raw_w, None, voxel_downsample_m=0.005)
+                        except Exception:
+                            pending_wrist_rgb = None
+                            pending_wrist_pts = None
+
                 elif prim == "move_blocker":
                     # Declutter blocking object -> park safely onto find_free_placement_slot() edge pocket
                     grasp_res: PhysicalExecutionResult | None = None
                     if not holding_likely:
-                        if decision.box_yxyx is None:
-                            raise ValueError("move_blocker requires `box_yxyx` when hand is empty.")
+                        if resolved_box is None:
+                            raise ValueError("move_blocker requires `target_id` or `box_yxyx` when hand is empty.")
                         aff_b = decision.affordance_type or "body_pinch"
                         pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                             rgbd,
-                            decision.box_yxyx,
+                            resolved_box,
                             affordance_type=aff_b,
                             proprio=proprio,
                             table_plane=table_plane,
@@ -511,6 +705,8 @@ class ClosedLoopPhysicalReasoner:
                         )
                         if grasp_res.event != PhysicalEvent.SUCCESS:
                             exec_result = grasp_res
+                        else:
+                            self.scene_memory.record_grasp(turn, pose_6d.position)
 
                     if exec_result is None:
                         avoid_center = pose_6d.position[:2] if pose_6d is not None else proprio.ee_pos[:2]
@@ -576,11 +772,11 @@ class ClosedLoopPhysicalReasoner:
                         pose_6d = slot_pose
 
                 elif prim == "pivot_and_pour":
-                    if decision.box_yxyx is None:
-                        raise ValueError("pivot_and_pour requires a target container `box_yxyx`.")
+                    if resolved_box is None:
+                        raise ValueError("pivot_and_pour requires a target container `target_id` or `box_yxyx`.")
                     pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                         rgbd,
-                        decision.box_yxyx,
+                        resolved_box,
                         affordance_type=decision.affordance_type or "flat_surface",
                         proprio=proprio,
                         table_plane=table_plane,
@@ -612,11 +808,11 @@ class ClosedLoopPhysicalReasoner:
                 elif prim == "deformable_route":
                     from vmfl_v2.deformable_skills import tension_guarded_deformable_route
 
-                    if decision.box_yxyx is None:
-                        raise ValueError("deformable_route requires a target destination `box_yxyx`.")
+                    if resolved_box is None:
+                        raise ValueError("deformable_route requires a target destination `target_id` or `box_yxyx`.")
                     pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                         rgbd,
-                        decision.box_yxyx,
+                        resolved_box,
                         affordance_type=decision.affordance_type or "flat_surface",
                         proprio=proprio,
                         table_plane=table_plane,
@@ -685,6 +881,15 @@ class ClosedLoopPhysicalReasoner:
             }
             if prim == "approach_and_grasp" and holding_after:
                 entry["grasped_for"] = decision.affordance_type or "object"
+                if pose_6d is not None:
+                    self.scene_memory.record_grasp(turn, pose_6d.position)
+            elif (
+                prim in ("guarded_transport_and_place", "spiral_insert", "move_blocker", "deformable_route")
+                and exec_result.success
+                and not holding_after
+                and pose_6d is not None
+            ):
+                self.scene_memory.record_placement(turn, pose_6d.position, context=prim)
             history.append(entry)
             if on_turn_status is not None:
                 on_turn_status(turn, prim, exec_result.event.value, exec_result.message[:80])
@@ -705,7 +910,7 @@ class ClosedLoopPhysicalReasoner:
                     self.primitives.release_and_clear_view()
                 if exec_result.event == PhysicalEvent.EVENT_GRASP_MISS and self.camera_name not in self._extrinsic_corr:
                     drift_checked = False
-            elif prim in ("guarded_transport_and_place", "deformable_route", "pivot_and_pour", "move_blocker") and not holding_after:
+            elif prim in ("guarded_transport_and_place", "spiral_insert", "deformable_route", "pivot_and_pour", "move_blocker") and not holding_after:
                 self.primitives.release_and_clear_view()
 
         return EpisodeTrace(
