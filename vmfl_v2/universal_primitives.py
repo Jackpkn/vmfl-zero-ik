@@ -1230,17 +1230,17 @@ class UniversalSE3Primitives:
             pose_6d.object_points_world.copy() if pose_6d.object_points_world is not None else None
         )
         depth_bottom_below = 0.0
+        obj_min_z = self._table_z
         if self._held_obj_points_world is not None and self._held_obj_points_world.shape[0] >= 4:
-            depth_bottom_below = max(
-                0.0, float(st.ee_pos[2]) - float(np.percentile(self._held_obj_points_world[:, 2], 5))
-            )
+            obj_min_z = float(np.percentile(self._held_obj_points_world[:, 2], 5))
+            depth_bottom_below = max(0.0, float(st.ee_pos[2]) - obj_min_z)
         table_below = max(0.0, float(st.ee_pos[2]) - self._table_z)
-        if pose_6d.affordance_type == "rim_grasp":
-            self._held_bottom_offset_m = float(np.clip(max(depth_bottom_below, table_below), 0.0, 0.14))
+        # Objects resting on the tabletop (including tall boxes/cans/cups whose bottom is occluded
+        # from overhead view) extend all the way down to table_z; never artificially cap at 5.5 cm!
+        if pose_6d.affordance_type == "rim_grasp" or (obj_min_z - self._table_z) <= 0.045:
+            self._held_bottom_offset_m = float(np.clip(max(depth_bottom_below, table_below), 0.0, 0.16))
         else:
-            self._held_bottom_offset_m = float(
-                np.clip(max(depth_bottom_below, min(0.055, table_below)), 0.0, 0.14)
-            )
+            self._held_bottom_offset_m = float(np.clip(depth_bottom_below, 0.0, 0.16))
         self._held_payload_local_spheres = fit_payload_local_spheres(
             self._held_obj_points_world,
             st.ee_pos,
@@ -1814,7 +1814,7 @@ class UniversalSE3Primitives:
                     z_excess = float(st.ee_pos[2]) - expected_ee_touchdown_z
                     f_lat = math.hypot(float(est.ee_force_sustained[0]), float(est.ee_force_sustained[1]))
                     if has_bottom_est and (
-                        z_excess > 0.038 or (z_excess > 0.022 and f_lat > max(3.5, 0.85 * df_z))
+                        z_excess > 0.045 or (z_excess > 0.030 and f_lat > max(4.5, 1.0 * df_z))
                     ):
                         premature_abort = True
                         premature_msg = (

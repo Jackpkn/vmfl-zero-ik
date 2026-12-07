@@ -288,3 +288,72 @@ def test_physical_premature_contact_aborts_release_without_dropping_cup() -> Non
     st_after = boundary.get_proprioception()
     assert st_after.finger_width_m > 0.006, f"Dropped cup_a! jaw_width={st_after.finger_width_m*1000:.1f} mm"
     assert float(env.body_pos("cup_a_glass")[2]) > 0.11, "Cup A should still be lifted safely in gripper!"
+
+
+def test_tall_green_object_placed_into_yellow_bowl_releases_cleanly() -> None:
+    """Tall 11 cm object placed into hollow bowl centers on cavity floor, touches down, and releases cleanly."""
+    bowl_xy = (0.56, 0.14)
+    src_xy = (0.43, -0.14)
+    env = Sim2RealWorkcellEnv(
+        [
+            ZooPlacement(
+                "heavy_vs_hollow_box",
+                "green_",
+                (src_xy[0], src_xy[1], 0.0),
+                params={"rgba": (0.15, 0.72, 0.25, 1.0), "half_extents": (0.024, 0.024, 0.055), "mass_kg": 0.22},
+            )
+        ],
+        include_target_bowl=True,
+        target_bowl_pos=bowl_xy,
+        seed=42,
+        timestep=0.002,
+    )
+    env.reset(q_init=np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905]), settle_steps=25)
+    boundary = RealRobotSensorBoundary(env)
+
+    class _GreenIntoBowlBackend(VLMReasonerBackend):
+        @property
+        def name(self) -> str:
+            return "green_into_bowl_test"
+
+        def decide_next_action(self, **kw: Any) -> VLMPlanDecision:
+            t = int(kw["step_index"])
+            soms = kw.get("som_detections", [])
+            if t == 0:
+                d = min(soms, key=lambda x: float(np.linalg.norm(np.asarray(x["center_xyz_m"][:2]) - np.asarray(src_xy))))
+                return VLMPlanDecision(
+                    reasoning="Grasp the tall green object.",
+                    primitive="approach_and_grasp",
+                    target_id=int(d["id"]),
+                    affordance_type="body_pinch",
+                )
+            if t == 1:
+                d = min(soms, key=lambda x: float(np.linalg.norm(np.asarray(x["center_xyz_m"][:2]) - np.asarray(bowl_xy))))
+                return VLMPlanDecision(
+                    reasoning="Place the tall green object inside the yellow bowl.",
+                    primitive="guarded_transport_and_place",
+                    target_id=int(d["id"]),
+                    affordance_type="flat_surface",
+                )
+            return VLMPlanDecision(reasoning="Placed cleanly inside bowl.", primitive="DONE")
+
+    agent = ClosedLoopPhysicalReasoner(
+        boundary,
+        _GreenIntoBowlBackend(),
+        img_width=240,
+        img_height=180,
+        enable_auto_extrinsic_cal=False,
+    )
+    trace = agent.run_task("Pick the green object and put it into the yellow tub.", max_turns=4)
+
+    assert trace.status == "DONE"
+    assert trace.interrupts_encountered == []
+    place_turn = trace.turns[1]
+    assert place_turn.synthesized_pose is not None
+    assert float(np.linalg.norm(place_turn.synthesized_pose.position[:2] - np.asarray(bowl_xy))) < 0.020
+    assert place_turn.execution is not None and place_turn.execution.success
+    assert place_turn.execution.jaw_width_m >= 0.072, "Gripper failed to release object inside bowl!"
+
+    end_pos = env.body_pos("green_box")
+    assert float(np.linalg.norm(end_pos[:2] - np.asarray(bowl_xy))) < 0.045
+

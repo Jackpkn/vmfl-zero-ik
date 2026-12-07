@@ -741,6 +741,28 @@ class RGBDAffordanceSynthesizer:
                     surf_pts = surf_pts[low_mask]
 
             pos = np.median(surf_pts, axis=0)
+
+            # Hollow container / tub / bowl cavity centering (pure 3D geometry, zero color):
+            # When the VLM boxes a bowl/tub/open tray from an oblique overhead view, outside
+            # tabletop corners skew `np.median(surf_pts)` onto the near rim. Detect enclosing walls
+            # surrounding a genuinely lower hollow interior floor and snap to the true cavity center!
+            h_box_all = plane.signed_height(pts_all)
+            wall_pts = pts_all[h_box_all > max(0.025, h_low + 0.022)]
+            if wall_pts.shape[0] >= 15:
+                w_lo = np.percentile(wall_pts[:, :2], 5, axis=0)
+                w_hi = np.percentile(wall_pts[:, :2], 95, axis=0)
+                w_span = w_hi - w_lo
+                if float(min(w_span[0], w_span[1])) >= 0.075:
+                    cav_xy = 0.5 * (w_lo + w_hi)
+                    core_r = min(0.035, 0.30 * float(min(w_span[0], w_span[1])))
+                    in_core = np.hypot(pts_all[:, 0] - cav_xy[0], pts_all[:, 1] - cav_xy[1]) <= core_r
+                    if int(np.sum(in_core)) >= 6:
+                        h_wall_p90 = float(np.percentile(plane.signed_height(wall_pts), 90))
+                        h_core_med = float(np.median(h_box_all[in_core]))
+                        if h_core_med < (h_wall_p90 - 0.020):
+                            z_cav = float(np.median(pts_all[in_core, 2]))
+                            pos = np.array([float(cav_xy[0]), float(cav_xy[1]), z_cav], dtype=np.float64)
+                            surf_pts = pts_all[in_core]
             # Estimate local surface normal from SVD of local patch
             if surf_pts.shape[0] >= 6:
                 centered = surf_pts - pos[None, :]
