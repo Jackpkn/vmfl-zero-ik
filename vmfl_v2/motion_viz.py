@@ -275,14 +275,15 @@ def _add_ring(
     return idx
 
 
-def render_motion_viz_into_scene(user_scn: Any, state: MotionVizState) -> int:
-    """Populate MuJoCo passive viewer ``user_scn`` with live planning, obstacle, and force overlays."""
+def render_motion_viz_into_scene(user_scn: Any, state: MotionVizState, *, append: bool = False) -> int:
+    """Populate MuJoCo viewer ``user_scn`` or offscreen ``Renderer.scene`` with live trajectory overlays."""
     snap = state.snapshot()
     if not snap["enabled"]:
-        user_scn.ngeom = 0
-        return 0
+        if not append:
+            user_scn.ngeom = 0
+        return int(user_scn.ngeom) if append else 0
 
-    idx = 0
+    idx = int(user_scn.ngeom) if append else 0
 
     # 1. Planned 3D trajectory (cyan = Harmonic PDE, gold = RRT-Connect, violet = fold arc)
     path = snap["planned_path_xyz"]

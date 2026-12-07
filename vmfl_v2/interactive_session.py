@@ -319,7 +319,7 @@ class InteractiveRobotSession:
         self.max_turns = int(max_turns)
         self.record_path = record_path
         self.video_stride = int(video_stride)
-        self.viz = MotionVizState(enabled=bool(enable_viz and not headless))
+        self.viz = MotionVizState(enabled=bool(enable_viz and (not headless or bool(record_path))))
 
         self.env: Any = None
         self.boundary: RealRobotSensorBoundary | None = None
@@ -352,6 +352,7 @@ class InteractiveRobotSession:
                 task_prompt=f"Interactive {self.scene_opts.scene}",
                 backend_name=self.backend.name,
                 step_stride=self.video_stride,
+                viz=self.viz,
             )
             self.recorder.start()
 
@@ -387,6 +388,8 @@ class InteractiveRobotSession:
     def execute_user_task(self, task_prompt: str, *, max_turns: int | None = None) -> EpisodeTrace:
         assert self.agent is not None
         turns_cap = int(self.max_turns if max_turns is None else max_turns)
+        if self.recorder is not None:
+            self.recorder.set_task_prompt(task_prompt, hold_frames=12)
 
         def _on_decision(turn: int, dec: VLMPlanDecision) -> None:
             tid_str = f" id=[{dec.target_id}]" if dec.target_id is not None else ""
