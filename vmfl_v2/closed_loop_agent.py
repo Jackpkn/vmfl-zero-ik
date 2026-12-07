@@ -423,6 +423,11 @@ class ClosedLoopPhysicalReasoner:
                 # Resolve Set-of-Mark target_id -> 3D-grounded 2D box (keeps explicit box for sub-parts like handles)
                 resolved_box = decision.box_yxyx
                 if decision.target_id is not None:
+                    if decision.affordance_type == "handle_pull" and resolved_box is None:
+                        raise ValueError(
+                            "handle_pull targets a protruding handle sub-part, not a whole-structure Set-of-Mark badge. "
+                            "Set target_id to null and provide a tight box_yxyx strictly around the protruding handle bar in Image 1."
+                        )
                     if decision.target_id in som_by_id:
                         if resolved_box is None or decision.affordance_type != "handle_pull":
                             resolved_box = som_by_id[decision.target_id].box_yxyx

@@ -635,4 +635,40 @@ def test_amazon_bedrock_vlm_backend_converse_dual_view_and_caching() -> None:
     assert client.meta.service_model.service_name == "bedrock-runtime"
     assert client.meta.region_name == "ap-south-1"
 
+    # Verify automatic temperature-omission retry for models like Kimi K3.1 that reject `temperature`
+    class _FakeNoTempError(Exception):
+        response = {
+            "Error": {
+                "Code": "ValidationException",
+                "Message": "This model doesn't support the temperature field. Remove temperature and try again.",
+            }
+        }
+
+    br_kimi = AmazonBedrockVLMBackend(model="global.moonshotai.kimi-k3.1", region="ap-south-1")
+    kimi_client = MagicMock()
+    kimi_client.converse.side_effect = [
+        _FakeNoTempError(),
+        {
+            "output": {
+                "message": {
+                    "content": [
+                        {"text": json.dumps({"reasoning": "All done.", "primitive": "DONE"})}
+                    ]
+                }
+            }
+        },
+    ]
+    br_kimi._client = kimi_client
+    dec_k = br_kimi.decide_next_action(
+        rgb=rgb,
+        task_prompt="Check status",
+        image_axes=axes,
+        proprio_summary=proprio,
+    )
+    assert dec_k.primitive == "DONE"
+    assert kimi_client.converse.call_count == 2
+    assert "temperature" not in kimi_client.converse.call_args.kwargs["inferenceConfig"]
+    assert "global.moonshotai.kimi-k3.1" in br_kimi._no_temp_models
+
+
 

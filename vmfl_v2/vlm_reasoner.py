@@ -1086,10 +1086,13 @@ class AmazonBedrockVLMBackend(VLMReasonerBackend):
     """
 
     DEFAULT_MODELS: tuple[str, ...] = (
+        "global.moonshotai.kimi-k3.1",
+        "qwen.qwen3-vl-235b-a22b",
+        "moonshotai.kimi-k2.5",
         "global.anthropic.claude-sonnet-4-6",
         "global.anthropic.claude-opus-4-6-v1",
-        "apac.anthropic.claude-sonnet-4-20250514-v1:0",
         "apac.amazon.nova-pro-v1:0",
+        "google.gemma-3-27b-it",
     )
 
     def __init__(
@@ -1113,6 +1116,9 @@ class AmazonBedrockVLMBackend(VLMReasonerBackend):
         self.max_tokens = int(max_tokens)
         self._client: Any = None
         self._last_served_model: str = self.model
+        self._blocked_models: set[str] = set()
+        self._no_temp_models: set[str] = set()
+        self._no_cache_models: set[str] = set()
 
     @staticmethod
     def _detect_aws_region() -> str:
@@ -1227,24 +1233,34 @@ class AmazonBedrockVLMBackend(VLMReasonerBackend):
             )
         content.append({"text": user_text})
 
-        candidates = [self.model] if self._explicit_model else [self.model] + [
-            m for m in self.DEFAULT_MODELS if m != self.model
-        ]
+        if self._explicit_model:
+            candidates = [self.model]
+        else:
+            raw_cands = [self._last_served_model, self.model] + list(self.DEFAULT_MODELS)
+            seen: set[str] = set()
+            candidates = []
+            for m in raw_cands:
+                if m not in seen and m not in self._blocked_models:
+                    seen.add(m)
+                    candidates.append(m)
+            if not candidates:
+                candidates = [self.model]
 
         last_err = ""
         for cand_model in candidates:
-            use_cache = self.enable_cache
-            for cache_try in range(2):
+            use_cache = self.enable_cache and (cand_model not in self._no_cache_models)
+            use_temp = cand_model not in self._no_temp_models
+            for _ in range(3):
                 system_blocks = self._build_system_blocks(cand_model, enable_cache=use_cache)
+                inf_cfg: dict[str, Any] = {"maxTokens": self.max_tokens}
+                if use_temp:
+                    inf_cfg["temperature"] = 0.1
                 try:
                     resp = client.converse(
                         modelId=cand_model,
                         system=system_blocks,
                         messages=[{"role": "user", "content": content}],
-                        inferenceConfig={
-                            "maxTokens": self.max_tokens,
-                            "temperature": 0.1,
-                        },
+                        inferenceConfig=inf_cfg,
                     )
                     self._last_served_model = cand_model
                     raw_text = self._extract_converse_text(resp)
@@ -1254,19 +1270,26 @@ class AmazonBedrockVLMBackend(VLMReasonerBackend):
                     err_code = str(err_resp.get("Error", {}).get("Code", "")) if isinstance(err_resp, dict) else ""
                     err_msg = str(err_resp.get("Error", {}).get("Message", str(exc))) if isinstance(err_resp, dict) else str(exc)
                     last_err = f"model={cand_model} ({err_code or type(exc).__name__}): {err_msg[:260]}"
-                    # Retry once without cachePoint if this model/region doesn't accept prompt caching
-                    if use_cache and cache_try == 0 and err_code == "ValidationException" and "cache" in err_msg.lower():
+                    low_msg = err_msg.lower()
+                    # Auto-adapt per-model Converse quirks (e.g., Kimi K3.1 forbids `temperature`, some regions omit `cachePoint`)
+                    if use_temp and err_code == "ValidationException" and "temperature" in low_msg:
+                        self._no_temp_models.add(cand_model)
+                        use_temp = False
+                        continue
+                    if use_cache and err_code == "ValidationException" and "cache" in low_msg:
+                        self._no_cache_models.add(cand_model)
                         use_cache = False
                         continue
                     # Do NOT fall back across models on credential/auth errors — surface clear fix instructions
                     if err_code in ("UnrecognizedClientException", "ExpiredTokenException") or any(
-                        tok in err_msg.lower() for tok in ("authentication failed", "expired", "reauthenticate", "aws login")
+                        tok in low_msg for tok in ("authentication failed", "expired", "reauthenticate", "aws login")
                     ):
                         raise RuntimeError(
                             f"Amazon Bedrock authentication failed ({last_err}). "
                             "Run `aws login` to refresh your AWS session or set a valid `AWS_BEARER_TOKEN_BEDROCK` in `.env`."
                         ) from exc
                     if err_code in ("ResourceNotFoundException", "AccessDeniedException", "ValidationException") and not self._explicit_model:
+                        self._blocked_models.add(cand_model)
                         break
                     raise RuntimeError(f"Amazon Bedrock Converse API failed ({last_err})") from exc
 
