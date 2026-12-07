@@ -490,7 +490,7 @@ def test_anthropic_and_openai_backends_and_prompt_purity() -> None:
     }
     anth = AnthropicClaudeBackend(model="claude-opus-4-6", api_key="sk-ant-test")
     assert anth.name == "anthropic:claude-opus-4-6"
-    with patch("vmfl_v2.vlm_reasoner.requests.post", return_value=mock_anth_resp) as post_mock:
+    with patch("vmfl_v2.vlm.anthropic.requests.post", return_value=mock_anth_resp) as post_mock:
         dec = anth.decide_next_action(
             rgb=rgb,
             aux_rgb=aux,
@@ -531,7 +531,7 @@ def test_anthropic_and_openai_backends_and_prompt_purity() -> None:
     oai = create_vlm_backend("openai", model="astra-vision", base_url="https://example.invalid/v1")
     assert isinstance(oai, OpenAICompatibleVLMBackend)
     oai._api_key = "sk-test"
-    with patch("vmfl_v2.vlm_reasoner.requests.post", side_effect=[mock_400, mock_200]) as post_mock:
+    with patch("vmfl_v2.vlm.openai_compat.requests.post", side_effect=[mock_400, mock_200]) as post_mock:
         dec2 = oai.decide_next_action(
             rgb=rgb,
             task_prompt="Insert peg",

@@ -212,7 +212,7 @@ def draw_som_overlay(
         return out
 
     if draw_text_fn is None:
-        from vmfl_v2.vlm_reasoner import _draw_text_3x5
+        from vmfl_v2.vlm.image_utils import _draw_text_3x5
 
         draw_text_fn = _draw_text_3x5
 
@@ -257,7 +257,7 @@ def _draw_digits_direct(
     color: tuple[int, int, int],
     scale: int = 2,
 ) -> None:
-    from vmfl_v2.vlm_reasoner import _DIGITS_3X5
+    from vmfl_v2.vlm.image_utils import _DIGITS_3X5
 
     h, w, _ = img.shape
     s = max(1, int(scale))
