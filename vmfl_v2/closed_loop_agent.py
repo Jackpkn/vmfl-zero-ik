@@ -39,6 +39,11 @@ from vmfl_v2.hand_eye_cal import (
     measure_ee_visual_residual,
 )
 from vmfl_v2.live_target_tracker import LiveRGBDTargetTracker
+from vmfl_v2.placement_safety import (
+    audit_placement_footprint,
+    filter_non_held_foreground_points,
+    project_world_disk_to_box_yxyx,
+)
 from vmfl_v2.rgbd_affordance import (
     GraspPose6D,
     RGBDAffordanceSynthesizer,
@@ -317,15 +322,34 @@ class ClosedLoopPhysicalReasoner:
                 "jaw_width_mm": round(float(proprio.finger_width_m) * 1000.0, 1),
                 "holding_object_likely": holding_likely,
             }
+            non_held_fg_pts = (
+                filter_non_held_foreground_points(
+                    pre_fg_pts,
+                    ee_pos=proprio.ee_pos,
+                    held_obj_points=self.primitives._held_obj_points_world,
+                    held_radius_m=self.primitives.held_object_centered_radius_m(),
+                )
+                if holding_likely
+                else pre_fg_pts
+            )
             if holding_likely:
+                held_rad_now = self.primitives.held_object_centered_radius_m()
                 slot_hint = self.find_free_placement_slot(
                     rgbd,
                     proprio,
                     table_plane_pre,
-                    precomputed_fg_pts=pre_fg_pts,
+                    held_payload_radius=held_rad_now,
+                    precomputed_fg_pts=non_held_fg_pts,
                 )
                 if slot_hint.is_valid:
                     proprio_summary["free_parking_slot_m"] = [round(float(x), 3) for x in slot_hint.world_xyz]
+                    free_box = project_world_disk_to_box_yxyx(
+                        rgbd,
+                        slot_hint.world_xyz,
+                        radius_m=max(0.032, held_rad_now),
+                    )
+                    if free_box is not None:
+                        proprio_summary["free_placement_box_yxyx"] = list(free_box)
 
             # 2. Ask pluggable VLM backend for next universal primitive (Dual-View + SoM + Scene Memory!)
             if on_turn_status is not None:
@@ -551,48 +575,140 @@ class ClosedLoopPhysicalReasoner:
                     )
 
                 elif prim == "guarded_transport_and_place":
-                    if resolved_box is None:
-                        raise ValueError("guarded_transport_and_place requires a target `target_id` or `box_yxyx`.")
-                    pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
-                        rgbd,
-                        resolved_box,
-                        affordance_type=decision.affordance_type or "flat_surface",
-                        proprio=proprio,
-                        table_plane=table_plane,
-                        direction_hint=decision.direction,
-                        extra_points_world=aux_fg_pts,
-                    )
-                    obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
-                        rgbd,
-                        proprio,
-                        table_plane,
-                        exclude_centers=[pose_6d.position, proprio.ee_pos],
-                        exclude_radius_m=0.025,
-                        exclude_cluster_points=self.primitives._held_obj_points_world,
-                        precomputed_fg_pts=pre_fg_pts,
-                    )
-                    place_tracker_fn = None
-                    if self.enable_live_tracking:
-                        place_tracker = LiveRGBDTargetTracker.from_vlm_box(
-                            self.boundary,
+                    if proprio.finger_width_m >= 0.074 or proprio.finger_width_m <= 0.002:
+                        raise ValueError(
+                            f"Cannot execute guarded_transport_and_place while gripper is empty "
+                            f"(jaw_width={proprio.finger_width_m*1000:.1f} mm); call approach_and_grasp first."
+                        )
+                    use_free_slot = bool(decision.params.get("use_free_slot", False))
+                    allow_stacking = bool(decision.params.get("allow_stacking", False))
+                    held_rad_c = self.primitives.held_object_centered_radius_m()
+                    if use_free_slot and resolved_box is None:
+                        slot_auto = self.find_free_placement_slot(
+                            rgbd,
+                            proprio,
+                            table_plane,
+                            held_payload_radius=held_rad_c,
+                            precomputed_fg_pts=non_held_fg_pts,
+                        )
+                        if not slot_auto.is_valid:
+                            exec_result = PhysicalExecutionResult(
+                                primitive="guarded_transport_and_place",
+                                event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
+                                success=False,
+                                message=(
+                                    "No unobstructed tabletop pocket with sufficient clearance for the held "
+                                    "object was found. Still holding object safely; clear a spot first."
+                                ),
+                                start_pos=proprio.ee_pos.copy(),
+                                end_pos=proprio.ee_pos.copy(),
+                                distance_moved_m=0.0,
+                                target_distance_m=0.0,
+                                peak_force_n=0.0,
+                                final_force_vec=np.zeros(3),
+                                estimated_payload_n=self.primitives._estimated_payload_n,
+                                refined_axis=None,
+                                jaw_width_m=proprio.finger_width_m,
+                                steps_taken=0,
+                                telemetry={"reason_code": "no_free_slot"},
+                            )
+                        else:
+                            R_place_auto = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+                            pose_6d = GraspPose6D(
+                                position=slot_auto.world_xyz.copy(),
+                                rotation=R_place_auto,
+                                approach_vector=R_place_auto[:, 2].copy(),
+                                gripper_width_m=0.076,
+                                affordance_type="flat_surface",
+                                object_extent_xyz=np.array([0.08, 0.08, 0.01], dtype=np.float64),
+                                object_top_z=float(slot_auto.world_xyz[2]),
+                                n_points=10,
+                                confidence=1.0,
+                            )
+                    else:
+                        if resolved_box is None:
+                            raise ValueError("guarded_transport_and_place requires a target `target_id` or `box_yxyx`.")
+                        pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                             rgbd,
                             resolved_box,
-                            pose_6d,
-                            table_plane,
-                            proprio,
-                            frame_transform_fn=(corr.apply if corr is not None else None),
+                            affordance_type=decision.affordance_type or "flat_surface",
+                            proprio=proprio,
+                            table_plane=table_plane,
+                            direction_hint=decision.direction,
+                            extra_points_world=aux_fg_pts,
                         )
-                        place_tracker_fn = place_tracker.update
+                        safety = audit_placement_footprint(
+                            rgbd,
+                            pose_6d.position,
+                            table_plane,
+                            held_radius_m=held_rad_c,
+                            other_fg_pts=non_held_fg_pts,
+                            proprio=proprio,
+                            workspace_xy_bounds=self.synthesizer.workspace_xy_bounds,
+                            allow_stacking=allow_stacking,
+                            targeted_object_id=decision.target_id,
+                        )
+                        if not safety.is_safe:
+                            exec_result = PhysicalExecutionResult(
+                                primitive="guarded_transport_and_place",
+                                event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
+                                success=False,
+                                message=safety.reason,
+                                start_pos=proprio.ee_pos.copy(),
+                                end_pos=proprio.ee_pos.copy(),
+                                distance_moved_m=0.0,
+                                target_distance_m=float(np.linalg.norm(pose_6d.position - proprio.ee_pos)),
+                                peak_force_n=0.0,
+                                final_force_vec=np.zeros(3),
+                                estimated_payload_n=self.primitives._estimated_payload_n,
+                                refined_axis=None,
+                                jaw_width_m=proprio.finger_width_m,
+                                steps_taken=0,
+                                telemetry={
+                                    "reason_code": safety.reason_code,
+                                    "occupied_max_height_cm": round(safety.occupied_max_height_m * 100.0, 1),
+                                    "surface_height_span_cm": round(safety.surface_height_span_m * 100.0, 1),
+                                    "min_clearance_cm": round(safety.min_clearance_m * 100.0, 1),
+                                    "suggested_box_yxyx": (
+                                        list(safety.suggested_box_yxyx)
+                                        if safety.suggested_box_yxyx is not None
+                                        else None
+                                    ),
+                                },
+                            )
 
-                    exec_result = self.primitives.guarded_transport_and_place(
-                        pose_6d,
-                        upright_lock=bool(decision.params.get("upright_lock", True)),
-                        touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
-                        obstacles=obstacles,
-                        esdf=scene_esdf,
-                        release_on_place=bool(decision.params.get("release_on_place", True)),
-                        goal_update_fn=place_tracker_fn,
-                    )
+                    if exec_result is None and pose_6d is not None:
+                        obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                            rgbd,
+                            proprio,
+                            table_plane,
+                            exclude_centers=[pose_6d.position, proprio.ee_pos],
+                            exclude_radius_m=0.025,
+                            exclude_cluster_points=self.primitives._held_obj_points_world,
+                            precomputed_fg_pts=non_held_fg_pts,
+                        )
+                        place_tracker_fn = None
+                        if self.enable_live_tracking and resolved_box is not None:
+                            place_tracker = LiveRGBDTargetTracker.from_vlm_box(
+                                self.boundary,
+                                rgbd,
+                                resolved_box,
+                                pose_6d,
+                                table_plane,
+                                proprio,
+                                frame_transform_fn=(corr.apply if corr is not None else None),
+                            )
+                            place_tracker_fn = place_tracker.update
+
+                        exec_result = self.primitives.guarded_transport_and_place(
+                            pose_6d,
+                            upright_lock=bool(decision.params.get("upright_lock", True)),
+                            touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
+                            obstacles=obstacles,
+                            esdf=scene_esdf,
+                            release_on_place=bool(decision.params.get("release_on_place", True)),
+                            goal_update_fn=place_tracker_fn,
+                        )
 
                 elif prim == "spiral_insert":
                     if resolved_box is None:
@@ -723,66 +839,95 @@ class ClosedLoopPhysicalReasoner:
 
                     if exec_result is None:
                         avoid_center = pose_6d.position[:2] if pose_6d is not None else proprio.ee_pos[:2]
+                        blocker_fg = filter_non_held_foreground_points(
+                            pre_fg_pts,
+                            ee_pos=proprio.ee_pos,
+                            held_obj_points=self.primitives._held_obj_points_world,
+                            held_radius_m=self.primitives.held_object_centered_radius_m(),
+                        )
                         slot = self.find_free_placement_slot(
                             rgbd,
                             proprio,
                             table_plane,
-                            precomputed_fg_pts=pre_fg_pts,
+                            held_payload_radius=self.primitives.held_object_centered_radius_m(),
+                            precomputed_fg_pts=blocker_fg,
                             avoid_xy=avoid_center,
                             avoid_radius_m=0.14,
                         )
-                        R_place = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
-                        slot_pose = GraspPose6D(
-                            position=slot.world_xyz.copy(),
-                            rotation=R_place,
-                            approach_vector=R_place[:, 2].copy(),
-                            gripper_width_m=0.076,
-                            affordance_type="flat_surface",
-                            object_extent_xyz=np.array([0.08, 0.08, 0.01], dtype=np.float64),
-                            object_top_z=float(slot.world_xyz[2]),
-                            n_points=10,
-                            confidence=1.0,
-                        )
-                        if not obstacles or scene_esdf is None:
-                            obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
-                                rgbd,
-                                proprio,
-                                table_plane,
-                                exclude_centers=[slot_pose.position, proprio.ee_pos],
-                                exclude_radius_m=0.025,
-                                exclude_cluster_points=self.primitives._held_obj_points_world,
-                                precomputed_fg_pts=pre_fg_pts,
+                        if not slot.is_valid:
+                            exec_result = PhysicalExecutionResult(
+                                primitive="move_blocker",
+                                event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
+                                success=False,
+                                message=(
+                                    f"No clear parking slot available (max clearance {slot.clearance_m*100:.1f} cm). "
+                                    "Still holding object safely; choose an explicit open destination."
+                                ),
+                                start_pos=grasp_res.start_pos if grasp_res is not None else proprio.ee_pos.copy(),
+                                end_pos=proprio.ee_pos.copy(),
+                                distance_moved_m=0.0,
+                                target_distance_m=0.0,
+                                peak_force_n=grasp_res.peak_force_n if grasp_res is not None else 0.0,
+                                final_force_vec=np.zeros(3),
+                                estimated_payload_n=self.primitives._estimated_payload_n,
+                                refined_axis=None,
+                                jaw_width_m=proprio.finger_width_m,
+                                steps_taken=grasp_res.steps_taken if grasp_res is not None else 0,
+                                telemetry={"slot_valid": False, "clearance_cm": round(slot.clearance_m * 100.0, 1)},
                             )
-                        place_res = self.primitives.guarded_transport_and_place(
-                            slot_pose,
-                            upright_lock=True,
-                            touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
-                            obstacles=obstacles,
-                            esdf=scene_esdf,
-                            release_on_place=True,
-                        )
-                        total_steps_extra = grasp_res.steps_taken if grasp_res is not None else 0
-                        exec_result = PhysicalExecutionResult(
-                            primitive="move_blocker",
-                            event=place_res.event,
-                            success=place_res.success,
-                            message=(
-                                f"Relocated blocker to edge slot {slot.world_xyz.round(3).tolist()} "
-                                f"(clr={slot.clearance_m*100:.1f} cm): {place_res.message}"
-                            ),
-                            start_pos=grasp_res.start_pos if grasp_res is not None else place_res.start_pos,
-                            end_pos=place_res.end_pos,
-                            distance_moved_m=place_res.distance_moved_m,
-                            target_distance_m=place_res.target_distance_m,
-                            peak_force_n=max(grasp_res.peak_force_n if grasp_res is not None else 0.0, place_res.peak_force_n),
-                            final_force_vec=place_res.final_force_vec,
-                            estimated_payload_n=place_res.estimated_payload_n,
-                            refined_axis=None,
-                            jaw_width_m=place_res.jaw_width_m,
-                            steps_taken=total_steps_extra + place_res.steps_taken,
-                            telemetry={"slot_xyz": slot.world_xyz.round(3).tolist(), "slot_valid": slot.is_valid},
-                        )
-                        pose_6d = slot_pose
+                        else:
+                            R_place = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+                            slot_pose = GraspPose6D(
+                                position=slot.world_xyz.copy(),
+                                rotation=R_place,
+                                approach_vector=R_place[:, 2].copy(),
+                                gripper_width_m=0.076,
+                                affordance_type="flat_surface",
+                                object_extent_xyz=np.array([0.08, 0.08, 0.01], dtype=np.float64),
+                                object_top_z=float(slot.world_xyz[2]),
+                                n_points=10,
+                                confidence=1.0,
+                            )
+                            if not obstacles or scene_esdf is None:
+                                obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
+                                    rgbd,
+                                    proprio,
+                                    table_plane,
+                                    exclude_centers=[slot_pose.position, proprio.ee_pos],
+                                    exclude_radius_m=0.025,
+                                    exclude_cluster_points=self.primitives._held_obj_points_world,
+                                    precomputed_fg_pts=blocker_fg,
+                                )
+                            place_res = self.primitives.guarded_transport_and_place(
+                                slot_pose,
+                                upright_lock=True,
+                                touchdown_force=float(decision.params.get("touchdown_force", 2.0)),
+                                obstacles=obstacles,
+                                esdf=scene_esdf,
+                                release_on_place=True,
+                            )
+                            total_steps_extra = grasp_res.steps_taken if grasp_res is not None else 0
+                            exec_result = PhysicalExecutionResult(
+                                primitive="move_blocker",
+                                event=place_res.event,
+                                success=place_res.success,
+                                message=(
+                                    f"Relocated blocker to edge slot {slot.world_xyz.round(3).tolist()} "
+                                    f"(clr={slot.clearance_m*100:.1f} cm): {place_res.message}"
+                                ),
+                                start_pos=grasp_res.start_pos if grasp_res is not None else place_res.start_pos,
+                                end_pos=place_res.end_pos,
+                                distance_moved_m=place_res.distance_moved_m,
+                                target_distance_m=place_res.target_distance_m,
+                                peak_force_n=max(grasp_res.peak_force_n if grasp_res is not None else 0.0, place_res.peak_force_n),
+                                final_force_vec=place_res.final_force_vec,
+                                estimated_payload_n=place_res.estimated_payload_n,
+                                refined_axis=None,
+                                jaw_width_m=place_res.jaw_width_m,
+                                steps_taken=total_steps_extra + place_res.steps_taken,
+                                telemetry={"slot_xyz": slot.world_xyz.round(3).tolist(), "slot_valid": slot.is_valid},
+                            )
+                            pose_6d = slot_pose
 
                 elif prim == "pivot_and_pour":
                     if resolved_box is None:

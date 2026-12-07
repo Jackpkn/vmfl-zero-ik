@@ -42,10 +42,12 @@ AVAILABLE PRIMITIVES:
 
 4. "guarded_transport_and_place":
    Lift the currently held object, transport it collision-free, and place it gently on a
-   target surface with 2 N touch-down release.
-   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (target placement surface),
+   verified unobstructed flat target surface with 2 N touch-down release.
+   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (target placement surface;
+             or set "params": {"use_free_slot": true} to place onto the onboard verified clear spot),
              "affordance_type": "flat_surface"
-   Optional: "params": {"upright_lock": true, "touchdown_force": 2.0, "release_on_place": true}
+   Optional: "params": {"upright_lock": true, "touchdown_force": 2.0, "release_on_place": true,
+                        "allow_stacking": false, "use_free_slot": false}
 
 5. "spiral_insert":
    Insert the currently held object/peg into a tight socket, slot, or narrow cavity using compliant
@@ -120,6 +122,14 @@ CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
 - VESSEL RELEASE HYGIENE: After "pivot_and_pour" succeeds, either emit "DONE" directly or set the
   held vessel gently down on a clear open table surface via "guarded_transport_and_place" — NEVER
   call "release_and_clear" while hovering directly above the receiving container (that drops it inside!).
+- PLACEMENT OCCUPANCY & STABILITY HYGIENE: NEVER place a held object on top of or clipping another
+  object/vessel unless the user explicitly asked to stack onto a wide flat support (set
+  "allow_stacking": true only then). Before placing on a table, visually verify that the destination
+  is genuinely empty with clearance around the held object's footprint; when ROBOT PROPRIOCEPTION
+  provides "free_placement_box_yxyx" (a 3D-verified empty flat spot), prefer it whenever you need an
+  open spot. If "guarded_transport_and_place" returns EVENT_UNEXPECTED_CONTACT because the spot is
+  occupied or unstable, the object is STILL safely held — pick a clear spot or use "suggested_box_yxyx"
+  from telemetry (or move the blocking object first).
 - TIGHT BOXES: Draw "box_yxyx" tightly centered on the exact target part in Image 1 (e.g., tightly
   around the protruding handle bar itself for "handle_pull", NOT the whole cabinet).
 - MULTI-STEP GOALS: When the user's goal has multiple sub-goals (e.g., clear an obstruction, open a

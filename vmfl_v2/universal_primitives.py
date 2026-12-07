@@ -257,6 +257,7 @@ class UniversalSE3Primitives:
         self._estimated_payload_n: float = 0.0
         self._last_grasp_spout_height_m: float = 0.024
         self._last_grasp_radius_m: float = 0.028
+        self._held_bottom_offset_m: float = 0.0
         self._held_obj_center_offset_local: np.ndarray = np.zeros(3, dtype=np.float64)
         self._held_payload_local_spheres: list[tuple[np.ndarray, float]] = []
         self._held_obj_points_world: np.ndarray | None = None
@@ -269,12 +270,21 @@ class UniversalSE3Primitives:
         self.reset_internal_state()
 
     def held_payload_radius_m(self) -> float:
-        """Effective lateral collision radius [m] of currently held payload (from local spheres)."""
+        """Effective lateral collision radius [m] of currently held payload around EE."""
         if self._held_payload_local_spheres:
             return float(
                 max(float(np.linalg.norm(p[:2])) + float(r) for p, r in self._held_payload_local_spheres)
             )
         return float(max(0.032, self._last_grasp_radius_m))
+
+    def held_object_centered_radius_m(self) -> float:
+        """True horizontal base footprint radius [m] of held object around its own center."""
+        if self._held_obj_points_world is not None and self._held_obj_points_world.shape[0] >= 6:
+            xy = self._held_obj_points_world[:, :2]
+            ctr = np.median(xy, axis=0)
+            r_p92 = float(np.percentile(np.hypot(xy[:, 0] - ctr[0], xy[:, 1] - ctr[1]), 92))
+            return float(np.clip(r_p92, 0.020, 0.090))
+        return float(np.clip(self._last_grasp_radius_m, 0.020, 0.085))
 
     def set_table_z(self, table_z_m: float) -> None:
         """Update live support-surface elevation from RANSAC depth plane (zero hardcoding!)."""
@@ -292,6 +302,7 @@ class UniversalSE3Primitives:
             self.sysid.reset()
         self._held_grip_half_m = min(0.04, max(0.0, 0.5 * st.finger_width_m))
         self._estimated_payload_n = 0.0
+        self._held_bottom_offset_m = 0.0
         self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
         self._held_payload_local_spheres = []
         self._held_obj_points_world = None
@@ -1201,6 +1212,18 @@ class UniversalSE3Primitives:
         self._held_obj_points_world = (
             pose_6d.object_points_world.copy() if pose_6d.object_points_world is not None else None
         )
+        depth_bottom_below = 0.0
+        if self._held_obj_points_world is not None and self._held_obj_points_world.shape[0] >= 4:
+            depth_bottom_below = max(
+                0.0, float(st.ee_pos[2]) - float(np.percentile(self._held_obj_points_world[:, 2], 5))
+            )
+        table_below = max(0.0, float(st.ee_pos[2]) - self._table_z)
+        if pose_6d.affordance_type == "rim_grasp":
+            self._held_bottom_offset_m = float(np.clip(max(depth_bottom_below, table_below), 0.0, 0.14))
+        else:
+            self._held_bottom_offset_m = float(
+                np.clip(max(depth_bottom_below, min(0.055, table_below)), 0.0, 0.14)
+            )
         self._held_payload_local_spheres = fit_payload_local_spheres(
             self._held_obj_points_world,
             st.ee_pos,
@@ -1588,7 +1611,7 @@ class UniversalSE3Primitives:
         p_meas = st.ee_pos.copy()
         K_meas = np.diag([75.0, 75.0, 95.0])
         fz_hover = max(0.0, -float(est.ee_force_sustained[2])) if est.ready else 0.0
-        for _ in range(140):
+        for _ in range(self._steps(140)):
             if est.ready:
                 fz_hover = 0.90 * fz_hover + 0.10 * float(np.clip(-est.ee_force_sustained[2], 0.0, 24.0))
             v_des = np.clip(4.0 * (p_meas - st.ee_pos), -0.05, 0.05)
@@ -1721,9 +1744,15 @@ class UniversalSE3Primitives:
         K_place = np.diag([85.0, 85.0, 75.0])
         desc_goal = np.array([float(ee_place_xy[0]), float(ee_place_xy[1]), float(live_place_target[2])], dtype=np.float64)
         desc_goal[2] = max(tz + 0.018, float(desc_goal[2]))
+        expected_ee_touchdown_z = float(live_place_target[2]) + float(self._held_bottom_offset_m)
+        has_bottom_est = (self._held_bottom_offset_m > 0.005) or (self._held_obj_points_world is not None)
         touchdown_detected = False
         touchdown_n = 0.0
-        for step in range(2000):
+        premature_abort = False
+        premature_msg = ""
+        desc_max_steps = self._steps(2000)
+        desc_min_step = self._steps(40)
+        for step in range(desc_max_steps):
             if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(100)) == 0):
                 if float(st.ee_pos[2] - desc_goal[2]) > 0.045:
                     upd_desc = goal_update_fn(st)
@@ -1732,6 +1761,7 @@ class UniversalSE3Primitives:
                         new_xy = live_place_target[:2] - obj_center_shift_w[:2]
                         desc_goal[0] = float(new_xy[0])
                         desc_goal[1] = float(new_xy[1])
+                        expected_ee_touchdown_z = float(live_place_target[2]) + float(self._held_bottom_offset_m)
             err = desc_goal - st.ee_pos
             if err[2] > -0.004 and float(np.linalg.norm(err[:2])) < 0.015:
                 break
@@ -1759,25 +1789,97 @@ class UniversalSE3Primitives:
             )
             st, est = self._step_physics(tau, grip_cmd)
             total_steps += 1
-            if est.ready and step > 40:
+            if est.ready and step > desc_min_step:
                 # Upward contact force above the suspended payload weight baseline
                 df_z = float(est.ee_force_sustained[2]) + payload_n
                 peak_f = max(peak_f, abs(df_z))
                 if df_z >= touchdown_force:
+                    z_excess = float(st.ee_pos[2]) - expected_ee_touchdown_z
+                    f_lat = math.hypot(float(est.ee_force_sustained[0]), float(est.ee_force_sustained[1]))
+                    if has_bottom_est and (
+                        z_excess > 0.038 or (z_excess > 0.022 and f_lat > max(3.5, 0.85 * df_z))
+                    ):
+                        premature_abort = True
+                        premature_msg = (
+                            f"Aborted placement release: premature contact {z_excess*100:.1f} cm above "
+                            f"target surface (fz={df_z:.1f} N, lateral={f_lat:.1f} N) — another object is "
+                            f"occupying or obstructing this spot. Still holding object safely; choose a clear surface."
+                        )
+                        break
                     touchdown_detected = True
                     touchdown_n = df_z
                     break
 
+        if premature_abort:
+            # Keep grip securely closed and retreat cleanly back to hover clearance (never drop on another object!)
+            abort_lift = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
+            abort_lift[2] = min(tz + 0.40, float(abort_lift[2]))
+            _, st, est, _, n_ab = self._harmonic_transit(
+                abort_lift,
+                R_carry,
+                obstacles=(),
+                grip_half_m=grip_cmd,
+                max_speed=0.14,
+                pos_tol_m=0.015,
+                max_steps=self._steps(900),
+                f_comp=f_comp,
+                kp_ori=64.0 if upright_lock else 46.0,
+            )
+            total_steps += n_ab
+            return PhysicalExecutionResult(
+                primitive="guarded_transport_and_place",
+                event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
+                success=False,
+                message=premature_msg,
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(target_pose_6d.position - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=payload_n,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+                telemetry={
+                    "touchdown_detected": False,
+                    "premature_contact_aborted": True,
+                    "upright_lock": upright_lock,
+                },
+            )
+
         if release_on_place:
-            # +8 ms settle at zero velocity then crisp open & vertical retreat
-            st, est = self._compliant_hold(steps=8, grip_half_m=grip_cmd, f_comp=np.zeros(3))
+            # Smooth zero-velocity settle before gradual jaw opening so cups/vessels never bounce or slip
+            settle_steps = self._steps(45)
+            st, est = self._compliant_hold(steps=settle_steps, grip_half_m=grip_cmd, f_comp=0.35 * f_comp)
             self._held_grip_half_m = 0.04
             self._estimated_payload_n = 0.0
+            self._held_bottom_offset_m = 0.0
             self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
             self._held_payload_local_spheres = []
             self._held_obj_points_world = None
-            st, est = self._compliant_hold(steps=self._steps(120), grip_half_m=0.04, f_comp=np.zeros(3))
-            total_steps += 128
+            open_steps = self._steps(140)
+            p_rel = st.ee_pos.copy()
+            K_rel = np.diag([45.0, 45.0, 55.0])
+            for o_step in range(open_steps):
+                frac = min(1.0, (o_step + 1) / float(max(open_steps, 1)))
+                g_open = grip_cmd + frac * (0.04 - grip_cmd)
+                v_des = np.clip(3.5 * (p_rel - st.ee_pos), -0.04, 0.04)
+                tau = self.controller.compute_torque(
+                    q=st.q,
+                    qdot=st.qdot,
+                    ee_rot=st.ee_rot,
+                    Jp=st.Jp,
+                    Jr=st.Jr,
+                    M=st.M,
+                    h_bias=st.h_bias,
+                    v_des=v_des,
+                    K_spd=K_rel,
+                    R_des=R_carry,
+                    kp_ori_override=45.0,
+                )
+                st, est = self._step_physics(tau, g_open)
+            total_steps += settle_steps + open_steps
             retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
             retreat_goal[2] = min(tz + 0.40, float(retreat_goal[2]))
             _, st, est, _, n_ret = self._harmonic_transit(
@@ -1787,7 +1889,7 @@ class UniversalSE3Primitives:
                 grip_half_m=0.04,
                 max_speed=0.18,
                 pos_tol_m=0.015,
-                max_steps=900,
+                max_steps=self._steps(900),
             )
             total_steps += n_ret
 
@@ -3107,6 +3209,7 @@ class UniversalSE3Primitives:
         tz = self._table_z
         self._held_grip_half_m = 0.04
         self._estimated_payload_n = 0.0
+        self._held_bottom_offset_m = 0.0
         self._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
         self._held_payload_local_spheres = []
         self._held_obj_points_world = None
