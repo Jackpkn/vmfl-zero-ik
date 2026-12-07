@@ -452,3 +452,112 @@ def test_cropped_overhead_projection_and_top_level_param_hoisting() -> None:
     assert dec.params.get("allow_stacking") is True
 
 
+def test_local_hover_ortho_yaw_retry_and_no_home_reset_on_grasp_miss() -> None:
+    """Blocked grasp auto-retries orthogonal yaw in hover; missed grasp stays in local hover instead of resetting home."""
+    env = Sim2RealWorkcellEnv(
+        [
+            ZooPlacement("heavy_vs_hollow_box", "tgt_", (0.46, 0.00, 0.0), params={"half_extents": (0.025, 0.025, 0.055), "mass_kg": 0.20}),
+            ZooPlacement("heavy_vs_hollow_box", "blkL_", (0.46, -0.057, 0.0), params={"half_extents": (0.025, 0.025, 0.065), "mass_kg": 2.5}),
+            ZooPlacement("heavy_vs_hollow_box", "blkR_", (0.46, +0.057, 0.0), params={"half_extents": (0.025, 0.025, 0.065), "mass_kg": 2.5}),
+        ],
+        include_target_bowl=False,
+        seed=42,
+        timestep=0.002,
+    )
+    env.reset(q_init=np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905]), settle_steps=20)
+    boundary = RealRobotSensorBoundary(env)
+    prims = UniversalSE3Primitives(boundary)
+
+    # 1. Forced Y-axis grasp hits side blockers -> lifts locally, rotates +90 deg in hover, grasps cleanly!
+    R_y = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    p_blocked = GraspPose6D(
+        position=np.array([0.46, 0.00, 0.085], dtype=np.float64),
+        rotation=R_y,
+        approach_vector=R_y[:, 2].copy(),
+        gripper_width_m=0.078,
+        affordance_type="body_pinch",
+        object_extent_xyz=np.array([0.05, 0.05, 0.11]),
+        object_top_z=0.11,
+        n_points=50,
+        confidence=1.0,
+    )
+    res_retry = prims.approach_and_grasp(p_blocked)
+    assert res_retry.success, f"Local orthogonal yaw retry failed: {res_retry.message}"
+    assert res_retry.telemetry.get("retried_orthogonal_yaw") is True
+    assert 0.044 <= res_retry.jaw_width_m <= 0.055
+
+    # 2. Closed-loop missed grasp stays in local hover right beside target (NOT reset all the way to home!)
+    env2 = Sim2RealWorkcellEnv(
+        [ZooPlacement("heavy_vs_hollow_box", "blk_", (0.48, -0.14, 0.0), params={"half_extents": (0.025, 0.025, 0.05), "mass_kg": 0.20})],
+        include_target_bowl=False,
+        seed=42,
+        timestep=0.002,
+    )
+    env2.reset(q_init=np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905]), settle_steps=20)
+    b2 = RealRobotSensorBoundary(env2)
+    miss_xyz = np.array([0.52, -0.25, 0.02], dtype=np.float64)
+    rgbd_init = b2.capture_rgbd("overhead_cam", 240, 180)
+    miss_box = project_world_disk_to_box_yxyx(rgbd_init, miss_xyz, radius_m=0.025)
+    assert miss_box is not None
+    seen_ee_turn1: list[np.ndarray] = []
+
+    class _MissThenGraspBackend(VLMReasonerBackend):
+        @property
+        def name(self) -> str:
+            return "miss_then_grasp_local_hover"
+
+        def decide_next_action(self, **kw: Any) -> VLMPlanDecision:
+            t = int(kw["step_index"])
+            if t == 0:
+                return VLMPlanDecision("miss intentionally", "approach_and_grasp", box_yxyx=miss_box, affordance_type="body_pinch")
+            if t == 1:
+                seen_ee_turn1.append(np.asarray(kw["proprio_summary"]["ee_pos_m"], dtype=np.float64))
+                last_t = kw.get("last_telemetry") or {}
+                assert last_t.get("extra", {}).get("local_hover_backoff") is True
+                assert last_t.get("extra", {}).get("gripper_open_and_clear") is True
+                soms = kw.get("som_detections", [])
+                return VLMPlanDecision("grasp from local hover", "approach_and_grasp", target_id=int(soms[0]["id"]), affordance_type="body_pinch")
+            return VLMPlanDecision("done", "DONE")
+
+    agent = ClosedLoopPhysicalReasoner(b2, _MissThenGraspBackend(), img_width=240, img_height=180, enable_auto_extrinsic_cal=False)
+    trace = agent.run_task("Pick the block.", max_turns=4)
+    assert trace.status == "DONE"
+    assert len(seen_ee_turn1) == 1
+    # Arm stayed locally near the missed spot (NOT yanked 45+ cm back to observation home!)
+    assert float(np.linalg.norm(seen_ee_turn1[0][:2] - miss_xyz[:2])) < 0.16
+    assert trace.turns[1].execution is not None and trace.turns[1].execution.success
+
+
+def test_rotated_square_block_top_face_centering_avoids_corner_pinch() -> None:
+    """Oblique 6.2x6.2 cm square block rotated 25 deg centers on top face (<5 mm) and avoids corner pinch."""
+    from vmfl_v2.esdf_grid import extract_obb_obstacles_from_points
+    from vmfl_v2.som_overlay import build_som_detections
+
+    env = Sim2RealWorkcellEnv(
+        [
+            ZooPlacement("heavy_vs_hollow_box", "blk_", (0.448, 0.279, 0.0), yaw_deg=25.0, params={"half_extents": (0.031, 0.031, 0.055), "mass_kg": 0.20}),
+            ZooPlacement("heavy_vs_hollow_box", "box4_", (0.55, 0.20, 0.0), yaw_deg=0.0, params={"half_extents": (0.027, 0.027, 0.052), "mass_kg": 0.25}),
+        ],
+        include_target_bowl=False,
+        seed=42,
+        timestep=0.002,
+    )
+    env.reset(q_init=np.array([-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905]), settle_steps=20)
+    boundary = RealRobotSensorBoundary(env)
+    synth = RGBDAffordanceSynthesizer()
+    prims = UniversalSE3Primitives(boundary)
+    rgbd = boundary.capture_rgbd("overhead_cam", 280, 210)
+    proprio = boundary.get_proprioception()
+    plane = synth.estimate_table_plane_ransac(rgbd, proprio)
+    fg, _ = synth.extract_foreground_points(rgbd, proprio, plane)
+    obbs = extract_obb_obstacles_from_points(fg, pad_m=0.006, build_esdf=False)[0]
+    dets = build_som_detections(rgbd, obbs)
+    bd = min(dets, key=lambda d: float(np.linalg.norm(d.center_xyz[:2] - np.array([0.448, 0.279]))))
+    pose = synth.synthesize_pose_from_2d_box(rgbd, bd.box_yxyx, "body_pinch", proprio=proprio, table_plane=plane, direction_hint="+y")
+    assert float(np.linalg.norm(pose.position[:2] - np.array([0.448, 0.279]))) < 0.006
+    assert not pose.antipodal_fallback_used
+    res = prims.approach_and_grasp(pose)
+    assert res.success and res.jaw_width_m >= 0.056, f"Unexpected corner pinch: {res.jaw_width_m*1000:.1f} mm"
+
+
+

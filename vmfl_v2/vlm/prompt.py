@@ -22,7 +22,7 @@ AVAILABLE PRIMITIVES:
    Approach an object collision-free and grasp it.
    Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]),
              "affordance_type": one of ["body_pinch", "handle_pull", "rim_grasp", "top_grasp", "deformable_end"]
-   Optional: "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z" or [dx,dy,dz],
+   Optional: "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z" or [dx,dy,dz] (preferred jaw pinch axis / clutter-clearing tilt),
              "params": {"max_grip_force": 45.0}
 
 2. "constrained_slide":
@@ -153,10 +153,16 @@ PHYSICAL INTERRUPT RECOVERY RULE:
 If the previous action returned EVENT_JAM, EVENT_SLIP, EVENT_UNEXPECTED_CONTACT, or
 EVENT_GRASP_MISS:
   - Examine the CURRENT image carefully to identify WHY the physical failure occurred
-    (e.g., an object blocking a sliding mechanism, an obstacle in the path, or a missed grasp).
+    (e.g., an object blocking a sliding mechanism, adjacent clutter crowding a grasp, or a missed grasp).
   - Explain the physical root cause explicitly in "reasoning".
-  - Emit the next primitive that resolves the root cause (e.g., release_and_clear -> grasp &
-    relocate the blocking object -> retry the original action).
+  - NO WASTED release_and_clear: Only call "release_and_clear" if you are STILL holding a handle or
+    object ("holding_object_likely": true) that you must let go of. If last_telemetry reports
+    "holding_after": false and "gripper_open_and_clear": true, the arm is ALREADY open and lifted
+    clear in local hover right beside the target — NEVER call "release_and_clear", go straight to
+    your corrective grasp or "move_blocker"!
+  - If "approach_and_grasp" failed with "retried_orthogonal_yaw": true (both orthogonal overhead jaw
+    angles hit adjacent clutter), do NOT repeat the same grasp — call "move_blocker" on the crowding
+    neighbor first, then grasp the target cleanly!
 
 Respond with STRICT JSON ONLY (no markdown fences, no extra prose outside JSON):
 {

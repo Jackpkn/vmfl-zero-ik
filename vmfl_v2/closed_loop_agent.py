@@ -837,6 +837,7 @@ class ClosedLoopPhysicalReasoner:
                             esdf=scene_esdf,
                             release_on_place=bool(decision.params.get("release_on_place", True)),
                             goal_update_fn=place_tracker_fn,
+                            allow_stacking=allow_stacking,
                         )
 
                 elif prim == "spiral_insert":
@@ -1199,10 +1200,14 @@ class ClosedLoopPhysicalReasoner:
                     break
             elif exec_result.event != PhysicalEvent.SUCCESS:
                 interrupts.append(exec_result.event.value)
-                if clear_view_on_interrupt or exec_result.event in (
-                    PhysicalEvent.EVENT_GRASP_MISS,
-                    PhysicalEvent.EVENT_SLIP,
-                ) or (exec_result.event == PhysicalEvent.EVENT_UNEXPECTED_CONTACT and not holding_after):
+                already_local_hover = bool(exec_result.telemetry.get("local_hover_backoff", False))
+                if clear_view_on_interrupt or exec_result.event == PhysicalEvent.EVENT_SLIP or (
+                    not already_local_hover
+                    and (
+                        exec_result.event == PhysicalEvent.EVENT_GRASP_MISS
+                        or (exec_result.event == PhysicalEvent.EVENT_UNEXPECTED_CONTACT and not holding_after)
+                    )
+                ):
                     self.primitives.release_and_clear_view()
                 if exec_result.event == PhysicalEvent.EVENT_GRASP_MISS and self.camera_name not in self._extrinsic_corr:
                     drift_checked = False

@@ -38,6 +38,7 @@ from vmfl_v2.pixel_mask_segmenter import BoxMaskSegmenter, ExternalMaskSegmenter
 from vmfl_v2.se3_field_net import ObstacleBox3D
 from vmfl_v2.sensor_boundary import ProprioceptiveState, SanitizedRGBDFrame, project_world_points_to_image
 from vmfl_v2.swept_grasp_check import (
+    evaluate_gripper_swept_volume,
     extract_surrounding_clutter_points,
     refine_grasp_yaw_swept_volume,
 )
@@ -1171,13 +1172,33 @@ class RGBDAffordanceSynthesizer:
             )
 
         # ---- Subcase 2b: Handle Pull / Body Pinch / Top Grasp ----
-        # Robust XY center of the isolated object cluster (trimmed midpoint centers cleanly along a bar)
+        # Robust XY center of the isolated object cluster (trimmed midpoint centers cleanly along a bar;
+        # on tall uniform-top bodies viewed obliquely, center on the undistorted top slice so visible
+        # side walls never bias the grasp center off-axis by 5-10 mm!).
         p_lo = np.percentile(obj_pts, 8, axis=0)
         p_hi = np.percentile(obj_pts, 92, axis=0)
+        has_solid_top = False
+        top_slice_valid: np.ndarray | None = None
         if aff == "handle_pull" and protrusion_out_3d is None:
             center_xy = np.median(obj_pts[:, :2], axis=0)
         else:
             center_xy = 0.5 * (p_lo[:2] + p_hi[:2])
+            if aff in ("body_pinch", "top_grasp") and h_top >= 0.044 and obj_pts.shape[0] >= 20:
+                h_obj_c = plane.signed_height(obj_pts)
+                top_c = obj_pts[h_obj_c >= (h_top - 0.016)]
+                if top_c.shape[0] >= 12:
+                    t_lo = np.percentile(top_c[:, :2], 5, axis=0)
+                    t_hi = np.percentile(top_c[:, :2], 95, axis=0)
+                    full_span_xy = np.maximum(p_hi[:2] - p_lo[:2], 1e-4)
+                    top_span_xy = t_hi - t_lo
+                    t_mid = 0.5 * (t_lo + t_hi)
+                    core_r = 0.30 * float(np.min(top_span_xy))
+                    has_solid_top = core_r >= 0.008 and int(
+                        np.sum(np.hypot(top_c[:, 0] - t_mid[0], top_c[:, 1] - t_mid[1]) <= core_r)
+                    ) >= 8
+                    if has_solid_top and float(np.min(top_span_xy / full_span_xy)) >= 0.58:
+                        center_xy = t_mid
+                        top_slice_valid = top_c
 
         # Check if solid overhead geometry (e.g. upper drawer / cabinet roof / shelf) hangs directly
         # above a protruding handle -> automatically switch from top-down (-Z) to a horizontal frontal
@@ -1220,12 +1241,35 @@ class RGBDAffordanceSynthesizer:
             grasp_pos = grasp_pos - 0.007 * protrusion_out_3d
 
         # Jaw orientation from PCA minor axis (or exact 3D outward protrusion normal for handles)!
+        # For compact rotated square/rectangular blocks where global PCA aspect ~ 1.0, find the
+        # minimum-bounding-width face normal across 36 angles so parallel jaws clamp flat faces
+        # instead of colliding with rotated corners (> 80 mm diagonal).
         aspect = sp_maj / max(sp_min, 1e-4)
+        has_horiz_dir = dir_vec is not None and float(np.linalg.norm(dir_vec[:2])) > 0.2
         default_y = (
             np.array([dir_vec[0], dir_vec[1], 0.0], dtype=np.float64)
-            if (dir_vec is not None and float(np.linalg.norm(dir_vec[:2])) > 0.2)
+            if has_horiz_dir
             else np.array([0.0, -1.0, 0.0], dtype=np.float64)
         )
+        default_y /= max(float(np.linalg.norm(default_y)), 1e-9)
+
+        min_face_y: np.ndarray | None = None
+        if aff in ("body_pinch", "top_grasp") and has_solid_top and top_slice_valid is not None and sp_maj <= 0.12:
+            # On solid flat-topped polygonal blocks (e.g. rotated squares where global PCA aspect ~ 1),
+            # align jaws perpendicular to the minimum-width flat face rather than diagonal corners.
+            xy_c = top_slice_valid[:, :2] - np.median(top_slice_valid[:, :2], axis=0)[None, :]
+            thetas = np.linspace(0.0, np.pi, 36, endpoint=False)
+            axes_xy = np.column_stack([np.cos(thetas), np.sin(thetas)])
+            projs = xy_c @ axes_xy.T  # (N, 36)
+            spans = np.percentile(projs, 96, axis=0) - np.percentile(projs, 4, axis=0)
+            s_min = float(np.min(spans))
+            s_max = float(np.max(spans))
+            if (s_max - s_min) >= 0.006 and s_min <= 0.072:
+                near_min = np.flatnonzero(spans <= s_min + 0.003)
+                aligns = np.abs(axes_xy[near_min] @ default_y[:2])
+                best_k = int(near_min[int(np.argmax(aligns))])
+                min_face_y = np.array([axes_xy[best_k, 0], axes_xy[best_k, 1], 0.0], dtype=np.float64)
+
         approach_axis = -plane.normal
         if aff == "handle_pull":
             if stacked_handle_frontal and protrusion_out_3d is not None:
@@ -1245,13 +1289,23 @@ class RGBDAffordanceSynthesizer:
                 # straddle the bar's minor thickness with ~9 mm margin on each side!
                 width_m = float(np.clip(sp_min + 0.018, 0.036, 0.042))
         elif aff == "body_pinch":
-            y_hint = e_min if aspect > 1.25 else default_y
+            if min_face_y is not None:
+                y_hint = min_face_y
+            elif aspect > 1.25:
+                y_hint = e_min
+            else:
+                y_hint = default_y
             y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
             proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
             span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
             width_m = float(np.clip(max(sp_min, span_jaw) + 0.032, 0.044, 0.080))
         else:  # top_grasp
-            y_hint = e_min if aspect > 1.25 else default_y
+            if min_face_y is not None:
+                y_hint = min_face_y
+            elif aspect > 1.25:
+                y_hint = e_min
+            else:
+                y_hint = default_y
             y_u = y_hint / max(float(np.linalg.norm(y_hint)), 1e-9)
             proj_y = (obj_pts - np.median(obj_pts, axis=0)[None, :]) @ y_u
             span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
@@ -1284,6 +1338,21 @@ class RGBDAffordanceSynthesizer:
                 R = _orthonormal_grasp_frame(approach_axis, sv.rotation[:, 1], ref_ee_rot=ref_rot)
                 swept_coll = sv.collision_points
                 swept_yaw_deg = sv.yaw_adjusted_deg
+                # If vertical approach still collides with adjacent clutter and the VLM supplied
+                # a horizontal direction hint, evaluate +/-22 deg tilted approaches along that axis.
+                if swept_coll > 0 and has_horiz_dir:
+                    best_c = swept_coll
+                    best_R = R
+                    for sign in (1.0, -1.0):
+                        tilt_ax = -0.927 * plane.normal + sign * 0.375 * default_y
+                        tilt_ax /= max(float(np.linalg.norm(tilt_ax)), 1e-9)
+                        R_tilt = _orthonormal_grasp_frame(tilt_ax, R[:, 1], ref_ee_rot=ref_rot)
+                        c_tilt, _ = evaluate_gripper_swept_volume(grasp_pos, R_tilt, width_m, clutter_pts)
+                        if c_tilt < best_c:
+                            best_c = c_tilt
+                            best_R = R_tilt
+                    R = best_R
+                    swept_coll = best_c
 
             # Local 6-DoF antipodal sampler fallback for non-convex / awkward shapes
             # (empty centroid like C/L-shapes, ungraspable wide heads with thin handles, etc.)

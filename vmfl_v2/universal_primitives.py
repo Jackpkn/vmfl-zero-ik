@@ -935,6 +935,45 @@ class UniversalSE3Primitives:
     # Primitive 1: approach_and_grasp
     # -----------------------------------------------------------------------
 
+    def local_hover_backoff(
+        self,
+        *,
+        lift_m: float = 0.095,
+        backoff_xy_m: float = 0.085,
+        grip_half_m: float = 0.04,
+    ) -> tuple[ProprioceptiveState, Any, int]:
+        """Lift off contact into a local hover ready pose right beside the target (no full reset to home)."""
+        st, est = self._ensure_observer_warm()
+        tz = self._table_z
+        # Shift slightly back toward robot base (-radial XY) so wrist clears overhead camera sightline
+        # while staying within ~12 cm of the target for fast immediate re-planning/re-descent.
+        xy = st.ee_pos[:2]
+        r_xy = float(np.linalg.norm(xy))
+        if r_xy > 0.28 and backoff_xy_m > 0.0:
+            step_xy = min(float(backoff_xy_m), r_xy - 0.24)
+            back_xy = xy - (step_xy / r_xy) * xy
+        else:
+            back_xy = xy.copy()
+        hover_pt = np.array(
+            [
+                float(np.clip(back_xy[0], 0.24, 0.72)),
+                float(np.clip(back_xy[1], -0.34, 0.34)),
+                float(np.clip(max(st.ee_pos[2] + float(lift_m), tz + 0.22), tz + 0.20, tz + 0.40)),
+            ],
+            dtype=np.float64,
+        )
+        _, st, est, _, n_st = self._harmonic_transit(
+            hover_pt,
+            st.ee_rot.copy(),
+            obstacles=(),
+            grip_half_m=float(grip_half_m),
+            max_speed=0.22,
+            pos_tol_m=0.018,
+            max_steps=self._steps(750),
+            unexpected_contact_n=30.0,
+        )
+        return st, est, n_st
+
     def approach_and_grasp(
         self,
         pose_6d: GraspPose6D,
@@ -947,6 +986,7 @@ class UniversalSE3Primitives:
         touchdown_force: float = 4.5,
         unexpected_contact_n: float = 18.0,
         goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
+        allow_local_yaw_retry: bool = True,
     ) -> PhysicalExecutionResult:
         """Universal Primitive 1: 3D Harmonic PDE approach + guarded descent + MIHC grasp check."""
         st, est = self._ensure_observer_warm()
@@ -1072,76 +1112,133 @@ class UniversalSE3Primitives:
             )
 
         # Phase 2: Guarded final linear descent to exact synthesized 6-DoF grasp pose
+        # If top-down descent hits unexpected clutter/corner contact above target, immediately lift
+        # locally into hover and auto-retry once with orthogonal (+90 deg) jaw orientation right from
+        # hover before ever reporting an interrupt (zero full-arm reset to home!).
         K_desc = np.diag([165.0, 165.0, 95.0])
         desc_kp = np.array([420.0, 420.0, 180.0], dtype=np.float64)
         desc_ki = np.array([280.0, 280.0, 180.0], dtype=np.float64)
-        desc_contact_streak = 0
+        can_retry_yaw = bool(
+            allow_local_yaw_retry
+            and pose_6d.affordance_type in ("top_grasp", "body_pinch")
+            and approach_dir[2] < -0.70
+        )
+        retried_ortho = False
         touchdown_triggered = False
-        desc_err_int = np.zeros(3, dtype=np.float64)
-        for step in range(self._steps(1800)):
-            if goal_update_fn is not None and step > 0 and (step % max(20, self._steps(100)) == 0):
-                if float(st.ee_pos[2] - live_grasp_pos[2]) > 0.045:
-                    upd = goal_update_fn(st)
-                    if upd is not None:
-                        live_grasp_pos[:] = np.asarray(upd, dtype=np.float64).reshape(3)
-            err = live_grasp_pos - st.ee_pos
-            dist = float(np.linalg.norm(err))
-            if dist < 0.005:
-                break
-            spd = min(0.11, max(0.03, 3.0 * dist))
-            v_des = spd * (err / max(dist, 1e-9))
-            desc_err_int = np.clip(desc_err_int + err * self.dt, -0.05, 0.05)
-            pos_corr = np.clip(desc_kp * err + desc_ki * desc_err_int, -26.0, 26.0)
-            tau = self.controller.compute_torque(
-                q=st.q,
-                qdot=st.qdot,
-                ee_rot=st.ee_rot,
-                Jp=st.Jp,
-                Jr=st.Jr,
-                M=st.M,
-                h_bias=st.h_bias,
-                v_des=v_des,
-                K_spd=K_desc,
-                R_des=R_des,
-                pos_corr=pos_corr,
-                kp_ori_override=56.0,
-            )
-            st, est = self._step_physics(tau, open_half)
-            total_steps += 1
-            if est.ready and step > 35:
-                f_mag = float(np.linalg.norm(est.ee_force_sustained))
-                peak_f = max(peak_f, f_mag)
-                # Gentle tabletop touch-down guard (vertical top-down grasps only; frontal handle
-                # approaches slide jaws past light fingertip brush around the bar to full wrap!)
-                if approach_dir[2] < -0.75 and dist < 0.014 and float(est.ee_force_sustained[2]) > touchdown_force:
-                    touchdown_triggered = True
+
+        for attempt in range(2 if can_retry_yaw else 1):
+            desc_contact_streak = 0
+            touchdown_triggered = False
+            blocked_dist = 0.0
+            blocked_force = 0.0
+            desc_blocked = False
+            desc_err_int = np.zeros(3, dtype=np.float64)
+            for step in range(self._steps(1800)):
+                if goal_update_fn is not None and attempt == 0 and step > 0 and (step % max(20, self._steps(100)) == 0):
+                    if float(st.ee_pos[2] - live_grasp_pos[2]) > 0.045:
+                        upd = goal_update_fn(st)
+                        if upd is not None:
+                            live_grasp_pos[:] = np.asarray(upd, dtype=np.float64).reshape(3)
+                err = live_grasp_pos - st.ee_pos
+                dist = float(np.linalg.norm(err))
+                if dist < 0.005:
                     break
-                # Hard unexpected obstruction high above target
-                if dist >= 0.028 and f_mag > max(12.5, unexpected_contact_n):
-                    desc_contact_streak += 1
-                    if desc_contact_streak >= 25:
-                        st, est = self._compliant_hold(steps=100, grip_half_m=open_half)
-                        return PhysicalExecutionResult(
-                            primitive="approach_and_grasp",
-                            event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
-                            success=False,
-                            message=(
-                                f"Guarded descent blocked {dist*100:.1f} cm above target "
-                                f"({f_mag:.1f} N contact)."
-                            ),
-                            start_pos=start_pos,
-                            end_pos=st.ee_pos.copy(),
-                            distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
-                            target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
-                            peak_force_n=peak_f,
-                            final_force_vec=est.ee_force_sustained.copy(),
-                            estimated_payload_n=0.0,
-                            refined_axis=None,
-                            jaw_width_m=st.finger_width_m,
-                            steps_taken=total_steps,
-                        )
-                else:
-                    desc_contact_streak = max(0, desc_contact_streak - 1)
+                spd = min(0.11, max(0.03, 3.0 * dist))
+                v_des = spd * (err / max(dist, 1e-9))
+                desc_err_int = np.clip(desc_err_int + err * self.dt, -0.05, 0.05)
+                pos_corr = np.clip(desc_kp * err + desc_ki * desc_err_int, -26.0, 26.0)
+                tau = self.controller.compute_torque(
+                    q=st.q,
+                    qdot=st.qdot,
+                    ee_rot=st.ee_rot,
+                    Jp=st.Jp,
+                    Jr=st.Jr,
+                    M=st.M,
+                    h_bias=st.h_bias,
+                    v_des=v_des,
+                    K_spd=K_desc,
+                    R_des=R_des,
+                    pos_corr=pos_corr,
+                    kp_ori_override=56.0,
+                )
+                st, est = self._step_physics(tau, open_half)
+                total_steps += 1
+                if est.ready and step > 35:
+                    f_mag = float(np.linalg.norm(est.ee_force_sustained))
+                    peak_f = max(peak_f, f_mag)
+                    # Gentle tabletop touch-down guard (vertical top-down grasps only; frontal handle
+                    # approaches slide jaws past light fingertip brush around the bar to full wrap!)
+                    if approach_dir[2] < -0.75 and dist < 0.014 and float(est.ee_force_sustained[2]) > touchdown_force:
+                        touchdown_triggered = True
+                        break
+                    # Hard unexpected obstruction high above target
+                    if dist >= 0.028 and f_mag > max(12.5, unexpected_contact_n):
+                        desc_contact_streak += 1
+                        if desc_contact_streak >= 25:
+                            desc_blocked = True
+                            blocked_dist = dist
+                            blocked_force = f_mag
+                            break
+                    else:
+                        desc_contact_streak = max(0, desc_contact_streak - 1)
+
+            if not desc_blocked:
+                break
+
+            if attempt == 0 and can_retry_yaw:
+                # Local in-place orthogonal (+90 deg) jaw retry right from hover above target!
+                retried_ortho = True
+                retry_hover = _pregrasp_from_pos(live_grasp_pos)
+                retry_hover[2] = max(float(retry_hover[2]), float(st.ee_pos[2]) + 0.075)
+                R_ortho = np.column_stack([-R_des[:, 1], R_des[:, 0], R_des[:, 2]])
+                R_des = self._select_best_symmetric_wrist_rot(retry_hover, R_ortho, st.q, st.ee_rot)
+                _, st, est, _, n_rt = self._harmonic_transit(
+                    retry_hover,
+                    R_des,
+                    obstacles=(),
+                    grip_half_m=open_half,
+                    max_speed=0.20,
+                    pos_tol_m=0.016,
+                    max_steps=self._steps(750),
+                    unexpected_contact_n=30.0,
+                )
+                total_steps += n_rt
+                continue
+
+            # Both attempts blocked -> lift cleanly into local hover backoff (no full reset to home!)
+            st, est, n_bk = self.local_hover_backoff(lift_m=0.095, backoff_xy_m=0.085, grip_half_m=0.04)
+            total_steps += n_bk
+            retry_note = (
+                " Already auto-retried orthogonal (+90 deg) jaw orientation in hover — adjacent clutter is blocking top-down descent; call move_blocker on the crowding neighbor first."
+                if retried_ortho
+                else ""
+            )
+            return PhysicalExecutionResult(
+                primitive="approach_and_grasp",
+                event=PhysicalEvent.EVENT_UNEXPECTED_CONTACT,
+                success=False,
+                message=(
+                    f"Guarded descent blocked {blocked_dist*100:.1f} cm above target "
+                    f"({blocked_force:.1f} N contact). Gripper is already open and clear in local hover "
+                    f"(do NOT call release_and_clear).{retry_note}"
+                ),
+                start_pos=start_pos,
+                end_pos=st.ee_pos.copy(),
+                distance_moved_m=float(np.linalg.norm(st.ee_pos - start_pos)),
+                target_distance_m=float(np.linalg.norm(pose_6d.position - start_pos)),
+                peak_force_n=peak_f,
+                final_force_vec=est.ee_force_sustained.copy(),
+                estimated_payload_n=0.0,
+                refined_axis=None,
+                jaw_width_m=st.finger_width_m,
+                steps_taken=total_steps,
+                telemetry={
+                    "gripper_open_and_clear": True,
+                    "local_hover_backoff": True,
+                    "retried_orthogonal_yaw": retried_ortho,
+                    "blocked_height_cm": round(blocked_dist * 100.0, 1),
+                },
+            )
 
         # Phase 3: Smooth force-aware jaw closure while holding compliant 6-DoF pose
         p_grasp_hold = st.ee_pos.copy()
@@ -1194,14 +1291,16 @@ class UniversalSE3Primitives:
             self._held_grip_half_m = 0.04
             self._held_payload_local_spheres = []
             self._held_obj_points_world = None
-            st, est = self._compliant_hold(steps=60, grip_half_m=0.04)
+            st, est, n_bk = self.local_hover_backoff(lift_m=0.090, backoff_xy_m=0.080, grip_half_m=0.04)
+            total_steps += n_bk
             return PhysicalExecutionResult(
                 primitive="approach_and_grasp",
                 event=PhysicalEvent.EVENT_GRASP_MISS,
                 success=False,
                 message=(
                     f"Gripper jaws closed completely to {closed_jaw_w*1000:.1f} mm "
-                    "with no object between fingers (EVENT_GRASP_MISS)."
+                    "with no object between fingers (EVENT_GRASP_MISS). Gripper is already open "
+                    "and clear in local hover (do NOT call release_and_clear) — adjust target box and retry."
                 ),
                 start_pos=start_pos,
                 end_pos=st.ee_pos.copy(),
@@ -1213,6 +1312,7 @@ class UniversalSE3Primitives:
                 refined_axis=None,
                 jaw_width_m=closed_jaw_w,
                 steps_taken=total_steps,
+                telemetry={"gripper_open_and_clear": True, "local_hover_backoff": True},
             )
 
         self._held_grip_half_m = 0.0 if firm_grasp else max(0.0, 0.5 * st.finger_width_m - squeeze_margin)
@@ -1269,7 +1369,11 @@ class UniversalSE3Primitives:
             refined_axis=None,
             jaw_width_m=st.finger_width_m,
             steps_taken=total_steps,
-            telemetry={"touchdown_triggered": touchdown_triggered, "affordance": pose_6d.affordance_type},
+            telemetry={
+                "touchdown_triggered": touchdown_triggered,
+                "affordance": pose_6d.affordance_type,
+                "retried_orthogonal_yaw": retried_ortho,
+            },
         )
 
     # -----------------------------------------------------------------------
@@ -1579,6 +1683,7 @@ class UniversalSE3Primitives:
         release_on_place: bool = True,
         unexpected_contact_n: float = 12.0,
         goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
+        allow_stacking: bool = False,
     ) -> PhysicalExecutionResult:
         """Universal Primitive 3: Upright lift + MIHC payload ID + PDE transit + 2 N touchdown release."""
         st, est = self._ensure_observer_warm()
@@ -1817,7 +1922,8 @@ class UniversalSE3Primitives:
                     z_excess = float(st.ee_pos[2]) - expected_ee_touchdown_z
                     f_lat = math.hypot(float(est.ee_force_sustained[0]), float(est.ee_force_sustained[1]))
                     if has_bottom_est and (
-                        z_excess > 0.045 or (z_excess > 0.030 and f_lat > max(4.5, 1.0 * df_z))
+                        (not allow_stacking and (z_excess > 0.045 or (z_excess > 0.030 and f_lat > max(4.5, 1.0 * df_z))))
+                        or (allow_stacking and z_excess > 0.030 and f_lat > max(5.5, 1.2 * df_z))
                     ):
                         premature_abort = True
                         premature_msg = (
