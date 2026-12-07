@@ -370,7 +370,7 @@ class ClosedLoopPhysicalReasoner:
                 table_plane_pre = self.synthesizer.estimate_table_plane_ransac(rgbd, proprio)
             est_table_z_pre = -float(table_plane_pre.offset) / max(float(table_plane_pre.normal[2]), 0.5)
             self.primitives.set_table_z(est_table_z_pre)
-            holding_likely = bool(0.004 < proprio.finger_width_m < 0.072)
+            holding_likely = self.primitives.is_holding_object(proprio.finger_width_m)
 
             # Fuse any active eye-in-hand wrist_cam depth captured on the previous inspect_viewpoint turn
             if pending_wrist_pts is not None and pending_wrist_pts.shape[0] > 0:
@@ -693,7 +693,7 @@ class ClosedLoopPhysicalReasoner:
                     )
 
                 elif prim == "guarded_transport_and_place":
-                    if proprio.finger_width_m >= 0.074 or proprio.finger_width_m <= 0.002:
+                    if not self.primitives.is_holding_object(proprio.finger_width_m):
                         raise ValueError(
                             f"Cannot execute guarded_transport_and_place while gripper is empty "
                             f"(jaw_width={proprio.finger_width_m*1000:.1f} mm); call approach_and_grasp first."
@@ -838,6 +838,7 @@ class ClosedLoopPhysicalReasoner:
                             release_on_place=bool(decision.params.get("release_on_place", True)),
                             goal_update_fn=place_tracker_fn,
                             allow_stacking=allow_stacking,
+                            invert=bool(decision.params.get("invert", False)),
                         )
 
                 elif prim == "spiral_insert":
@@ -1155,7 +1156,7 @@ class ClosedLoopPhysicalReasoner:
             total_steps += exec_result.steps_taken
             last_telemetry = exec_result.to_vlm_telemetry()
             st_post = self.boundary.get_proprioception()
-            holding_after = bool(0.004 < st_post.finger_width_m < 0.072)
+            holding_after = self.primitives.is_holding_object(st_post.finger_width_m)
             last_telemetry["holding_after"] = holding_after
             # Store strictly FACTUAL executed outcomes (never unexecuted future-plan prose!)
             # plus brief grasp context only for what was actually grasped, so the model remembers

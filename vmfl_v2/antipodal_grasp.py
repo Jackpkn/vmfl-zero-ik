@@ -149,7 +149,7 @@ def count_pinch_corridor_points(
     if float(np.min(np.abs(ys))) > 0.016:
         straddles = bool(np.any(ys < -0.010) and np.any(ys > 0.010))
         outer_span = float(np.percentile(ys, 94) - np.percentile(ys, 6))
-        if not (straddles and outer_span <= 0.068 and float(np.percentile(np.abs(ys), 94)) <= 0.036):
+        if not (straddles and outer_span <= 0.076 and float(np.percentile(np.abs(ys), 94)) <= 0.039):
             return 0, float(np.max(ys) - np.min(ys))
     span_y = float(np.percentile(ys, 96) - np.percentile(ys, 4))
     return cnt, span_y
@@ -163,7 +163,7 @@ def needs_antipodal_fallback(
     clutter_pts: np.ndarray,
     *,
     nominal_swept_collisions: int = 0,
-    max_graspable_span_m: float = 0.068,
+    max_graspable_span_m: float = 0.076,
 ) -> bool:
     """Detect whether a global-PCA grasp has empty air, excess width, or collision."""
     if nominal_swept_collisions > 0:
@@ -176,12 +176,19 @@ def needs_antipodal_fallback(
         return True
     if corridor_span > max_graspable_span_m:
         return True
-    # Check self-collision + clutter collision using full open finger/palm geometry
-    env_pts = obj_pts if clutter_pts.size == 0 else np.vstack([clutter_pts, obj_pts])
-    self_plus_clutter_coll, _ = evaluate_gripper_swept_volume(
-        grasp_pos, grasp_rot, open_width_m + 0.004, env_pts
+    # Check clutter collision with full 5 mm safety margin, and self-collision with tight 1.5 mm
+    # finger clearance so valid 70-76 mm cups/mugs fit cleanly inside 80 mm open jaws.
+    if clutter_pts.size > 0:
+        clutter_coll, _ = evaluate_gripper_swept_volume(
+            grasp_pos, grasp_rot, open_width_m + 0.004, clutter_pts
+        )
+        if clutter_coll > 0:
+            return True
+    self_spec = GripperGeometrySpec(safety_margin_m=0.0015)
+    self_coll, _ = evaluate_gripper_swept_volume(
+        grasp_pos, grasp_rot, open_width_m + 0.004, obj_pts, spec=self_spec
     )
-    return self_plus_clutter_coll > 0
+    return self_coll > 0
 
 
 class AntipodalGeometricGraspSampler:

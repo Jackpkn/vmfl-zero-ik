@@ -245,7 +245,7 @@ class LiveRGBDTargetTracker:
         valid = _non_arm_point_mask(rgbd.points_world, rgbd.valid_mask, p_st.arm_link_spheres, inflate_m=0.022)
 
         # Also mask out held object around end-effector when carrying something
-        if 0.004 < p_st.finger_width_m < 0.072:
+        if 0.004 < p_st.finger_width_m < 0.0785:
             d2_ee = np.sum((rgbd.points_world - p_st.ee_pos[None, None, :]) ** 2, axis=-1)
             valid &= d2_ee > (self.sig.held_payload_exclude_r ** 2)
 

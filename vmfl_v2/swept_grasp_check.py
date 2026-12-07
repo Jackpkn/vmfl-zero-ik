@@ -166,7 +166,7 @@ def refine_grasp_yaw_swept_volume(
     clutter_pts_world: np.ndarray,
     *,
     obj_pts: np.ndarray | None = None,
-    max_jaw_width_m: float = 0.076,
+    max_jaw_width_m: float = 0.077,
     candidate_yaws_deg: Sequence[float] = (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0, 75.0, -75.0, 90.0),
     spec: GripperGeometrySpec = GripperGeometrySpec(),
 ) -> SweptVolumeResult:
@@ -205,7 +205,7 @@ def refine_grasp_yaw_swept_volume(
         if obj_centered is not None:
             proj = obj_centered @ R_cand[:, 1]
             span = float(np.percentile(proj, 96) - np.percentile(proj, 4))
-            if span > max_jaw_width_m - 0.010:
+            if span > max_jaw_width_m:
                 continue  # Object is too wide along this rotated jaw axis to fit inside the fingers
             cand_width = float(np.clip(max(open_width_m, span + 0.024), 0.040, 0.080))
         n_coll, min_clr = evaluate_gripper_swept_volume(

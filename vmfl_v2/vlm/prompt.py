@@ -42,12 +42,14 @@ AVAILABLE PRIMITIVES:
 
 4. "guarded_transport_and_place":
    Lift the currently held object, transport it collision-free, and place it gently on a
-   verified unobstructed flat target surface with 2 N touch-down release.
+   verified unobstructed flat target surface with 2 N touch-down release. Set "invert": true
+   to cleanly flip the held cup/mug/object 180 degrees upside down in unobstructed high hover
+   and place it inverted onto a clear surface without collisions.
    Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (target placement surface;
              or set "params": {"use_free_slot": true} to place onto the onboard verified clear spot),
              "affordance_type": "flat_surface"
    Optional: "params": {"upright_lock": true, "touchdown_force": 2.0, "release_on_place": true,
-                        "allow_stacking": false, "use_free_slot": false}
+                        "allow_stacking": false, "use_free_slot": false, "invert": false}
 
 5. "spiral_insert":
    Insert the currently held object/peg into a tight socket, slot, or narrow cavity using compliant
@@ -232,6 +234,7 @@ def parse_vlm_json_decision(raw_text: str) -> VLMPlanDecision:
     _TOP_LEVEL_PARAM_KEYS = (
         "allow_stacking",
         "use_free_slot",
+        "invert",
         "upright_lock",
         "touchdown_force",
         "release_on_place",

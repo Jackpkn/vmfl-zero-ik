@@ -560,4 +560,89 @@ def test_rotated_square_block_top_face_centering_avoids_corner_pinch() -> None:
     assert res.success and res.jaw_width_m >= 0.056, f"Unexpected corner pinch: {res.jaw_width_m*1000:.1f} mm"
 
 
+def test_clutter_handled_mug_outside_grasp_and_clean_180_inversion() -> None:
+    """Packed 10-object clutter: grasp handled 74.4 mm mug outside its body and invert 180 deg with 0 collisions."""
+    import math
+
+    from vmfl_v2.interactive_session import SceneSpecOptions, build_interactive_env
+
+    env = build_interactive_env(SceneSpecOptions(scene="clutter", seed=42, timestep=0.002))
+    mug_name = "mug1_mug"
+    mug_bid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, mug_name)
+    mug_init_xy = env.data.xpos[mug_bid][:2].copy()
+    other_bodies = [
+        mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, int(env.model.jnt_bodyid[j]))
+        for j in range(env.model.njnt)
+        if env.model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE
+        and mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_BODY, int(env.model.jnt_bodyid[j])) != mug_name
+    ]
+    init_other_pos = {
+        b: env.data.xpos[mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, b)].copy()
+        for b in other_bodies
+    }
+
+    class _InvertMugBackend(VLMReasonerBackend):
+        @property
+        def name(self) -> str:
+            return "invert_mug_test"
+
+        def decide_next_action(self, **kw: Any) -> VLMPlanDecision:
+            t = int(kw["step_index"])
+            if t == 0:
+                soms = kw.get("som_detections", [])
+                best = min(
+                    soms,
+                    key=lambda d: float(np.linalg.norm(np.asarray(d["center_xyz_m"][:2]) - mug_init_xy)),
+                )
+                return VLMPlanDecision(
+                    reasoning="Grasp the mug cleanly from outside its body.",
+                    primitive="approach_and_grasp",
+                    target_id=int(best["id"]),
+                    affordance_type="body_pinch",
+                    params={"max_grip_force": 45.0},
+                )
+            if t == 1:
+                assert kw["proprio_summary"]["holding_object_likely"] is True
+                return VLMPlanDecision(
+                    reasoning="Invert the mug in clear air and place gently on a verified free slot.",
+                    primitive="guarded_transport_and_place",
+                    affordance_type="flat_surface",
+                    params={"use_free_slot": True, "invert": True, "touchdown_force": 2.0, "release_on_place": True},
+                )
+            return VLMPlanDecision(reasoning="Mug inverted cleanly.", primitive="DONE")
+
+    boundary = RealRobotSensorBoundary(env)
+    agent = ClosedLoopPhysicalReasoner(
+        boundary,
+        _InvertMugBackend(),
+        img_width=280,
+        img_height=210,
+        enable_auto_extrinsic_cal=False,
+    )
+    trace = agent.run_task("Invert the orange mug without colliding with any neighbors.", max_turns=4)
+    assert trace.status == "DONE"
+    assert trace.interrupts_encountered == [], f"Unexpected interrupts: {trace.interrupts_encountered}"
+    assert trace.turns[0].execution is not None and trace.turns[0].execution.success
+    assert trace.turns[0].execution.jaw_width_m >= 0.070, (
+        f"Expected outside-body grasp (~74-76 mm), got {trace.turns[0].execution.jaw_width_m*1000:.1f} mm"
+    )
+    assert trace.turns[1].execution is not None and trace.turns[1].execution.success
+    assert trace.turns[1].execution.jaw_width_m >= 0.076, "Gripper failed to cleanly release inverted mug"
+
+    q_hold = env.data.qpos[:7].copy()
+    for _ in range(200):
+        tau = env.data.qfrc_bias[:7] + 60.0 * (q_hold - env.data.qpos[:7]) - 14.0 * env.data.qvel[:7]
+        env.step(tau, 0.04)
+
+    mug_rot = env.data.xmat[mug_bid].reshape(3, 3)
+    tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(mug_rot[2, 2])))))
+    assert tilt_deg >= 165.0, f"Mug did not settle inverted (tilt={tilt_deg:.1f} deg)"
+    max_neighbor_disp = max(
+        float(np.linalg.norm(env.data.xpos[mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, b)] - init_other_pos[b]))
+        for b in other_bodies
+    )
+    assert max_neighbor_disp < 0.020, f"Neighbor moved by {max_neighbor_disp*100:.2f} cm during inversion"
+
+
+
 

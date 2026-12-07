@@ -271,6 +271,17 @@ class UniversalSE3Primitives:
         self.viz: Any = None
         self.reset_internal_state()
 
+    def is_holding_object(self, finger_width_m: float) -> bool:
+        """True when jaws actively clamp an object (including wide 74-78 mm mugs inside 80 mm jaws)."""
+        w = float(finger_width_m)
+        if w <= 0.003:
+            return False
+        if w < 0.072:
+            return True
+        # Wide vessels (e.g. 74-78 mm mugs) sit near the 80 mm Panda jaw limit: distinguish
+        # an active squeeze hold from an open gripper via the commanded grip target.
+        return bool(w < 0.0788 and self._held_grip_half_m < 0.0385)
+
     def held_payload_radius_m(self) -> float:
         """Effective lateral collision radius [m] of currently held payload around EE."""
         if self._held_payload_local_spheres:
@@ -1338,9 +1349,9 @@ class UniversalSE3Primitives:
             obj_min_z = float(np.percentile(self._held_obj_points_world[:, 2], 5))
             depth_bottom_below = max(0.0, float(st.ee_pos[2]) - obj_min_z)
         table_below = max(0.0, float(st.ee_pos[2]) - self._table_z)
-        # Objects resting on the tabletop (including tall boxes/cans/cups whose bottom is occluded
-        # from overhead view) extend all the way down to table_z; never artificially cap at 5.5 cm!
-        if pose_6d.affordance_type == "rim_grasp" or (obj_min_z - self._table_z) <= 0.045:
+        # Objects resting on the tabletop (including tall boxes/cans/mugs whose lower walls are
+        # occluded from overhead view) extend all the way down to table_z; never falsely under-estimate!
+        if pose_6d.affordance_type == "rim_grasp" or (obj_min_z - self._table_z) <= 0.075:
             self._held_bottom_offset_m = float(np.clip(max(depth_bottom_below, table_below), 0.0, 0.16))
         else:
             self._held_bottom_offset_m = float(np.clip(depth_bottom_below, 0.0, 0.16))
@@ -1398,7 +1409,7 @@ class UniversalSE3Primitives:
         start_pos = st.ee_pos.copy()
         R_hold = st.ee_rot.copy()
         init_jaw_w = float(st.finger_width_m)
-        holding_handle = (0.0035 < init_jaw_w < 0.072) and (self._held_grip_half_m < 0.032)
+        holding_handle = self.is_holding_object(init_jaw_w) and (self._held_grip_half_m < 0.0385)
         if not holding_handle:
             return PhysicalExecutionResult(
                 primitive="constrained_slide",
@@ -1684,6 +1695,7 @@ class UniversalSE3Primitives:
         unexpected_contact_n: float = 12.0,
         goal_update_fn: Callable[[ProprioceptiveState], np.ndarray | None] | None = None,
         allow_stacking: bool = False,
+        invert: bool = False,
     ) -> PhysicalExecutionResult:
         """Universal Primitive 3: Upright lift + MIHC payload ID + PDE transit + 2 N touchdown release."""
         st, est = self._ensure_observer_warm()
@@ -1794,11 +1806,13 @@ class UniversalSE3Primitives:
 
         def _hover_from_target(t_pos: np.ndarray) -> np.ndarray:
             ee_xy = t_pos[:2] - obj_center_shift_w[:2]
+            min_z = tz + (0.28 if invert else 0.16)
+            clr_h = max(float(hover_clearance_m), 0.26) if invert else float(hover_clearance_m)
             return np.array(
                 [
                     float(ee_xy[0]),
                     float(ee_xy[1]),
-                    float(np.clip(max(t_pos[2] + hover_clearance_m, tz + 0.16), tz + 0.16, tz + 0.42)),
+                    float(np.clip(max(t_pos[2] + clr_h, min_z), min_z, tz + 0.42)),
                 ],
                 dtype=np.float64,
             )
@@ -1860,8 +1874,41 @@ class UniversalSE3Primitives:
                 steps_taken=total_steps,
             )
 
+        # Phase 2b: Optional smooth 180-deg in-air inversion in unobstructed high hover
+        if invert:
+            flip_pos = hover_goal.copy()
+            flip_pos[2] = float(np.clip(max(flip_pos[2], tz + 0.28), tz + 0.26, tz + 0.40))
+            R_flip_start = st.ee_rot.copy()
+            flip_axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            n_flip = self._steps(950)
+            K_flip = np.diag([80.0, 80.0, 80.0])
+            for k in range(n_flip):
+                th = math.radians(178.0) * min(1.0, (k + 1) / float(max(n_flip, 1)))
+                R_d = rot_axis_angle(flip_axis, th) @ R_flip_start
+                v_d = np.clip(3.5 * (flip_pos - st.ee_pos), -0.08, 0.08)
+                tau = self.controller.compute_torque(
+                    q=st.q,
+                    qdot=st.qdot,
+                    ee_rot=st.ee_rot,
+                    Jp=st.Jp,
+                    Jr=st.Jr,
+                    M=st.M,
+                    h_bias=st.h_bias,
+                    v_des=v_d,
+                    K_spd=K_flip,
+                    R_des=R_d,
+                    f_comp=f_comp,
+                    kp_ori_override=85.0,
+                )
+                st, est = self._step_physics(tau, grip_cmd)
+                total_steps += 1
+            R_carry = st.ee_rot.copy()
+            obj_center_shift_w = R_carry @ self._held_obj_center_offset_local
+
+        is_inverted = bool(invert or float(R_carry[2, 2]) > 0.20)
+
         # Phase 3: Guarded slow descent with live visual tracking & MIHC 2 N touch-down release
-        if goal_update_fn is not None:
+        if goal_update_fn is not None and not is_inverted:
             upd_desc = goal_update_fn(st)
             if upd_desc is not None:
                 live_place_target[:] = np.asarray(upd_desc, dtype=np.float64).reshape(3)
@@ -1869,8 +1916,13 @@ class UniversalSE3Primitives:
         K_place = np.diag([85.0, 85.0, 75.0])
         desc_goal = np.array([float(ee_place_xy[0]), float(ee_place_xy[1]), float(live_place_target[2])], dtype=np.float64)
         desc_goal[2] = max(tz + 0.018, float(desc_goal[2]))
-        expected_ee_touchdown_z = float(live_place_target[2]) + float(self._held_bottom_offset_m)
-        has_bottom_est = (self._held_bottom_offset_m > 0.005) or (self._held_obj_points_world is not None)
+        if is_inverted and self._held_payload_local_spheres:
+            low_z = min(float((R_carry @ p_l)[2]) - float(r_l) for p_l, r_l in self._held_payload_local_spheres)
+            eff_bottom_off = max(0.02, -low_z)
+        else:
+            eff_bottom_off = float(self._held_bottom_offset_m)
+        expected_ee_touchdown_z = float(live_place_target[2]) + eff_bottom_off
+        has_bottom_est = (not is_inverted) and ((self._held_bottom_offset_m > 0.005) or (self._held_obj_points_world is not None))
         touchdown_detected = False
         touchdown_n = 0.0
         premature_abort = False
@@ -2006,7 +2058,14 @@ class UniversalSE3Primitives:
                 )
                 st, est = self._step_physics(tau, g_open)
             total_steps += settle_steps + open_steps
-            retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
+            if is_inverted:
+                # Back away along -ee_z + upward clearance so fingers never hook/drag the inverted cup!
+                back_dir = -R_carry[:, 2].copy()
+                back_dir[2] = max(0.30, float(back_dir[2]))
+                back_dir /= max(float(np.linalg.norm(back_dir)), 1e-9)
+                retreat_goal = st.ee_pos + 0.13 * back_dir
+            else:
+                retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
             retreat_goal[2] = min(tz + 0.40, float(retreat_goal[2]))
             _, st, est, _, n_ret = self._harmonic_transit(
                 retreat_goal,
@@ -2389,7 +2448,7 @@ class UniversalSE3Primitives:
         if raw_angle < 0.0:
             axis_hat = -axis_hat
             raw_angle = -raw_angle
-        target_angle = float(np.clip(raw_angle, 0.12, 2.60))
+        target_angle = float(np.clip(raw_angle, 0.12, math.pi + 0.05))
         rad_hint = max(0.0, float(radius_hint_m))
         n_steps_budget = self._steps(int(max_steps))
 
@@ -3164,7 +3223,14 @@ class UniversalSE3Primitives:
             self._held_obj_points_world = None
             st, est = self._compliant_hold(steps=self._steps(110), grip_half_m=0.04, f_comp=np.zeros(3))
             total_steps += self._steps(130)
-            retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
+            if is_inverted:
+                # Back away along -ee_z + upward clearance so fingers never hook/drag the inverted cup!
+                back_dir = -R_carry[:, 2].copy()
+                back_dir[2] = max(0.30, float(back_dir[2]))
+                back_dir /= max(float(np.linalg.norm(back_dir)), 1e-9)
+                retreat_goal = st.ee_pos + 0.13 * back_dir
+            else:
+                retreat_goal = st.ee_pos + np.array([0.0, 0.0, 0.09], dtype=np.float64)
             retreat_goal[2] = min(tz + 0.40, float(retreat_goal[2]))
             _, st, est, _, n_ret = self._harmonic_transit(
                 retreat_goal,
@@ -3265,7 +3331,7 @@ class UniversalSE3Primitives:
         theta_cam = math.atan2(0.28, 0.96)
         R_view = R_base @ rot_axis_angle(np.array([0.0, 1.0, 0.0], dtype=np.float64), -theta_cam)
 
-        holding = self._held_grip_half_m < 0.036 and self._estimated_payload_n > 0.15
+        holding = self._held_grip_half_m < 0.0385 and self._estimated_payload_n > 0.15
         f_comp = np.array([0.0, 0.0, self._estimated_payload_n], dtype=np.float64) if holding else None
         ev, st, est, pf, n_st = self._harmonic_transit(
             p_view,

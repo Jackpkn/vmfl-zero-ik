@@ -1179,6 +1179,7 @@ class RGBDAffordanceSynthesizer:
         p_hi = np.percentile(obj_pts, 92, axis=0)
         has_solid_top = False
         top_slice_valid: np.ndarray | None = None
+        handle_perp_y: np.ndarray | None = None
         if aff == "handle_pull" and protrusion_out_3d is None:
             center_xy = np.median(obj_pts[:, :2], axis=0)
         else:
@@ -1199,6 +1200,23 @@ class RGBDAffordanceSynthesizer:
                     if has_solid_top and float(np.min(top_span_xy / full_span_xy)) >= 0.58:
                         center_xy = t_mid
                         top_slice_valid = top_c
+                    elif (
+                        not has_solid_top
+                        and 0.045 <= float(np.min(top_span_xy))
+                        and float(np.max(top_span_xy)) <= 0.082
+                        and (float(np.max(top_span_xy)) / max(float(np.min(top_span_xy)), 1e-4)) <= 1.28
+                    ):
+                        # Hollow vessel with lower protruding side handle (e.g. coffee mug):
+                        # top 16 mm rim ring isolates pure circular body free of handle skew!
+                        lower_pts = obj_pts[h_obj_c < (h_top - 0.018)]
+                        if lower_pts.shape[0] >= 8:
+                            handle_vec = np.mean(lower_pts[:, :2], axis=0) - t_mid
+                            h_len = float(np.linalg.norm(handle_vec))
+                            if h_len >= 0.006:
+                                center_xy = t_mid
+                                # Pinch perpendicular to the protruding side handle around the body!
+                                u_h = handle_vec / h_len
+                                handle_perp_y = np.array([-u_h[1], u_h[0], 0.0], dtype=np.float64)
 
         # Check if solid overhead geometry (e.g. upper drawer / cabinet roof / shelf) hangs directly
         # above a protruding handle -> automatically switch from top-down (-Z) to a horizontal frontal
@@ -1289,7 +1307,9 @@ class RGBDAffordanceSynthesizer:
                 # straddle the bar's minor thickness with ~9 mm margin on each side!
                 width_m = float(np.clip(sp_min + 0.018, 0.036, 0.042))
         elif aff == "body_pinch":
-            if min_face_y is not None:
+            if handle_perp_y is not None:
+                y_hint = handle_perp_y
+            elif min_face_y is not None:
                 y_hint = min_face_y
             elif aspect > 1.25:
                 y_hint = e_min
@@ -1300,7 +1320,9 @@ class RGBDAffordanceSynthesizer:
             span_jaw = float(np.percentile(proj_y, 96) - np.percentile(proj_y, 4))
             width_m = float(np.clip(max(sp_min, span_jaw) + 0.032, 0.044, 0.080))
         else:  # top_grasp
-            if min_face_y is not None:
+            if handle_perp_y is not None:
+                y_hint = handle_perp_y
+            elif min_face_y is not None:
                 y_hint = min_face_y
             elif aspect > 1.25:
                 y_hint = e_min
