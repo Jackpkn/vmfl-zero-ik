@@ -131,7 +131,7 @@ def rgb_to_png_bytes(rgb: np.ndarray) -> bytes:
 # ---------------------------------------------------------------------------
 
 GENERIC_PHYSICAL_REASONER_PROMPT = """You are a closed-loop robotic physical reasoning controller.
-You control a 7-DoF torque-controlled robot arm using ONLY 4 Universal Parametric SE(3)
+You control a 7-DoF torque-controlled robot arm using Universal Parametric SE(3)
 Force-Motion Primitives plus release_and_clear, DONE, and FAIL.
 
 You NEVER output raw millimeter 3D coordinates for grasping — you emit a tight 2D bounding
@@ -216,6 +216,16 @@ CRITICAL EXECUTION & PHYSICAL-TRUTH RULES:
   call "release_and_clear" while hovering directly above the receiving container (that drops it inside!).
 - TIGHT BOXES: Draw "box_yxyx" tightly centered on the exact target part in Image 1 (e.g., tightly
   around the protruding handle bar itself for "handle_pull", NOT the whole cabinet).
+- MULTI-STEP GOALS: When the user's goal has multiple sub-goals (e.g., clear an obstruction, open a
+  compartment, retrieve or pour contents, place items, and close), track which sub-goals are ALREADY
+  visually verified complete in the CURRENT image vs still remaining, and ONLY emit "DONE" once EVERY
+  part of the user's goal is visually satisfied.
+- SELF-CORRECTION: If last_telemetry reports EVENT_INVALID_ACTION (missing box_yxyx, empty depth crop,
+  missing direction, or unsupported primitive name), read the error message, adjust your box_yxyx or
+  parameters cleanly, and retry.
+- FIXED BARRIERS: Never try to grasp or move fixed structural walls or partitions mounted to the table;
+  if move_blocker or approach_and_grasp fails repeatedly on an immovable barrier, leave it alone and
+  route around it.
 
 PHYSICAL INTERRUPT RECOVERY RULE:
 If the previous action returned EVENT_JAM, EVENT_SLIP, EVENT_UNEXPECTED_CONTACT, or
@@ -229,7 +239,7 @@ EVENT_GRASP_MISS:
 Respond with STRICT JSON ONLY (no markdown fences, no extra prose outside JSON):
 {
   "reasoning": "<brief visual + physical explanation of current state and next step>",
-  "primitive": "<one of the 8 primitives above>",
+  "primitive": "<one of the 9 primitives above>",
   "box_yxyx": [ymin, xmin, ymax, xmax] or null,
   "affordance_type": "body_pinch"|"handle_pull"|"rim_grasp"|"top_grasp"|"flat_surface"|"deformable_end"|null,
   "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z"|[dx,dy,dz]|null,
@@ -297,6 +307,8 @@ def build_turn_user_prompt(
     proprio_summary: dict[str, Any],
     last_telemetry: dict[str, Any] | None,
     history: Sequence[dict[str, Any]],
+    *,
+    prior_tasks: Sequence[dict[str, Any]] = (),
 ) -> str:
     """Build the clean, task-agnostic per-turn user prompt with physical telemetry."""
     lines = [
@@ -311,16 +323,26 @@ def build_turn_user_prompt(
         "",
         f"ROBOT PROPRIOCEPTION: {json.dumps(proprio_summary)}",
     ]
+    if prior_tasks:
+        lines.append("")
+        lines.append("PRIOR COMPLETED USER REQUESTS IN THIS LIVE SESSION (scene already reflects these):")
+        for prev in prior_tasks[-6:]:
+            lines.append(f"  - {json.dumps(prev)}")
     if history:
         lines.append("")
-        lines.append("EXECUTED ACTION HISTORY (FACTS ONLY — any planned step NOT listed here has NOT happened yet):")
-        for item in history[-8:]:
+        lines.append("EXECUTED ACTION HISTORY FOR CURRENT GOAL (FACTS ONLY — any planned step NOT listed here has NOT happened yet):")
+        for item in history[-24:]:
             lines.append(f"  - {json.dumps(item)}")
     if last_telemetry is not None:
         ev = str(last_telemetry.get("event", ""))
         lines.append("")
         lines.append(f"LAST EXECUTION TELEMETRY: {json.dumps(last_telemetry)}")
-        if ev in ("EVENT_JAM", "EVENT_SLIP", "EVENT_UNEXPECTED_CONTACT", "EVENT_GRASP_MISS"):
+        if ev == "EVENT_INVALID_ACTION":
+            lines.append(
+                "INVALID ACTION FEEDBACK: The previous JSON action could not be executed (see message above). "
+                "Fix the primitive name, required direction, or 2D box_yxyx coordinates using Image 1 and try again."
+            )
+        elif ev in ("EVENT_JAM", "EVENT_SLIP", "EVENT_UNEXPECTED_CONTACT", "EVENT_GRASP_MISS"):
             lines.append(
                 f"PHYSICAL INTERRUPT ({ev}): The arm has halted in compliant hold. "
                 "Look at the CURRENT image, explain WHY this physical anomaly happened, "
@@ -355,6 +377,7 @@ class VLMReasonerBackend(ABC):
         history: Sequence[dict[str, Any]] = (),
         step_index: int = 0,
         aux_rgb: np.ndarray | None = None,
+        prior_tasks: Sequence[dict[str, Any]] = (),
     ) -> VLMPlanDecision:
         ...
 
@@ -513,6 +536,7 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
         self._last_served_model: str = self.model
+        self._cooldown_until: dict[str, float] = {}
 
     @property
     def name(self) -> str:
@@ -567,10 +591,13 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
         history: Sequence[dict[str, Any]] = (),
         step_index: int = 0,
         aux_rgb: np.ndarray | None = None,
+        prior_tasks: Sequence[dict[str, Any]] = (),
     ) -> VLMPlanDecision:
         img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
         b64_png = base64.b64encode(rgb_to_png_bytes(img)).decode("ascii")
-        user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
+        user_text = build_turn_user_prompt(
+            task_prompt, image_axes, proprio_summary, last_telemetry, history, prior_tasks=prior_tasks
+        )
 
         user_parts: list[dict[str, Any]] = [
             {"text": "Image 1 (PRIMARY calibrated view with 0..1000 coordinate grid — ALWAYS output box_yxyx in Image 1 coordinates):"},
@@ -597,6 +624,11 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
 
         import time
 
+        now = time.time()
+        ordered = [m for m in candidates if now >= self._cooldown_until.get(m, 0.0)]
+        cooled = [m for m in candidates if m not in ordered]
+        candidates = ordered + cooled
+
         last_err = ""
         for cand_model in candidates:
             payload = {
@@ -622,19 +654,22 @@ class VertexAIGeminiBackend(VLMReasonerBackend):
                 )
                 params = {"key": str(self._api_key)}
 
-            # Retry once briefly on primary model for transient 429/503, then fail over quickly
+            # Retry once with brief backoff on transient 429/503; cool down persistently rate-limited models
             resp = None
             max_attempts = 2 if cand_model == candidates[0] else 1
             for attempt in range(max_attempts):
                 resp = requests.post(url, headers=headers, params=params, json=payload, timeout=self.timeout_s)
                 if resp.status_code == 200:
                     self._last_served_model = cand_model
+                    self._cooldown_until.pop(cand_model, None)
                     raw_text = _extract_non_thought_text(resp.json())
                     return parse_vlm_json_decision(raw_text)
                 last_err = f"model={cand_model} HTTP {resp.status_code}: {resp.text[:240]}"
                 if resp.status_code in (429, 503) and attempt + 1 < max_attempts:
                     time.sleep(1.5)
                     continue
+                if resp.status_code == 429:
+                    self._cooldown_until[cand_model] = time.time() + 45.0
                 break
             if resp is not None and resp.status_code not in (404, 429, 503):
                 break
@@ -680,12 +715,15 @@ class GeminiVisionBackend(VLMReasonerBackend):
         history: Sequence[dict[str, Any]] = (),
         step_index: int = 0,
         aux_rgb: np.ndarray | None = None,
+        prior_tasks: Sequence[dict[str, Any]] = (),
     ) -> VLMPlanDecision:
         if not self._api_key:
             raise RuntimeError("GeminiVisionBackend requires GEMINI_API_KEY in environment or .env.")
         img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
         b64_png = base64.b64encode(rgb_to_png_bytes(img)).decode("ascii")
-        user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
+        user_text = build_turn_user_prompt(
+            task_prompt, image_axes, proprio_summary, last_telemetry, history, prior_tasks=prior_tasks
+        )
 
         parts: list[dict[str, Any]] = [
             {"text": "Image 1 (OVERHEAD calibrated view with 0..1000 coordinate grid — use this image for box_yxyx):"},
@@ -851,9 +889,12 @@ class Qwen25VLBackend(VLMReasonerBackend):
         history: Sequence[dict[str, Any]] = (),
         step_index: int = 0,
         aux_rgb: np.ndarray | None = None,
+        prior_tasks: Sequence[dict[str, Any]] = (),
     ) -> VLMPlanDecision:
         img = draw_coord_grid_overlay(rgb) if self.draw_grid else rgb
-        user_text = build_turn_user_prompt(task_prompt, image_axes, proprio_summary, last_telemetry, history)
+        user_text = build_turn_user_prompt(
+            task_prompt, image_axes, proprio_summary, last_telemetry, history, prior_tasks=prior_tasks
+        )
         if self.prefer_ollama or self._ollama_reachable():
             return self._decide_via_ollama(img, user_text, aux_img=aux_rgb)
         return self._decide_via_hf(img, user_text, aux_img=aux_rgb)
@@ -899,6 +940,7 @@ class MockVLMBackend(VLMReasonerBackend):
         history: Sequence[dict[str, Any]] = (),
         step_index: int = 0,
         aux_rgb: np.ndarray | None = None,
+        prior_tasks: Sequence[dict[str, Any]] = (),
     ) -> VLMPlanDecision:
         self.calls.append(
             {
@@ -909,6 +951,7 @@ class MockVLMBackend(VLMReasonerBackend):
                 "image_axes": dict(image_axes),
                 "proprio_summary": dict(proprio_summary),
                 "last_telemetry": dict(last_telemetry) if last_telemetry is not None else None,
+                "prior_tasks": list(prior_tasks),
             }
         )
         if self._planner_fn is not None:
