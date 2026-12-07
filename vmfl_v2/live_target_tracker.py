@@ -55,6 +55,7 @@ class TargetVisualSignature:
     bg_chrom: np.ndarray | None = None
     bg_luma: float | None = None
     trackable: bool = True
+    distractor_xys: tuple[tuple[float, float], ...] = ()
 
 
 class LiveRGBDTargetTracker:
@@ -162,6 +163,44 @@ class LiveRGBDTargetTracker:
         is_trackable = (target_h > 0.011) or (seed_vs_bg > 0.18)
         ext = np.asarray(pose_6d.object_extent_xyz, dtype=np.float64)
         obj_rad = float(np.clip(0.5 * max(ext[0], ext[1]), 0.025, 0.11))
+        chrom_tol = float(np.clip(max(0.065, 2.1 * c_spread), 0.065, 0.16))
+        luma_tol = float(np.clip(max(0.14, 2.2 * l_spread), 0.14, 0.28))
+        height_tol = 0.024 if is_flat else max(0.026, 0.65 * float(ext[2]))
+
+        # Record any static twin/distractor objects outside the initial target box matching
+        # the same visual+height signature so arm occlusion never causes an identity jump!
+        distractors: list[tuple[float, float]] = []
+        if is_trackable:
+            full_chrom_d, full_luma_d = _rgb_to_albedo_and_luma(rgbd.rgb)
+            d_xy_init = np.hypot(
+                rgbd.points_world[:, :, 0] - pose_6d.position[0],
+                rgbd.points_world[:, :, 1] - pose_6d.position[1],
+            )
+            out_mask = full_val & (~in_box_mask) & (d_xy_init > max(obj_rad + 0.045, 0.075)) & (d_xy_init <= 0.30)
+            if np.any(out_mask):
+                o_pts = rgbd.points_world[out_mask]
+                o_h = h_full[out_mask]
+                o_c = full_chrom_d[out_mask]
+                o_l = full_luma_d[out_mask]
+                o_match = (
+                    (np.linalg.norm(o_c - seed_chrom[None, :], axis=-1) <= 1.25 * chrom_tol)
+                    & (np.abs(o_l - seed_luma) <= 1.35 * luma_tol)
+                    & (np.abs(o_h - target_h) <= 1.35 * height_tol)
+                )
+                if target_h > 0.011:
+                    o_match &= o_h >= max(0.005, 0.38 * target_h)
+                if int(np.sum(o_match)) >= 12:
+                    tw_xy = o_pts[o_match, :2]
+                    # Greedy 6 cm cluster centers of static twin objects
+                    rem = tw_xy
+                    while rem.shape[0] >= 10 and len(distractors) < 8:
+                        c_pt = rem[0]
+                        near = np.hypot(rem[:, 0] - c_pt[0], rem[:, 1] - c_pt[1]) <= 0.065
+                        if int(np.sum(near)) >= 10:
+                            med = np.median(rem[near], axis=0)
+                            distractors.append((float(med[0]), float(med[1])))
+                        rem = rem[~near]
+
         sig = TargetVisualSignature(
             camera_name=str(rgbd.camera_name),
             last_world_pos=pose_6d.position.copy(),
@@ -169,14 +208,15 @@ class LiveRGBDTargetTracker:
             radius_m=obj_rad,
             seed_chrom=seed_chrom,
             seed_luma=seed_luma,
-            chrom_tol=float(np.clip(max(0.065, 2.1 * c_spread), 0.065, 0.16)),
-            luma_tol=float(np.clip(max(0.14, 2.2 * l_spread), 0.14, 0.28)),
-            height_tol_m=0.024 if is_flat else max(0.026, 0.65 * float(ext[2])),
+            chrom_tol=chrom_tol,
+            luma_tol=luma_tol,
+            height_tol_m=height_tol,
             table_plane=table_plane,
             is_flat_surface=is_flat,
             bg_chrom=bg_chrom,
             bg_luma=bg_luma,
             trackable=is_trackable,
+            distractor_xys=tuple(distractors),
         )
         return cls(
             boundary,
@@ -210,9 +250,12 @@ class LiveRGBDTargetTracker:
             valid &= d2_ee > (self.sig.held_payload_exclude_r ** 2)
 
         pts = rgbd.points_world
-        # Local spatial window around previous target position
+        # Local spatial window around previous target position (excluding static Frame-0 twin distractors)
         d2_xy = (pts[:, :, 0] - self.sig.last_world_pos[0]) ** 2 + (pts[:, :, 1] - self.sig.last_world_pos[1]) ** 2
         roi = valid & (d2_xy <= self.sig.search_radius_m ** 2)
+        for dx_tw, dy_tw in self.sig.distractor_xys:
+            d2_tw = (pts[:, :, 0] - dx_tw) ** 2 + (pts[:, :, 1] - dy_tw) ** 2
+            roi &= d2_tw > (max(0.060, self.sig.radius_m + 0.025) ** 2)
         if int(np.sum(roi)) < self.sig.min_match_pixels:
             return None
 
@@ -286,11 +329,16 @@ class LiveRGBDTargetTracker:
 
         # Hand-occlusion hysteresis: when the gripper sits within 10.5 cm XY directly over
         # the target, ignore small (< 3.8 cm) centroid drifts caused by partial finger shadow,
-        # while still reacting immediately to large genuine target slides (>= 3.8 cm)!
+        # and block large jumps (> 8 cm) when the old target location is currently occluded by the arm!
         ee_dist_xy = float(np.linalg.norm(p_st.ee_pos[:2] - self.sig.last_world_pos[:2]))
         min_shift = 0.038 if ee_dist_xy < 0.105 else 0.020
         if shift < min_shift:
             return None
+        if shift > 0.080 and ee_dist_xy < 0.125:
+            # Verify old location is visibly empty (not merely hidden underneath our approaching hand)
+            old_vis = valid & (d2_xy <= (max(0.030, 0.75 * self.sig.radius_m) ** 2))
+            if int(np.sum(old_vis)) < 12:
+                return None
 
         self.sig.last_world_pos = new_pos.copy()
         self.updates_applied += 1
