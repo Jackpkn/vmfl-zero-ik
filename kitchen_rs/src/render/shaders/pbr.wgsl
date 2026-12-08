@@ -5,21 +5,20 @@ struct SceneUniforms {
     light_view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
     cam_fwd: vec4<f32>,
-    key_light_dir: vec4<f32>,      // normalized direction FROM surface TO key light
-    burner_pos_power: vec4<f32>,   // xyz = induction burner world pos, w = burner power [0..1]
+    key_light_dir: vec4<f32>,
+    burner_pos_power: vec4<f32>,
 };
 
 struct ObjectUniforms {
     model: mat4x4<f32>,
-    normal_mat: mat4x4<f32>,       // inverse-transpose upper-3x3 in 4x4
-    base_color: vec4<f32>,         // rgba
-    pbr_params: vec4<f32>,         // x = metallic, y = roughness, z = emissive, w = surface_style
+    normal_mat: mat4x4<f32>,
+    base_color: vec4<f32>,
+    pbr_params: vec4<f32>, // x = metallic, y = roughness, z = emissive, w = surface_style
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
-
 @group(1) @binding(0) var<uniform> obj: ObjectUniforms;
 
 struct VertexIn {
@@ -54,8 +53,7 @@ fn vs_main(in: VertexIn) -> VsOut {
     let wn = (obj.normal_mat * vec4<f32>(in.normal, 0.0)).xyz;
     out.world_nrm = normalize(wn);
     out.clip_pos = scene.view_proj * wp;
-    // Slight normal offset bias prevents shadow acne on thin stove/kettle walls
-    let biased_wp = wp.xyz + out.world_nrm * 0.0022;
+    let biased_wp = wp.xyz + out.world_nrm * 0.0024;
     out.shadow_pos = scene.light_view_proj * vec4<f32>(biased_wp, 1.0);
     return out;
 }
@@ -66,8 +64,7 @@ fn distribution_ggx(n: vec3<f32>, h: vec3<f32>, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
     let ndoth = max(dot(n, h), 0.0);
-    let ndoth2 = ndoth * ndoth;
-    let denom = (ndoth2 * (a2 - 1.0) + 1.0);
+    let denom = (ndoth * ndoth * (a2 - 1.0) + 1.0);
     return a2 / max(PI * denom * denom, 0.0001);
 }
 
@@ -78,9 +75,8 @@ fn geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
 }
 
 fn geometry_smith(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f32 {
-    let ndotv = max(dot(n, v), 0.0);
-    let ndotl = max(dot(n, l), 0.0);
-    return geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+    return geometry_schlick_ggx(max(dot(n, v), 0.0), roughness)
+         * geometry_schlick_ggx(max(dot(n, l), 0.0), roughness);
 }
 
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
@@ -105,16 +101,15 @@ fn sample_shadow_pcf(shadow_pos: vec4<f32>) -> f32 {
 }
 
 fn apply_procedural_surface(albedo: vec3<f32>, wp: vec3<f32>, style: f32) -> vec3<f32> {
-    // style 1.0 = Butcher-block oak wood grain countertop / cutting board
+    // 1.0 = Butcher-block oak wood countertop
     if (style > 0.5 && style < 1.5) {
         let plank_idx = floor(wp.y * 24.0);
         let plank_var = fract(sin(plank_idx * 127.1 + floor(wp.x * 5.0) * 311.7) * 43758.5453);
         let grain = sin(wp.x * 55.0 + sin(wp.y * 140.0 + plank_idx * 3.1) * 1.6) * 0.5 + 0.5;
         let seam = smoothstep(0.0, 0.05, fract(wp.y * 24.0)) * smoothstep(0.0, 0.05, 1.0 - fract(wp.y * 24.0));
-        let tint = mix(0.86, 1.08, plank_var) * mix(0.93, 1.04, grain);
-        return albedo * tint * mix(0.76, 1.0, seam);
+        return albedo * mix(0.86, 1.08, plank_var) * mix(0.93, 1.04, grain) * mix(0.78, 1.0, seam);
     }
-    // style 2.0 = Subway tile kitchen backsplash
+    // 2.0 = Glazed ceramic subway tile backsplash
     if (style > 1.5 && style < 2.5) {
         let row = floor(wp.z * 14.0);
         let shift = (row - 2.0 * floor(row * 0.5)) * 0.5;
@@ -125,13 +120,23 @@ fn apply_procedural_surface(albedo: vec3<f32>, wp: vec3<f32>, style: f32) -> vec
         let tile_tone = 0.96 + 0.04 * fract(sin(row * 91.7 + floor(wp.y * 7.0 + shift) * 17.3) * 1919.1);
         return mix(vec3<f32>(0.68, 0.67, 0.65), albedo * tile_tone, grout);
     }
-    // style 3.0 = Dark ceramic kitchen floor tiles
+    // 3.0 = Ceramic kitchen floor tiles
     if (style > 2.5 && style < 3.5) {
         let u = fract(wp.x * 3.0);
         let v = fract(wp.y * 3.0);
         let grout = smoothstep(0.0, 0.03, u) * smoothstep(0.0, 0.03, 1.0 - u)
                   * smoothstep(0.0, 0.03, v) * smoothstep(0.0, 0.03, 1.0 - v);
         return mix(vec3<f32>(0.18, 0.18, 0.19), albedo, grout);
+    }
+    // 4.0 = Rich dark walnut wood grain (cutting board, floating shelf, tea drawer)
+    if (style > 3.5 && style < 4.5) {
+        let rings = sin(wp.x * 85.0 + sin(wp.y * 42.0 + wp.z * 30.0) * 2.2) * 0.5 + 0.5;
+        return albedo * mix(0.84, 1.12, rings);
+    }
+    // 5.0 = Fine brushed stainless steel grain
+    if (style > 4.5 && style < 5.5) {
+        let brush = sin(wp.z * 320.0 + wp.y * 120.0) * 0.5 + 0.5;
+        return albedo * mix(0.95, 1.05, brush);
     }
     return albedo;
 }
@@ -144,13 +149,9 @@ fn eval_pbr_light(
     let ndf = distribution_ggx(n, h, roughness);
     let g = geometry_smith(n, v, l, roughness);
     let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
-    let num = ndf * g * f;
-    let denom = max(4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0), 0.001);
-    let spec = num / denom;
-    let ks = f;
-    let kd = (vec3<f32>(1.0) - ks) * (1.0 - metallic);
-    let ndotl = max(dot(n, l), 0.0);
-    return (kd * albedo / PI + spec) * radiance * ndotl;
+    let spec = (ndf * g * f) / max(4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0), 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    return (kd * albedo / PI + spec) * radiance * max(dot(n, l), 0.0);
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
@@ -170,51 +171,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let metallic = clamp(obj.pbr_params.x, 0.0, 1.0);
     let roughness = clamp(obj.pbr_params.y, 0.06, 0.98);
     let emissive_scale = obj.pbr_params.z;
-
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // 1. Primary Warm Kitchen Key Light (with 3x3 PCF soft shadows!)
+    // 1. Primary Warm Studio Key Light (with 3x3 PCF soft shadows)
     let shadow = sample_shadow_pcf(in.shadow_pos);
     let l_key = normalize(scene.key_light_dir.xyz);
-    let key_radiance = vec3<f32>(2.85, 2.72, 2.52) * mix(0.14, 1.0, shadow);
-    var lo = eval_pbr_light(n, v, l_key, key_radiance, albedo, metallic, roughness, f0);
+    var lo = eval_pbr_light(n, v, l_key, vec3<f32>(2.85, 2.72, 2.52) * mix(0.15, 1.0, shadow), albedo, metallic, roughness, f0);
 
-    // 2. Cool Kitchen Window Bounce Fill Light (from -X, +Y side)
-    let l_fill = normalize(vec3<f32>(-0.55, 0.68, 0.48));
-    lo = lo + eval_pbr_light(n, v, l_fill, vec3<f32>(0.68, 0.78, 0.94), albedo, metallic, roughness, f0);
+    // 2. Cool Daylight Window Fill Light
+    lo = lo + eval_pbr_light(n, v, normalize(vec3<f32>(-0.55, 0.68, 0.48)), vec3<f32>(0.70, 0.80, 0.96), albedo, metallic, roughness, f0);
 
-    // 3. Under-Cabinet Warm Rim Light (from +X backsplash side)
-    let l_rim = normalize(vec3<f32>(0.70, -0.20, 0.68));
-    lo = lo + eval_pbr_light(n, v, l_rim, vec3<f32>(0.55, 0.48, 0.40), albedo, metallic, roughness, f0);
+    // 3. Warm Under-Hood / Under-Cabinet Accent Light
+    lo = lo + eval_pbr_light(n, v, normalize(vec3<f32>(0.68, -0.25, 0.65)), vec3<f32>(0.58, 0.50, 0.40), albedo, metallic, roughness, f0);
 
-    // 4. Dynamic Induction Burner Point Glow (casts warm red-orange glow onto kettle & counter when ON!)
+    // 4. Dynamic Glowing Induction Burner Point Light
     let b_power = scene.burner_pos_power.w;
     if (b_power > 0.02) {
         let to_burner = (scene.burner_pos_power.xyz + vec3<f32>(0.0, 0.0, 0.02)) - in.world_pos;
         let dist = length(to_burner);
         let atten = b_power / (1.0 + 18.0 * dist * dist);
-        let l_burn = to_burner / max(dist, 0.001);
-        lo = lo + eval_pbr_light(n, v, l_burn, vec3<f32>(3.2, 0.65, 0.14) * atten, albedo, metallic, roughness, f0);
+        lo = lo + eval_pbr_light(n, v, to_burner / max(dist, 0.001), vec3<f32>(3.0, 0.55, 0.12) * atten, albedo, metallic, roughness, f0);
     }
 
-    // Hemisphere studio ambient + soft contact AO near countertop z = 0
-    let hemi_t = n.z * 0.5 + 0.5;
-    let sky_amb = mix(vec3<f32>(0.24, 0.21, 0.18), vec3<f32>(0.42, 0.44, 0.48), hemi_t);
+    // Studio hemisphere IBL + countertop contact AO
+    let sky_amb = mix(vec3<f32>(0.24, 0.21, 0.18), vec3<f32>(0.42, 0.44, 0.48), n.z * 0.5 + 0.5);
     let contact_ao = mix(0.72, 1.0, smoothstep(-0.01, 0.06, in.world_pos.z));
     let ambient = sky_amb * albedo * (1.0 - 0.55 * metallic) * contact_ao;
 
-    let emissive = albedo * emissive_scale;
-    var color = ambient + lo + emissive;
-    color = aces_tonemap(color);
-    // Linear -> sRGB gamma
+    var color = aces_tonemap(ambient + lo + albedo * emissive_scale);
     color = pow(color, vec3<f32>(1.0 / 2.2));
     return vec4<f32>(color, obj.base_color.a);
 }
 
-// Fast metric camera-ray depth fragment shader for offscreen RGB-D perception (< 1ms on M4!)
 @fragment
 fn fs_depth(in: VsOut) -> @location(0) f32 {
     let rel = in.world_pos - scene.cam_pos.xyz;
-    // Exact depth along camera optical forward axis (matches pinhole z_cam!)
     return max(0.0, dot(rel, normalize(scene.cam_fwd.xyz)));
 }
