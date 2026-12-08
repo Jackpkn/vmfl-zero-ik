@@ -1,0 +1,143 @@
+//! Interactive Orbit Camera + Exact Calibrated MuJoCo Pinhole Camera Matrices.
+
+use crate::physics::mujoco::CameraPose;
+use glam::{Mat4, Vec3, Vec4};
+
+/// Exact right-handed view matrix (+X right, +Y up, -Z forward).
+pub fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
+    let f = dir.normalize();
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    Mat4::from_cols(
+        Vec4::new(s.x, u.x, -f.x, 0.0),
+        Vec4::new(s.y, u.y, -f.y, 0.0),
+        Vec4::new(s.z, u.z, -f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+pub fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    look_to_rh(eye, center - eye, up)
+}
+
+/// Exact right-handed perspective projection into WebGPU/Metal `[0..1]` depth.
+pub fn perspective_rh(fov_y_radians: f32, aspect_ratio: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let (sin_fov, cos_fov) = (0.5 * fov_y_radians).sin_cos();
+    let h = cos_fov / sin_fov;
+    let w = h / aspect_ratio;
+    let r = z_far / (z_near - z_far);
+    Mat4::from_cols(
+        Vec4::new(w, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, h, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, r, -1.0),
+        Vec4::new(0.0, 0.0, r * z_near, 0.0),
+    )
+}
+
+/// Exact right-handed orthographic projection into WebGPU/Metal `[0..1]` depth.
+pub fn orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rcp_w = 1.0 / (right - left);
+    let rcp_h = 1.0 / (top - bottom);
+    let r = 1.0 / (near - far);
+    Mat4::from_cols(
+        Vec4::new(2.0 * rcp_w, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 2.0 * rcp_h, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, r, 0.0),
+        Vec4::new(-(left + right) * rcp_w, -(top + bottom) * rcp_h, r * near, 1.0),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct OrbitCamera {
+    pub target: Vec3,
+    pub distance: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fovy_deg: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            target: Vec3::new(0.36, -0.02, 0.24),
+            distance: 1.48,
+            yaw: -2.35, // Hero 3/4 kitchen view framing the full 7-DoF Panda + entire kitchen!
+            pitch: 0.44,
+            fovy_deg: 44.0,
+        }
+    }
+}
+
+impl OrbitCamera {
+    pub fn preset_overview() -> Self {
+        Self::default()
+    }
+
+    pub fn preset_overhead() -> Self {
+        Self {
+            target: Vec3::new(0.46, 0.0, 0.05),
+            distance: 1.18,
+            yaw: 0.0,
+            pitch: 1.46,
+            fovy_deg: 46.0,
+        }
+    }
+
+    pub fn preset_tea_closeup() -> Self {
+        Self {
+            target: Vec3::new(0.49, -0.09, 0.07),
+            distance: 0.68,
+            yaw: -2.10,
+            pitch: 0.42,
+            fovy_deg: 40.0,
+        }
+    }
+
+    pub fn eye_pos(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        let offset = Vec3::new(
+            self.distance * cp * self.yaw.cos(),
+            self.distance * cp * self.yaw.sin(),
+            self.distance * self.pitch.sin(),
+        );
+        self.target + offset
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> (Mat4, Vec3, Vec3) {
+        let eye = self.eye_pos();
+        let fwd = (self.target - eye).normalize();
+        let view = look_at_rh(eye, self.target, Vec3::Z);
+        let proj = perspective_rh(self.fovy_deg.to_radians(), aspect.max(0.1), 0.04, 12.0);
+        (proj * view, eye, fwd)
+    }
+
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.007;
+        self.pitch = (self.pitch + dy * 0.007).clamp(0.08, 1.52);
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let eye = self.eye_pos();
+        let fwd = (self.target - eye).normalize();
+        let right = fwd.cross(Vec3::Z).normalize_or_zero();
+        let up = right.cross(fwd).normalize_or_zero();
+        let scale = self.distance * 0.0014;
+        self.target += (-right * dx + up * dy) * scale;
+    }
+
+    pub fn zoom(&mut self, delta: f32) {
+        self.distance = (self.distance * (1.0 - delta * 0.10)).clamp(0.32, 3.2);
+    }
+}
+
+/// Exact view-projection matching a MuJoCo OpenGL `CameraPose` (+X right, +Y up, -Z forward).
+pub fn mujoco_camera_view_proj(cam: &CameraPose, aspect: f32) -> (Mat4, Vec3, Vec3) {
+    let right = cam.rot.x_axis;
+    let up = cam.rot.y_axis;
+    let fwd = -cam.rot.z_axis;
+    let view = look_to_rh(cam.pos, fwd, up);
+    // Keep exact alignment even if `rot` has tiny numerical drift
+    let _ = right;
+    let proj = perspective_rh(cam.fovy_deg.to_radians(), aspect.max(0.1), 0.04, 8.0);
+    (proj * view, cam.pos, fwd)
+}
