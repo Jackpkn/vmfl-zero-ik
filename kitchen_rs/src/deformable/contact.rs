@@ -14,6 +14,7 @@ const SMALL_LEN_EPS: f32 = 1.0e-9;
 #[derive(Clone, Debug)]
 pub enum RigidCollider {
     PlaneZ { z: f32 },
+    BoxTop { min_xy: [f32; 2], max_xy: [f32; 2], z_top: f32 },
     Sphere { center: Vector3<f32>, radius: f32, disp: Vector3<f32> },
     CylinderZ { center_xy: [f32; 2], radius: f32, z_min: f32, z_max: f32 },
 }
@@ -25,6 +26,21 @@ impl RigidCollider {
             RigidCollider::PlaneZ { z } => {
                 let d = p.z - z;
                 if d < 0.02 {
+                    Some((d, Vector3::z(), Vector3::zeros()))
+                } else {
+                    None
+                }
+            }
+            RigidCollider::BoxTop { min_xy, max_xy, z_top } => {
+                if p.x < min_xy[0] - 0.02
+                    || p.x > max_xy[0] + 0.02
+                    || p.y < min_xy[1] - 0.02
+                    || p.y > max_xy[1] + 0.02
+                {
+                    return None;
+                }
+                let d = p.z - z_top;
+                if d > -0.10 && d < 0.022 {
                     Some((d, Vector3::z(), Vector3::zeros()))
                 } else {
                     None

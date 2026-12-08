@@ -325,23 +325,23 @@ fn write_lathe(path: &Path, profile: &[(f64, f64)], segs: usize) -> Result<()> {
 pub fn generate_kitchen_obj_assets(out_dir: &Path) -> Result<KitchenMeshAssets> {
     std::fs::create_dir_all(out_dir)?;
 
-    // 1. Artisan Stoneware Porcelain Tea Mug (terracotta exterior + glossy cream inner liner + C-handle)
+    // 1. Artisan Stoneware Porcelain Tea Mug (68mm OD — ergonomically graspable by BOTH Chef & Valet!)
     let porcelain_mug_body = out_dir.join("porcelain_mug_body.obj");
     write_lathe(
         &porcelain_mug_body,
         &[
             (0.0, 0.000),
-            (0.0335, 0.000),
-            (0.0365, 0.003),
-            (0.0392, 0.011),
-            (0.0405, 0.026),
-            (0.0406, 0.044),
-            (0.0400, 0.062),
-            (0.0398, 0.072),
-            (0.0386, 0.0748),
-            (0.0364, 0.0752),
-            (0.0342, 0.0740),
-            (0.0332, 0.0715),
+            (0.0290, 0.000),
+            (0.0315, 0.003),
+            (0.0335, 0.011),
+            (0.0342, 0.026),
+            (0.0342, 0.044),
+            (0.0339, 0.062),
+            (0.0337, 0.072),
+            (0.0326, 0.0748),
+            (0.0308, 0.0752),
+            (0.0290, 0.0740),
+            (0.0282, 0.0715),
         ],
         48,
     )?;
@@ -350,13 +350,13 @@ pub fn generate_kitchen_obj_assets(out_dir: &Path) -> Result<KitchenMeshAssets> 
     write_lathe(
         &porcelain_mug_inner,
         &[
-            (0.0358, 0.0748),
-            (0.0338, 0.0736),
-            (0.0329, 0.0700),
-            (0.0326, 0.0460),
-            (0.0322, 0.0200),
-            (0.0300, 0.0090),
-            (0.0250, 0.0062),
+            (0.0304, 0.0748),
+            (0.0288, 0.0736),
+            (0.0280, 0.0700),
+            (0.0278, 0.0460),
+            (0.0274, 0.0200),
+            (0.0255, 0.0090),
+            (0.0215, 0.0062),
             (0.0, 0.0060),
         ],
         48,
@@ -364,15 +364,15 @@ pub fn generate_kitchen_obj_assets(out_dir: &Path) -> Result<KitchenMeshAssets> 
 
     let porcelain_mug_handle = out_dir.join("porcelain_mug_handle.obj");
     {
-        // Classic ergonomic C-handle on +Y (clearly visible from overview & natural for Left Arm stabilization!)
+        // Classic ergonomic C-handle on +Y (clear of X-axis centered pinch by Chef & Valet!)
         let spine = sample_cubic_bezier(
-            [0.0, 0.036, 0.059],
-            [0.0, 0.064, 0.064],
-            [0.0, 0.064, 0.019],
-            [0.0, 0.036, 0.018],
+            [0.0, 0.031, 0.059],
+            [0.0, 0.056, 0.064],
+            [0.0, 0.056, 0.019],
+            [0.0, 0.031, 0.018],
             22,
         );
-        let radii: Vec<(f64, f64)> = (0..spine.len()).map(|_| (0.0046, 0.0062)).collect();
+        let radii: Vec<(f64, f64)> = (0..spine.len()).map(|_| (0.0042, 0.0056)).collect();
         let mut b = ObjBuilder::default();
         b.add_swept_tube(&spine, &radii, 16, true);
         b.write_to(&porcelain_mug_handle)?;

@@ -163,10 +163,33 @@ impl DeformableBody {
         ny: usize,
         initial_scale: f32,
     ) -> Self {
+        Self::cloth_sheet_at(
+            name,
+            center_xy,
+            0.0028,
+            size_xy,
+            nx,
+            ny,
+            [0.76, 0.84, 0.78, 1.0], // Soft woven sage linen
+            initial_scale,
+        )
+    }
+
+    /// Builds a woven rectangular cloth garment/blanket (`nx x ny`) on any elevated horizontal surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cloth_sheet_at(
+        name: impl Into<String>,
+        center_xy: [f32; 2],
+        z_surface: f32,
+        size_xy: [f32; 2],
+        nx: usize,
+        ny: usize,
+        base_color: [f32; 4],
+        initial_scale: f32,
+    ) -> Self {
         let mat = DeformableMaterial::linen_cloth();
         let n_verts = nx * ny;
         let mut rest = Vec::with_capacity(n_verts);
-        let z0 = 0.0028f32;
         for iy in 0..ny {
             let fy = (iy as f32) / ((ny - 1) as f32) - 0.5;
             for ix in 0..nx {
@@ -174,7 +197,7 @@ impl DeformableBody {
                 rest.push([
                     center_xy[0] + fx * size_xy[0],
                     center_xy[1] + fy * size_xy[1],
-                    z0,
+                    z_surface,
                 ]);
             }
         }
@@ -228,7 +251,7 @@ impl DeformableBody {
             name: name.into(),
             kind: DeformableKind::Cloth,
             material: mat,
-            base_color: [0.76, 0.84, 0.78, 1.0], // Soft woven sage linen
+            base_color,
             pbr_style: 9.0,
             roughness: 0.82,
             rest,

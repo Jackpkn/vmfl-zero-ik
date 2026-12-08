@@ -10,7 +10,8 @@ use crate::deformable::contact::{
 use crate::deformable::energies::{GRAVITY_Z, apply_tet_plasticity, compute_total_gradient};
 use crate::deformable::mesh::{DeformableBody, DeformableKind, DeformableRenderMesh};
 use crate::deformable::network::{NedoNetwork, NedoScratch, y_up_to_z_up, z_up_to_y_up};
-use crate::physics::types::{ArmId, DualArmProprio};
+use crate::physics::types::{ArmId, DualArmProprio, HouseholdProprio, ProprioState};
+use crate::scene::apartment::BED_TOP_Z;
 use crate::scene::config::KitchenConfig;
 use anyhow::Result;
 use nalgebra::{Matrix3, Vector3};
@@ -19,12 +20,13 @@ use std::sync::Arc;
 pub struct DeformableWorld {
     pub network: Arc<NedoNetwork>,
     pub bodies: Vec<DeformableBody>,
-    pub bindings: [GripperPinchBinding; 2],
-    pub arm_press_mode: [bool; 2],
+    pub bindings: [GripperPinchBinding; 4],
+    pub arm_press_mode: [bool; 4],
+    release_cooldown: [usize; 4],
     pub iterations_per_step: usize,
     scratch: NedoScratch,
-    prev_link_pos: [[Vector3<f32>; 11]; 2],
-    prev_ee_pos: [Vector3<f32>; 2],
+    prev_link_pos: [[Vector3<f32>; 11]; 4],
+    prev_ee_pos: [Vector3<f32>; 4],
     has_prev_links: bool,
     sleep_counters: Vec<usize>,
     cfg: KitchenConfig,
@@ -39,12 +41,13 @@ impl DeformableWorld {
         Ok(Self {
             network,
             bodies,
-            bindings: [GripperPinchBinding::default(), GripperPinchBinding::default()],
-            arm_press_mode: [false, false],
+            bindings: std::array::from_fn(|_| GripperPinchBinding::default()),
+            arm_press_mode: [false; 4],
+            release_cooldown: [0; 4],
             iterations_per_step: 5, // Matches `examples/configs/franka.yaml`
             scratch: NedoScratch::default(),
-            prev_link_pos: [[Vector3::zeros(); 11]; 2],
-            prev_ee_pos: [Vector3::zeros(); 2],
+            prev_link_pos: [[Vector3::zeros(); 11]; 4],
+            prev_ee_pos: [Vector3::zeros(); 4],
             has_prev_links: false,
             sleep_counters: vec![0; n_b],
             cfg: cfg.clone(),
@@ -52,13 +55,38 @@ impl DeformableWorld {
     }
 
     fn spawn_bodies(init_s: f32) -> Vec<DeformableBody> {
+        let bed_z = (BED_TOP_Z + 0.0028) as f32;
         vec![
-            // 1. Woven sage linen kitchen dish towel centered in front shared dual-arm zone!
+            // Kitchen Countertop Deformables (z = 0.00 m):
+            // 1. Woven sage linen kitchen dish towel centered in front shared dual-arm zone
             DeformableBody::linen_towel("kitchen_towel", [0.22, 0.10], [0.115, 0.210], 13, 15, init_s),
             // 2. Squishable yellow elastic dish sponge right beside the stainless sink
             DeformableBody::kitchen_sponge("dish_sponge", [0.64, -0.01], init_s),
             // 3. Kneadable soft plastic pastry dough mound on front-right prep counter
             DeformableBody::pastry_dough("pastry_dough", [0.25, -0.17], init_s),
+            // Bedroom Mattress Deformables (z = -0.26 m — manipulated by Mobile Valet!):
+            // 4. Dusty-blue folded/unfolded cotton shirt right at the front-accessible bed folding zone
+            DeformableBody::cloth_sheet_at(
+                "bed_shirt",
+                [-1.88, 0.76],
+                bed_z,
+                [0.24, 0.18],
+                13,
+                13,
+                [0.32, 0.50, 0.72, 1.0],
+                init_s,
+            ),
+            // 5. Warm terracotta-linen throw blanket draped across the lower bed
+            DeformableBody::cloth_sheet_at(
+                "bed_blanket",
+                [-2.28, 1.24],
+                bed_z,
+                [0.34, 0.42],
+                11,
+                13,
+                [0.80, 0.46, 0.34, 1.0],
+                init_s,
+            ),
         ]
     }
 
@@ -66,8 +94,9 @@ impl DeformableWorld {
         self.cfg = cfg.clone();
         let init_s = self.network.initial_scale;
         self.bodies = Self::spawn_bodies(init_s);
-        self.bindings = [GripperPinchBinding::default(), GripperPinchBinding::default()];
-        self.arm_press_mode = [false, false];
+        self.bindings = std::array::from_fn(|_| GripperPinchBinding::default());
+        self.arm_press_mode = [false; 4];
+        self.release_cooldown = [0; 4];
         self.has_prev_links = false;
         self.sleep_counters = vec![0; self.bodies.len()];
     }
@@ -83,7 +112,31 @@ impl DeformableWorld {
         self.bodies.iter().find(|b| b.name == name)
     }
 
-    /// Explicitly binds an arm's gripper to nearby deformable vertices (used by `bimanual_fold_cloth`).
+    /// Explicitly binds any arm (`0=chef_l, 1=chef_r, 2=valet_l, 3=valet_r`) to nearby deformable vertices.
+    pub fn bind_arm_idx(
+        &mut self,
+        arm_idx: usize,
+        ee_pos: Vector3<f64>,
+        ee_rot: Matrix3<f64>,
+        radius_m: f32,
+        prefer_body: Option<&str>,
+    ) -> bool {
+        if arm_idx >= 4 {
+            return false;
+        }
+        let p = Vector3::new(ee_pos.x as f32, ee_pos.y as f32, ee_pos.z as f32);
+        let r = ee_rot.cast::<f32>();
+        self.bindings[arm_idx].try_bind(&self.bodies, p, r, radius_m, prefer_body)
+    }
+
+    pub fn release_arm_idx(&mut self, arm_idx: usize) {
+        if arm_idx < 4 {
+            self.bindings[arm_idx].release();
+            self.release_cooldown[arm_idx] = 24; // Prevent auto-rebind while opening jaws & retracting!
+        }
+    }
+
+    /// Explicitly binds a kitchen arm's gripper to nearby deformable vertices.
     pub fn bind_arm(
         &mut self,
         arm: ArmId,
@@ -92,44 +145,74 @@ impl DeformableWorld {
         radius_m: f32,
         prefer_body: Option<&str>,
     ) -> bool {
-        let p = Vector3::new(ee_pos.x as f32, ee_pos.y as f32, ee_pos.z as f32);
-        let r = ee_rot.cast::<f32>();
-        self.bindings[arm.index()].try_bind(&self.bodies, p, r, radius_m, prefer_body)
+        self.bind_arm_idx(arm.index(), ee_pos, ee_rot, radius_m, prefer_body)
     }
 
     pub fn release_arm(&mut self, arm: ArmId) {
-        self.bindings[arm.index()].release();
+        self.release_arm_idx(arm.index());
     }
 
-    /// Advances ALL NeDO deformables by `dt` synchronously with live dual-arm Panda poses.
+    /// Advances ALL NeDO deformables synchronously with ONLY the 2 Kitchen Chef arms (benchmark/legacy).
     pub fn step_with_robots(&mut self, dual: &DualArmProprio, dt: f32) {
-        // 1. Auto-bind / auto-release on jaw close/open (skipped when arm is in press/knead mode)
-        for arm in ArmId::ALL {
-            let idx = arm.index();
-            let st = dual.arm(arm);
+        self.step_with_arm_list(&[&dual.left, &dual.right], dt);
+    }
+
+    /// Advances ALL NeDO deformables (Kitchen + Bedroom) synchronously with ALL 4 Household arms!
+    pub fn step_with_household(&mut self, hh: &HouseholdProprio, dt: f32) {
+        let arms = hh.all_arms();
+        self.step_with_arm_list(&arms, dt);
+    }
+
+    fn step_with_arm_list(&mut self, arms: &[&ProprioState], dt: f32) {
+        // 1. Auto-bind / auto-release on jaw close/open (skipped during press mode or post-release cooldown)
+        for (idx, st) in arms.iter().enumerate() {
+            if self.release_cooldown[idx] > 0 {
+                self.release_cooldown[idx] -= 1;
+            }
             let p = Vector3::new(st.ee_pos.x as f32, st.ee_pos.y as f32, st.ee_pos.z as f32);
             let r = st.ee_rot.cast::<f32>();
             if self.arm_press_mode[idx] || st.finger_width_m > 0.056 {
                 if self.bindings[idx].active {
                     self.bindings[idx].release();
                 }
-            } else if st.finger_width_m > 0.004 && st.finger_width_m < 0.024 && !self.bindings[idx].active {
-                self.bindings[idx].try_bind(&self.bodies, p, r, 0.028, Some("kitchen_towel"));
+            } else if self.release_cooldown[idx] == 0
+                && st.finger_width_m > 0.004
+                && st.finger_width_m < 0.024
+                && !self.bindings[idx].active
+            {
+                let pref = if idx < 2 { Some("kitchen_towel") } else { Some("bed_shirt") };
+                self.bindings[idx].try_bind(&self.bodies, p, r, 0.028, pref);
             }
         }
 
-        // 2. Build live rigid colliders (countertop + central mug + 22 Panda links + 2 fingertip pads!)
-        let mut colliders = Vec::with_capacity(30);
-        colliders.push(RigidCollider::PlaneZ { z: 0.0 });
+        // 2. Build live multi-zone rigid colliders:
+        //    Studio floor (-0.82) + Kitchen Countertop (0.00) + Bed Mattress (-0.26) + Nightstand (-0.22) + Mug + All Panda links!
+        let mut colliders = Vec::with_capacity(6 + arms.len() * 12);
+        colliders.push(RigidCollider::PlaneZ { z: -0.82 });
+        colliders.push(RigidCollider::BoxTop {
+            min_xy: [-0.15, -0.76],
+            max_xy: [0.93, 0.76],
+            z_top: 0.0,
+        });
+        colliders.push(RigidCollider::BoxTop {
+            min_xy: [-2.58, 0.52],
+            max_xy: [-1.42, 2.06],
+            z_top: BED_TOP_Z as f32,
+        });
+        colliders.push(RigidCollider::BoxTop {
+            min_xy: [-1.31, 1.57],
+            max_xy: [-0.81, 2.07],
+            z_top: -0.22,
+        });
         colliders.push(RigidCollider::CylinderZ {
             center_xy: [self.cfg.cup_xy[0] as f32, self.cfg.cup_xy[1] as f32],
             radius: 0.042,
             z_min: 0.0,
             z_max: 0.075,
         });
-        let mut robot_pts: Vec<Vector3<f32>> = Vec::with_capacity(24);
-        for (a_idx, arm) in ArmId::ALL.iter().enumerate() {
-            let st = dual.arm(*arm);
+
+        let mut robot_pts: Vec<Vector3<f32>> = Vec::with_capacity(arms.len() * 12);
+        for (a_idx, st) in arms.iter().enumerate() {
             let is_bound = self.bindings[a_idx].active;
             let is_pressing = self.arm_press_mode[a_idx];
             let ee_p = Vector3::new(st.ee_pos.x as f32, st.ee_pos.y as f32, st.ee_pos.z as f32);
@@ -182,21 +265,26 @@ impl DeformableWorld {
             b.pinned.fill(false);
         }
         let mut body_bound = vec![false; self.bodies.len()];
-        for (a_idx, arm) in ArmId::ALL.iter().enumerate() {
+        for (a_idx, st) in arms.iter().enumerate() {
             let binding = &self.bindings[a_idx];
             if !binding.active || binding.body_idx >= self.bodies.len() {
                 continue;
             }
             body_bound[binding.body_idx] = true;
-            let st = dual.arm(*arm);
             let ee_p = Vector3::new(st.ee_pos.x as f32, st.ee_pos.y as f32, st.ee_pos.z as f32);
             let ee_r = st.ee_rot.cast::<f32>();
             let body = &mut self.bodies[binding.body_idx];
+            // Floor-guard matches kitchen (0.003) vs bed (-0.257) automatically!
+            let min_z = if body.name.starts_with("bed_") {
+                (BED_TOP_Z + 0.003) as f32
+            } else {
+                0.003
+            };
             for &(vi, local_off) in &binding.bound_verts {
                 if vi < body.pos.len() {
                     let wp = ee_p + ee_r * local_off;
                     body.pinned[vi] = true;
-                    body.pin_targets[vi] = [wp.x, wp.y, wp.z.max(0.003)];
+                    body.pin_targets[vi] = [wp.x, wp.y, wp.z.max(min_z)];
                 }
             }
         }

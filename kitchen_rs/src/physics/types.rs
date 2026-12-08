@@ -122,6 +122,47 @@ impl DualArmProprio {
     }
 }
 
+/// 4-DoF Holonomic Mobile Base + Torso Lift state for Valet (`x, y, yaw, lift`).
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub struct MobileBaseState {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+    pub lift: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vyaw: f64,
+    pub vlift: f64,
+}
+
+impl MobileBaseState {
+    #[allow(dead_code)]
+    pub fn as_cmd4(self) -> [f64; 4] {
+        [self.x, self.y, self.yaw, self.lift]
+    }
+}
+
+/// Complete 2-Robot Household Proprioception (Chef Kitchen Dual-Arm + Valet Mobile Dual-Arm).
+#[derive(Clone, Debug)]
+pub struct HouseholdProprio {
+    pub chef: DualArmProprio,
+    pub valet_arms: DualArmProprio,
+    pub valet_base: MobileBaseState,
+}
+
+impl HouseholdProprio {
+    /// Returns all 4 arm proprio snapshots in index order `[left, right, mob_left, mob_right]`.
+    pub fn all_arms(&self) -> [&ProprioState; 4] {
+        [
+            &self.chef.left,
+            &self.chef.right,
+            &self.valet_arms.left,
+            &self.valet_arms.right,
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeomType {
     Plane = 0,

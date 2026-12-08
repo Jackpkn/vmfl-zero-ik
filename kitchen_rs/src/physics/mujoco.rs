@@ -1,8 +1,8 @@
 //! Safe Rust FFI Wrapper over MuJoCo 3.17.0 (`csrc/mujoco_shim.c`), Dual-Arm Ready.
 
 use crate::physics::types::{
-    ArmId, CameraPose, DualArmProprio, GeomSnapshot, GeomType, MAX_LINK_BODIES, PANDA_LINK_RADII,
-    PANDA_TORQUE_LIMIT, ProprioState, RawMeshData,
+    ArmId, CameraPose, DualArmProprio, GeomSnapshot, GeomType, HouseholdProprio, MAX_LINK_BODIES,
+    MobileBaseState, PANDA_LINK_RADII, PANDA_TORQUE_LIMIT, ProprioState, RawMeshData,
 };
 use anyhow::{Result, bail};
 use glam::{Mat3, Vec3};
@@ -47,6 +47,13 @@ struct MjGeomSnapshotRaw {
     name: [c_char; GEOM_NAME_LEN],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MjMobileBaseStateRaw {
+    pos: [f64; 4],
+    vel: [f64; 4],
+}
+
 unsafe extern "C" {
     fn mj_shim_load_xml(xml_path: *const c_char, err_buf: *mut c_char, err_len: c_int) -> *mut MjShimRaw;
     fn mj_shim_free(s: *mut MjShimRaw);
@@ -58,6 +65,15 @@ unsafe extern "C" {
         q_right: *const f64,
         settle_steps: c_int,
     );
+    fn mj_shim_reset_household(
+        s: *mut MjShimRaw,
+        q_left: *const f64,
+        q_right: *const f64,
+        q_mob_left: *const f64,
+        q_mob_right: *const f64,
+        valet_base4: *const f64,
+        settle_steps: c_int,
+    );
     fn mj_shim_step_dual(
         s: *mut MjShimRaw,
         tau_left: *const f64,
@@ -65,10 +81,27 @@ unsafe extern "C" {
         tau_right: *const f64,
         grip_right: f64,
     );
+    fn mj_shim_step_household(
+        s: *mut MjShimRaw,
+        tau_left: *const f64,
+        grip_left: f64,
+        tau_right: *const f64,
+        grip_right: f64,
+        tau_mob_left: *const f64,
+        grip_mob_left: f64,
+        tau_mob_right: *const f64,
+        grip_mob_right: f64,
+        valet_base_cmd4: *const f64,
+    );
     fn mj_shim_get_dual_proprio(
         s: *mut MjShimRaw,
         left_out: *mut MjProprioRaw,
         right_out: *mut MjProprioRaw,
+    );
+    fn mj_shim_get_household_proprio(
+        s: *mut MjShimRaw,
+        arms_out4: *mut MjProprioRaw,
+        base_out: *mut MjMobileBaseStateRaw,
     );
     fn mj_shim_compute_arm_kinematics(
         s: *mut MjShimRaw,
@@ -203,6 +236,29 @@ impl MujocoSim {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn reset_household(
+        &mut self,
+        q_left: &[f64; 7],
+        q_right: &[f64; 7],
+        q_mob_left: &[f64; 7],
+        q_mob_right: &[f64; 7],
+        valet_base4: &[f64; 4],
+        settle_steps: usize,
+    ) {
+        unsafe {
+            mj_shim_reset_household(
+                self.raw,
+                q_left.as_ptr(),
+                q_right.as_ptr(),
+                q_mob_left.as_ptr(),
+                q_mob_right.as_ptr(),
+                valet_base4.as_ptr(),
+                settle_steps as c_int,
+            );
+        }
+    }
+
     pub fn step_dual(
         &mut self,
         tau_left: &SVector<f64, 7>,
@@ -217,6 +273,39 @@ impl MujocoSim {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_household(
+        &mut self,
+        tau_left: &SVector<f64, 7>,
+        grip_left: f64,
+        tau_right: &SVector<f64, 7>,
+        grip_right: f64,
+        tau_mob_left: &SVector<f64, 7>,
+        grip_mob_left: f64,
+        tau_mob_right: &SVector<f64, 7>,
+        grip_mob_right: f64,
+        valet_base_cmd: [f64; 4],
+    ) {
+        let tl = clamp_torques(tau_left);
+        let tr = clamp_torques(tau_right);
+        let tml = clamp_torques(tau_mob_left);
+        let tmr = clamp_torques(tau_mob_right);
+        unsafe {
+            mj_shim_step_household(
+                self.raw,
+                tl.as_ptr(),
+                grip_left,
+                tr.as_ptr(),
+                grip_right,
+                tml.as_ptr(),
+                grip_mob_left,
+                tmr.as_ptr(),
+                grip_mob_right,
+                valet_base_cmd.as_ptr(),
+            );
+        }
+    }
+
     pub fn get_dual_proprio(&mut self) -> DualArmProprio {
         let mut raw_l = unsafe { std::mem::zeroed::<MjProprioRaw>() };
         let mut raw_r = unsafe { std::mem::zeroed::<MjProprioRaw>() };
@@ -225,6 +314,74 @@ impl MujocoSim {
             left: convert_proprio(&raw_l),
             right: convert_proprio(&raw_r),
         }
+    }
+
+    pub fn get_household_proprio(&mut self) -> HouseholdProprio {
+        let mut raw_arms = [unsafe { std::mem::zeroed::<MjProprioRaw>() }; 4];
+        let mut raw_base = unsafe { std::mem::zeroed::<MjMobileBaseStateRaw>() };
+        unsafe {
+            mj_shim_get_household_proprio(self.raw, raw_arms.as_mut_ptr(), &mut raw_base);
+        }
+        HouseholdProprio {
+            chef: DualArmProprio {
+                left: convert_proprio(&raw_arms[0]),
+                right: convert_proprio(&raw_arms[1]),
+            },
+            valet_arms: DualArmProprio {
+                left: convert_proprio(&raw_arms[2]),
+                right: convert_proprio(&raw_arms[3]),
+            },
+            valet_base: MobileBaseState {
+                x: raw_base.pos[0],
+                y: raw_base.pos[1],
+                yaw: raw_base.pos[2],
+                lift: raw_base.pos[3],
+                vx: raw_base.vel[0],
+                vy: raw_base.vel[1],
+                vyaw: raw_base.vel[2],
+                vlift: raw_base.vel[3],
+            },
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn compute_arm_idx_kinematics(
+        &mut self,
+        arm_idx: usize,
+        q: &SVector<f64, 7>,
+    ) -> (Vector3<f64>, Matrix3<f64>, SMatrix<f64, 3, 7>, SMatrix<f64, 3, 7>, Vec<(Vector3<f64>, f64)>) {
+        let q_arr: [f64; 7] = [q[0], q[1], q[2], q[3], q[4], q[5], q[6]];
+        let mut ee_pos = [0.0f64; 3];
+        let mut ee_mat = [0.0f64; 9];
+        let mut jp = [0.0f64; 21];
+        let mut jr = [0.0f64; 21];
+        let mut link_pos = [0.0f64; MAX_LINK_BODIES * 3];
+        unsafe {
+            mj_shim_compute_arm_kinematics(
+                self.raw,
+                arm_idx as c_int,
+                q_arr.as_ptr(),
+                ee_pos.as_mut_ptr(),
+                ee_mat.as_mut_ptr(),
+                jp.as_mut_ptr(),
+                jr.as_mut_ptr(),
+                link_pos.as_mut_ptr(),
+            );
+        }
+        let mut spheres = Vec::with_capacity(MAX_LINK_BODIES);
+        for i in 0..MAX_LINK_BODIES {
+            spheres.push((
+                Vector3::new(link_pos[3 * i], link_pos[3 * i + 1], link_pos[3 * i + 2]),
+                PANDA_LINK_RADII[i],
+            ));
+        }
+        (
+            Vector3::new(ee_pos[0], ee_pos[1], ee_pos[2]),
+            Matrix3::from_row_slice(&ee_mat),
+            SMatrix::<f64, 3, 7>::from_row_slice(&jp),
+            SMatrix::<f64, 3, 7>::from_row_slice(&jr),
+            spheres,
+        )
     }
 
     pub fn get_arm_proprio(&mut self, arm: ArmId) -> ProprioState {

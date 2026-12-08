@@ -5,7 +5,7 @@
 #include <string.h>
 #include <mujoco/mujoco.h>
 
-#define MAX_ARMS 2
+#define MAX_ARMS 4
 #define MAX_LINK_BODIES 11
 #define GEOM_NAME_LEN 48
 
@@ -13,6 +13,19 @@ static const char* PANDA_LINKS[MAX_LINK_BODIES] = {
     "link0", "link1", "link2", "link3", "link4",
     "link5", "link6", "link7", "hand", "left_finger", "right_finger"
 };
+
+typedef struct {
+    double pos[4]; // x, y, yaw, lift
+    double vel[4]; // vx, vy, vyaw, vlift
+} MjMobileBaseState;
+
+typedef struct {
+    int present;
+    int qpos_adr[4];
+    int dof_adr[4];
+    int act_id[4];
+    double hold_pos[4];
+} MjMobileBaseIds;
 
 typedef struct {
     double q[7];
@@ -58,6 +71,8 @@ typedef struct {
     mjData* dyn_d;       // Robot-only shadow dynamics (zero external object leakage)
     int num_arms;
     MjArmIds arms[MAX_ARMS];
+    MjMobileBaseIds valet_base;
+    double valet_hold_q[2][7];
     double* jacp_buf;
     double* jacr_buf;
     double* full_m_buf;
@@ -103,18 +118,51 @@ static void resolve_arm_ids(const mjModel* m, const char* prefix, MjArmIds* out)
     }
 }
 
+static void init_valet_base(MjShim* s) {
+    memset(&s->valet_base, 0, sizeof(s->valet_base));
+    static const char* JNAMES[4] = { "valet_x", "valet_y", "valet_yaw", "valet_lift" };
+    static const char* ANAMES[4] = { "valet_x_act", "valet_y_act", "valet_yaw_act", "valet_lift_act" };
+    int all_ok = 1;
+    for (int i = 0; i < 4; ++i) {
+        int jid = mj_name2id(s->m, mjOBJ_JOINT, JNAMES[i]);
+        int aid = mj_name2id(s->m, mjOBJ_ACTUATOR, ANAMES[i]);
+        if (jid < 0 || aid < 0) {
+            all_ok = 0;
+            break;
+        }
+        s->valet_base.qpos_adr[i] = s->m->jnt_qposadr[jid];
+        s->valet_base.dof_adr[i] = s->m->jnt_dofadr[jid];
+        s->valet_base.act_id[i] = aid;
+    }
+    s->valet_base.present = all_ok;
+    // Default home park pose in central studio corridor
+    s->valet_base.hold_pos[0] = -0.95;
+    s->valet_base.hold_pos[1] = -0.18;
+    s->valet_base.hold_pos[2] = 0.0;
+    s->valet_base.hold_pos[3] = 0.08;
+}
+
 static void init_all_arms(MjShim* s) {
     resolve_arm_ids(s->m, "left_", &s->arms[0]);
     resolve_arm_ids(s->m, "right_", &s->arms[1]);
-    if (s->arms[0].present && s->arms[1].present) {
-        s->num_arms = 2;
-    } else if (!s->arms[0].present) {
-        // Fallback for single-arm unprefixed scenes
-        resolve_arm_ids(s->m, "", &s->arms[0]);
-        s->num_arms = s->arms[0].present ? 1 : 0;
-    } else {
-        s->num_arms = 1;
+    resolve_arm_ids(s->m, "mob_left_", &s->arms[2]);
+    resolve_arm_ids(s->m, "mob_right_", &s->arms[3]);
+    init_valet_base(s);
+
+    int count = 0;
+    for (int i = 0; i < MAX_ARMS; ++i) {
+        if (s->arms[i].present) count++;
     }
+    if (count == 0) {
+        resolve_arm_ids(s->m, "", &s->arms[0]);
+        count = s->arms[0].present ? 1 : 0;
+    }
+    s->num_arms = count;
+
+    static const double DEF_L[7] = { 0.50, -0.46, 0.0, -2.35, 0.0, 1.90, 0.785 };
+    static const double DEF_R[7] = { -0.50, -0.46, 0.0, -2.35, 0.0, 1.90, 0.785 };
+    memcpy(s->valet_hold_q[0], DEF_L, sizeof(DEF_L));
+    memcpy(s->valet_hold_q[1], DEF_R, sizeof(DEF_R));
 }
 
 MjShim* mj_shim_load_xml(const char* xml_path, char* err_buf, int err_len) {
@@ -175,10 +223,48 @@ static void apply_arm_ctrl(MjShim* s, int arm_idx, const double* tau7, double gr
     }
 }
 
-void mj_shim_reset_dual(MjShim* s, const double* q_left, const double* q_right, int settle_steps) {
+static void apply_valet_base_ctrl(MjShim* s, const double* base_cmd4) {
+    if (!s->valet_base.present || !base_cmd4) return;
+    for (int i = 0; i < 4; ++i) {
+        int aid = s->valet_base.act_id[i];
+        if (aid >= 0 && aid < s->m->nu) {
+            double cmd = base_cmd4[i];
+            // Exact gravity-sag feedforward on the telescoping torso ball-screw lift (kp = 24000)!
+            if (i == 3) {
+                int dof = s->valet_base.dof_adr[3];
+                cmd += s->d->qfrc_bias[dof] / 24000.0;
+            }
+            s->d->ctrl[aid] = cmd;
+            s->valet_base.hold_pos[i] = base_cmd4[i];
+        }
+    }
+}
+
+void mj_shim_reset_household(MjShim* s, const double* q_left, const double* q_right,
+                             const double* q_mob_left, const double* q_mob_right,
+                             const double* valet_base4, int settle_steps) {
     if (!s) return;
     mj_resetData(s->m, s->d);
-    const double* q_in[2] = { q_left, q_right };
+    const double* q_in[4] = {
+        q_left,
+        q_right,
+        q_mob_left ? q_mob_left : q_left,
+        q_mob_right ? q_mob_right : q_right
+    };
+    if (q_in[2]) memcpy(s->valet_hold_q[0], q_in[2], 7 * sizeof(double));
+    if (q_in[3]) memcpy(s->valet_hold_q[1], q_in[3], 7 * sizeof(double));
+
+    if (s->valet_base.present) {
+        const double def_base[4] = { -0.95, -0.18, 0.0, 0.08 };
+        const double* b = valet_base4 ? valet_base4 : def_base;
+        for (int i = 0; i < 4; ++i) {
+            s->d->qpos[s->valet_base.qpos_adr[i]] = b[i];
+            s->d->qvel[s->valet_base.dof_adr[i]] = 0.0;
+            s->valet_base.hold_pos[i] = b[i];
+            s->d->ctrl[s->valet_base.act_id[i]] = b[i];
+        }
+    }
+
     for (int a_idx = 0; a_idx < MAX_ARMS; ++a_idx) {
         const MjArmIds* a = &s->arms[a_idx];
         if (!a->present) continue;
@@ -193,6 +279,9 @@ void mj_shim_reset_dual(MjShim* s, const double* q_left, const double* q_right, 
     mj_forward(s->m, s->d);
 
     for (int k = 0; k < settle_steps; ++k) {
+        if (s->valet_base.present) {
+            apply_valet_base_ctrl(s, s->valet_base.hold_pos);
+        }
         for (int a_idx = 0; a_idx < MAX_ARMS; ++a_idx) {
             const MjArmIds* a = &s->arms[a_idx];
             if (!a->present) continue;
@@ -213,11 +302,49 @@ void mj_shim_reset_dual(MjShim* s, const double* q_left, const double* q_right, 
     mj_forward(s->m, s->d);
 }
 
+void mj_shim_reset_dual(MjShim* s, const double* q_left, const double* q_right, int settle_steps) {
+    mj_shim_reset_household(s, q_left, q_right, q_left, q_right, NULL, settle_steps);
+}
+
 void mj_shim_step_dual(MjShim* s, const double* tau_left, double grip_left,
                        const double* tau_right, double grip_right) {
     if (!s) return;
     apply_arm_ctrl(s, 0, tau_left, grip_left);
     apply_arm_ctrl(s, 1, tau_right, grip_right);
+    // Keep Valet stably parked in the apartment when stepping Chef only
+    if (s->valet_base.present) {
+        apply_valet_base_ctrl(s, s->valet_base.hold_pos);
+    }
+    for (int a_idx = 2; a_idx < MAX_ARMS; ++a_idx) {
+        const MjArmIds* a = &s->arms[a_idx];
+        if (!a->present) continue;
+        double tau[7];
+        for (int i = 0; i < 7; ++i) {
+            int qp = a->arm_qpos_adr[i];
+            int qv = a->arm_dof_adr[i];
+            double q_tgt = s->valet_hold_q[a_idx - 2][i];
+            double t = s->d->qfrc_bias[qv] + 95.0 * (q_tgt - s->d->qpos[qp]) - 18.0 * s->d->qvel[qv];
+            if (t > 87.0) t = 87.0;
+            if (t < -87.0) t = -87.0;
+            tau[i] = t;
+        }
+        apply_arm_ctrl(s, a_idx, tau, 0.04);
+    }
+    mj_step(s->m, s->d);
+}
+
+void mj_shim_step_household(MjShim* s,
+                            const double* tau_left, double grip_left,
+                            const double* tau_right, double grip_right,
+                            const double* tau_mob_left, double grip_mob_left,
+                            const double* tau_mob_right, double grip_mob_right,
+                            const double* valet_base_cmd4) {
+    if (!s) return;
+    apply_arm_ctrl(s, 0, tau_left, grip_left);
+    apply_arm_ctrl(s, 1, tau_right, grip_right);
+    apply_arm_ctrl(s, 2, tau_mob_left, grip_mob_left);
+    apply_arm_ctrl(s, 3, tau_mob_right, grip_mob_right);
+    apply_valet_base_ctrl(s, valet_base_cmd4);
     mj_step(s->m, s->d);
 }
 
@@ -282,9 +409,48 @@ static void sync_arm_into_dyn(MjShim* s, int arm_idx) {
     s->dyn_d->qvel[a->finger_dof_adr[1]] = 0.0;
 }
 
-/// Computes robot-only kinematics + M(q) + h(q,qdot) for BOTH arms in a single zero-collision pass.
+static void sync_valet_base_into_dyn(MjShim* s) {
+    if (!s->valet_base.present) return;
+    for (int i = 0; i < 4; ++i) {
+        s->dyn_d->qpos[s->valet_base.qpos_adr[i]] = s->d->qpos[s->valet_base.qpos_adr[i]];
+        s->dyn_d->qvel[s->valet_base.dof_adr[i]] = s->d->qvel[s->valet_base.dof_adr[i]];
+    }
+}
+
+/// Computes robot-only kinematics + M(q) + h(q,qdot) for ALL 4 arms + Valet mobile base in one pass!
+void mj_shim_get_household_proprio(MjShim* s, MjProprio* arms_out4, MjMobileBaseState* base_out) {
+    if (!s) return;
+    sync_valet_base_into_dyn(s);
+    for (int i = 0; i < MAX_ARMS; ++i) {
+        sync_arm_into_dyn(s, i);
+    }
+
+    mj_kinematics(s->m, s->dyn_d);
+    mj_comPos(s->m, s->dyn_d);
+    mj_crb(s->m, s->dyn_d);
+    mj_comVel(s->m, s->dyn_d);
+    mj_rne(s->m, s->dyn_d, 0, s->dyn_d->qfrc_bias);
+    mj_fullM(s->m, s->dyn_d, s->full_m_buf);
+
+    if (arms_out4) {
+        for (int i = 0; i < MAX_ARMS; ++i) {
+            if (s->arms[i].present) {
+                extract_arm_from_dyn(s, i, &arms_out4[i], 1);
+            }
+        }
+    }
+    if (base_out && s->valet_base.present) {
+        for (int i = 0; i < 4; ++i) {
+            base_out->pos[i] = s->d->qpos[s->valet_base.qpos_adr[i]];
+            base_out->vel[i] = s->d->qvel[s->valet_base.dof_adr[i]];
+        }
+    }
+}
+
+/// Computes robot-only kinematics + M(q) + h(q,qdot) for BOTH kitchen arms in a single pass.
 void mj_shim_get_dual_proprio(MjShim* s, MjProprio* left_out, MjProprio* right_out) {
     if (!s) return;
+    sync_valet_base_into_dyn(s);
     sync_arm_into_dyn(s, 0);
     sync_arm_into_dyn(s, 1);
 
@@ -308,6 +474,7 @@ void mj_shim_compute_arm_kinematics(MjShim* s, int arm_idx, const double* q7,
                                     double* jp, double* jr,
                                     double* link_pos) {
     if (!s || !q7 || arm_idx < 0 || arm_idx >= MAX_ARMS || !s->arms[arm_idx].present) return;
+    sync_valet_base_into_dyn(s);
     const MjArmIds* a = &s->arms[arm_idx];
     for (int i = 0; i < 7; ++i) {
         s->dyn_d->qpos[a->arm_qpos_adr[i]] = q7[i];

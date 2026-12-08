@@ -11,13 +11,9 @@ pub fn kitchen_architecture_xml() -> &'static str {
     <camera name="front_cam" pos="1.32 -0.35 0.66" mode="fixed" fovy="45" xyaxes="0.34 0.94 0.0 -0.40 0.14 0.90"/>
 
     <!-- =================== FULL REALISTIC 1.48m KITCHEN ARCHITECTURE =================== -->
-    <!-- Physics contact plane at z=0 (rendered flush with butcher-block oak countertop slab) -->
-    <geom name="table_top" type="plane" pos="0.40 0.0 0.0" size="2.4 2.4 0.05"
-          rgba="0.72 0.56 0.39 1" friction="0.62 0.03 0.01" condim="4" contype="1" conaffinity="1" group="0"/>
-
-    <!-- Thick 1.48m Butcher-Block Oak Countertop Slab -->
-    <geom name="kitchen_counter_slab" type="box" pos="0.39 0.0 -0.025" size="0.54 0.76 0.024"
-          rgba="0.68 0.50 0.33 1" contype="0" conaffinity="0" group="2"/>
+    <!-- Finite butcher-block oak countertop slab: exact physics top at z = 0.000 m (leaves rest of apartment open!) -->
+    <geom name="table_top" type="box" pos="0.39 0.0 -0.025" size="0.54 0.76 0.025"
+          rgba="0.72 0.56 0.39 1" friction="0.62 0.03 0.01" condim="4" contype="1" conaffinity="1" group="1"/>
     <!-- Dark Slate Lower Cabinetry + Recessed Panel Trim + Brushed Brass Drawer Pulls -->
     <geom name="kitchen_lower_cab" type="box" pos="0.41 0.0 -0.44" size="0.50 0.74 0.39"
           rgba="0.21 0.24 0.28 1" contype="0" conaffinity="0" group="2"/>
@@ -34,11 +30,7 @@ pub fn kitchen_architecture_xml() -> &'static str {
     <geom name="lower_cab_handle_r" type="box" pos="-0.112 -0.44 -0.20" size="0.006 0.065 0.007"
           rgba="0.88 0.70 0.26 1" contype="0" conaffinity="0" group="2"/>
 
-    <!-- Ceramic Tile Kitchen Floor -->
-    <geom name="kitchen_floor" type="box" pos="0.30 0.0 -0.84" size="2.8 2.8 0.02"
-          rgba="0.32 0.31 0.30 1" contype="0" conaffinity="0" group="2"/>
-
-    <!-- Full-Width Warm Ceramic Subway-Tile Backsplash & Side Walls -->
+    <!-- Full-Width Warm Ceramic Subway-Tile Backsplash & Side Divider -->
     <geom name="kitchen_backsplash" type="box" pos="0.93 0.0 0.46" size="0.02 0.78 0.50"
           rgba="0.91 0.90 0.86 1" contype="0" conaffinity="0" group="2"/>
     <geom name="kitchen_side_wall_l" type="box" pos="0.41 0.78 0.46" size="0.54 0.02 0.50"

@@ -240,3 +240,85 @@ pub fn panda_arm_contacts_xml(prefix: &str) -> String {
         p = prefix
     )
 }
+
+/// Generates the Holonomic Mobile Bimanual Home Assistant Robot ("Valet"):
+/// - 3-DoF holonomic wheeled chassis (`valet_x`, `valet_y`, `valet_yaw`) riding on studio floor `z = -0.82 m`
+/// - 1-DoF telescoping torso column (`valet_lift` 0..0.30 m: reaches BOTH bed `z = -0.26 m` & kitchen `z = 0.00 m`!)
+/// - Head RGB-D camera (`valet_head_cam`) + LiDAR puck + glowing cyan status LED ring
+/// - Two full 7-DoF Franka Panda arms (`mob_left_`, `mob_right_`) mounted on the torso shoulders!
+pub fn mobile_bimanual_valet_xml() -> String {
+    let mob_left = panda_arm_body_xml("mob_left_", [0.12, 0.26, 0.0]);
+    let mob_right = panda_arm_body_xml("mob_right_", [0.12, -0.26, 0.0]);
+    format!(
+        r#"    <!-- =================== MOBILE BIMANUAL ROBOT ("VALET") =================== -->
+    <body name="valet_chassis" pos="0 0 -0.82" gravcomp="1">
+      <inertial pos="0 0 0.14" mass="46.0" diaginertia="2.2 2.2 2.6"/>
+      <joint name="valet_x" type="slide" axis="1 0 0" range="-3.05 0.10" damping="28.0" armature="1.2"/>
+      <joint name="valet_y" type="slide" axis="0 1 0" range="-1.65 1.65" damping="28.0" armature="1.2"/>
+      <joint name="valet_yaw" type="hinge" axis="0 0 1" range="-6.2832 6.2832" damping="12.0" armature="0.6"/>
+      <!-- Sleek Matte-Titanium Mobile Chassis + Lower Bumper + Glowing Status Ring -->
+      <geom name="valet_base_col" type="cylinder" pos="0 0 0.12" size="0.24 0.10"
+            rgba="0.22 0.25 0.29 1" contype="0" conaffinity="0" group="3"/>
+      <geom name="valet_base_body" type="box" pos="0 0 0.12" size="0.24 0.22 0.085"
+            rgba="0.22 0.25 0.29 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="valet_base_top_deck" type="box" pos="0 0 0.21" size="0.22 0.20 0.012"
+            rgba="0.78 0.81 0.85 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="valet_led_ring" type="box" pos="0.242 0 0.12" size="0.008 0.18 0.016"
+            rgba="0.12 0.88 0.82 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="valet_lidar_puck" type="cylinder" pos="0.18 0 0.245" size="0.042 0.025"
+            rgba="0.12 0.14 0.17 1" contype="0" conaffinity="0" group="2"/>
+      <!-- 4 Mecanum / Omni Drive Wheels -->
+      <geom name="valet_wheel_fl" type="cylinder" pos="0.15 0.23 0.065" quat="0.7071 0.7071 0 0" size="0.065 0.024"
+            rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="valet_wheel_fr" type="cylinder" pos="0.15 -0.23 0.065" quat="0.7071 0.7071 0 0" size="0.065 0.024"
+            rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="valet_wheel_bl" type="cylinder" pos="-0.15 0.23 0.065" quat="0.7071 0.7071 0 0" size="0.065 0.024"
+            rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0" group="2"/>
+      <geom name="valet_wheel_br" type="cylinder" pos="-0.15 -0.23 0.065" quat="0.7071 0.7071 0 0" size="0.065 0.024"
+            rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0" group="2"/>
+      <!-- Lower Spine Pedestal -->
+      <geom name="valet_spine_lower" type="box" pos="-0.02 0 0.40" size="0.075 0.085 0.19"
+            rgba="0.28 0.31 0.36 1" contype="0" conaffinity="0" group="2"/>
+
+      <!-- Telescoping Upper Torso (lift=0 -> z=-0.26m bed height; lift=0.26 -> z=0.00m kitchen counter!) -->
+      <body name="valet_torso" pos="0 0 0.56" gravcomp="1">
+        <inertial pos="0 0 -0.06" mass="14.0" diaginertia="0.45 0.45 0.25"/>
+        <joint name="valet_lift" type="slide" axis="0 0 1" range="0.0 0.30" damping="35.0" armature="0.8"/>
+        <geom name="valet_spine_upper" type="box" pos="-0.02 0 -0.12" size="0.062 0.072 0.18"
+              rgba="0.84 0.87 0.90 1" contype="0" conaffinity="0" group="2"/>
+        <!-- Dual-Arm Shoulder Mounting Crossbar -->
+        <geom name="valet_shoulder_bar" type="box" pos="0.06 0 -0.02" size="0.095 0.32 0.032"
+              rgba="0.24 0.27 0.32 1" contype="0" conaffinity="0" group="2"/>
+        <!-- Head Mast & Stereo RGB-D Vision Head -->
+        <geom name="valet_neck" type="cylinder" pos="-0.02 0 0.20" size="0.032 0.18"
+              rgba="0.82 0.85 0.89 1" contype="0" conaffinity="0" group="2"/>
+        <geom name="valet_head" type="box" pos="0.03 0 0.39" size="0.075 0.095 0.052"
+              rgba="0.93 0.94 0.96 1" contype="0" conaffinity="0" group="2"/>
+        <geom name="valet_visor" type="box" pos="0.106 0 0.39" size="0.008 0.078 0.030"
+              rgba="0.08 0.12 0.18 1" contype="0" conaffinity="0" group="2"/>
+        <geom name="valet_eye_led" type="box" pos="0.114 0 0.39" size="0.003 0.056 0.008"
+              rgba="0.14 0.92 0.86 1" contype="0" conaffinity="0" group="2"/>
+        <camera name="valet_head_cam" pos="0.14 0 0.38" mode="fixed" fovy="58" xyaxes="0 -1 0 -0.58 0 0.81"/>
+
+{mob_left}
+
+{mob_right}
+      </body>
+    </body>"#
+    )
+}
+
+pub fn valet_base_actuators_xml() -> &'static str {
+    r#"    <position name="valet_x_act" joint="valet_x" kp="6400" kv="950" ctrlrange="-3.05 0.10" forcerange="-1400 1400"/>
+    <position name="valet_y_act" joint="valet_y" kp="6400" kv="950" ctrlrange="-1.65 1.65" forcerange="-1400 1400"/>
+    <position name="valet_yaw_act" joint="valet_yaw" kp="2200" kv="280" ctrlrange="-6.2832 6.2832" forcerange="-600 600"/>
+    <position name="valet_lift_act" joint="valet_lift" kp="24000" kv="1200" ctrlrange="-0.05 0.35" forcerange="-3600 3600"/>"#
+}
+
+pub fn valet_contacts_xml() -> &'static str {
+    r#"    <exclude body1="valet_chassis" body2="valet_torso"/>
+    <exclude body1="valet_torso" body2="mob_left_link0"/>
+    <exclude body1="valet_torso" body2="mob_right_link0"/>
+    <exclude body1="valet_torso" body2="mob_left_link1"/>
+    <exclude body1="valet_torso" body2="mob_right_link1"/>"#
+}

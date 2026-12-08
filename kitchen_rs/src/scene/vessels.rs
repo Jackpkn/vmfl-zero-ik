@@ -123,14 +123,14 @@ pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
     let cup_spec = VesselSpec {
         wall_prefix: "tea_cup_wall",
         pos: [cfg.cup_xy[0], cfg.cup_xy[1], 0.0005],
-        radius_mid: 0.0365,
-        wall_half_thick: 0.0035,
+        radius_mid: 0.0310,
+        wall_half_thick: 0.0032,
         wall_height: 0.068,
         base_thick: 0.005,
         n_staves: 16,
-        mass: 0.46,
+        mass: 0.34,
         rgba: [0.90, 0.42, 0.24, 1.0],
-        friction: "0.75 0.05 0.01",
+        friction: "1.15 0.08 0.02",
     };
 
     let kettle_staves = hollow_staves_xml(&kettle_spec);
@@ -194,8 +194,8 @@ pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
     <body name="tea_cup" pos="{cx:.4} {cy:.4} 0.0005">
       <freejoint name="tea_cup_free"/>
       <inertial pos="0 0 0.024" mass="{cmass:.3}" diaginertia="0.00058 0.00058 0.00052"/>
-      <geom name="tea_cup_base_col" type="cylinder" pos="0 0 0.0025" size="0.040 0.0025"
-            mass="0" friction="0.75 0.05 0.01" condim="4" rgba="0.90 0.42 0.24 1.0"
+      <geom name="tea_cup_base_col" type="cylinder" pos="0 0 0.0025" size="0.0342 0.0025"
+            mass="0" friction="0.85 0.06 0.01" condim="4" rgba="0.90 0.42 0.24 1.0"
             contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="3"/>
       <geom name="tea_cup_body_vis" type="mesh" mesh="porcelain_mug_body"
             mass="0" contype="0" conaffinity="0" rgba="0.88 0.40 0.22 1.0" group="2"/>
@@ -203,7 +203,7 @@ pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
             mass="0" contype="0" conaffinity="0" rgba="0.96 0.94 0.89 1.0" group="2"/>
       <geom name="tea_cup_handle_vis" type="mesh" mesh="porcelain_mug_handle"
             mass="0" contype="0" conaffinity="0" rgba="0.87 0.39 0.21 1.0" group="2"/>
-      <geom name="tea_cup_brew_surface" type="cylinder" pos="0 0 0.008" size="0.0315 0.001"
+      <geom name="tea_cup_brew_surface" type="cylinder" pos="0 0 0.008" size="0.0272 0.001"
             mass="0" contype="0" conaffinity="0" rgba="0.0 0.0 0.0 0.0" group="2"/>
 {cup_staves}    </body>
 

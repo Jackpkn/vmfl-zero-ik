@@ -1,3 +1,4 @@
+pub mod apartment;
 pub mod appliances;
 pub mod architecture;
 pub mod config;
