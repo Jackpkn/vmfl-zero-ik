@@ -1,81 +1,99 @@
-//! Closed-Loop Kitchen Physical Reasoning Agent + Full Autonomous Tea-Making Pipeline.
-//!
-//! Uses a dedicated headless Metal offscreen renderer for sub-2ms calibrated RGB-D captures
-//! (`overhead_cam` + `front_cam`) while driving `UniversalPrimitives` at 2,000+ Hz on the worker thread!
+//! Closed-Loop Dual-Arm VLM Agent + Optional LeRobot VLA Episode Recorder Integration.
 
 use crate::agent::vlm::{VlmDecision, VlmProvider};
-use crate::control::primitives::{ExecutionResult, PrimitiveEvent, UniversalPrimitives};
-use crate::perception::rgbd::{
-    encode_annotated_png, estimate_table_z, extract_som_detections, find_free_placement_slot,
-    parse_direction_hint, project_disk_to_box_yxyx, synthesize_pose_from_box,
-};
+use crate::control::motion::DualArmController;
+use crate::control::types::{ExecutionResult, PrimitiveEvent};
+use crate::dataset::recorder::EpisodeRecorder;
+use crate::perception::affordance::{find_free_placement_slot, parse_direction_hint, synthesize_pose_from_box};
+use crate::perception::projection::estimate_table_z;
+use crate::perception::som::{SoMDetection, encode_annotated_png, extract_som_detections};
+use crate::physics::types::{ArmId, DualArmProprio};
 use crate::render::engine::{KitchenRenderer, RgbdFrame};
 use anyhow::Result;
 use nalgebra::Vector3;
+use std::time::Instant;
 
 pub struct ClosedLoopKitchenAgent {
-    pub prims: UniversalPrimitives,
+    pub ctrl: DualArmController,
     pub offscreen_gpu: KitchenRenderer,
-    pub img_w: u32,
-    pub img_h: u32,
+    pub recorder: Option<EpisodeRecorder>,
 }
 
 impl ClosedLoopKitchenAgent {
-    pub fn new(prims: UniversalPrimitives, offscreen_gpu: KitchenRenderer) -> Self {
+    pub fn new(
+        ctrl: DualArmController,
+        offscreen_gpu: KitchenRenderer,
+        recorder: Option<EpisodeRecorder>,
+    ) -> Self {
         Self {
-            prims,
+            ctrl,
             offscreen_gpu,
-            img_w: 320,
-            img_h: 240,
+            recorder,
         }
     }
 
     pub fn capture_camera_rgbd(&mut self, cam_name: &str) -> Result<RgbdFrame> {
-        let (cam, geoms, thermal) = {
-            let sim = self.prims.sim.lock().unwrap();
+        let (cam, geoms) = {
+            let sim = self.ctrl.sim.lock().unwrap();
             let c = sim
                 .get_camera(cam_name)
-                .ok_or_else(|| anyhow::anyhow!("Camera {cam_name} not found"))?;
-            let g = sim.snapshot_geoms();
-            let th = self.prims.snapshot.read().unwrap().thermal.clone();
-            (c, g, th)
+                .ok_or_else(|| anyhow::anyhow!("Camera '{cam_name}' not found"))?;
+            (c, sim.snapshot_geoms())
         };
-        self.offscreen_gpu
-            .capture_rgbd(&cam, self.img_w, self.img_h, &geoms, &thermal, cam_name != "overhead_cam")
+        let thermal = self.ctrl.snapshot.read().unwrap().thermal.clone();
+        self.offscreen_gpu.capture_rgbd(&cam, 640, 480, &geoms, &thermal, false)
     }
 
-    /// Execute ANY free-form natural-language task via VLM -> RGB-D synthesis -> 2kHz SE(3) primitives!
+    pub fn begin_episode_recording(&mut self) {
+        if self.recorder.is_some() {
+            self.ctrl.telemetry_log = Some(Vec::with_capacity(1024));
+        }
+    }
+
+    pub fn finish_episode_recording(&mut self, task: &str) {
+        if let (Some(rec), Some(steps)) = (&mut self.recorder, self.ctrl.telemetry_log.take()) {
+            let thermal = self.ctrl.snapshot.read().unwrap().thermal.clone();
+            let sim = self.ctrl.sim.lock().unwrap();
+            match rec.save_episode(task, &steps, &sim, &mut self.offscreen_gpu, &thermal) {
+                Ok(dir) => println!("  [RECORDER] Saved LeRobot VLA episode ({} steps) -> {}", steps.len(), dir.display()),
+                Err(e) => eprintln!("  [RECORDER] Failed to save episode: {e}"),
+            }
+        }
+    }
+
+    /// Execute ANY open-ended natural-language dual-arm kitchen task via live VLM closed-loop control.
     pub fn run_vlm_task(&mut self, provider: &VlmProvider, task: &str, max_turns: usize) -> Result<String> {
+        let t0 = Instant::now();
         let mut history: Vec<String> = Vec::new();
-        println!("\n=== Running Task ({}) ===", provider.display_name());
-        println!("Goal: {task}");
+        println!("\n[TASK] \"{task}\" | Backend: {}", provider.display_name());
+        self.ctrl.set_status(format!("Task: {task}"));
+        self.begin_episode_recording();
 
+        let mut outcome = "MAX_TURNS".to_string();
         for turn in 0..max_turns {
-            let proprio = self.prims.sim.lock().unwrap().get_proprio();
-            let holding = self.prims.is_holding_object(proprio.finger_width_m);
+            let dual = self.ctrl.sim.lock().unwrap().get_dual_proprio();
+            let all_spheres = dual.all_link_spheres();
+            let rgbd_over = self.capture_camera_rgbd("overhead_cam")?;
+            let rgbd_front = self.capture_camera_rgbd("front_cam")?;
+            let table_z = estimate_table_z(&rgbd_over, &all_spheres);
+            self.ctrl.table_z = table_z;
 
-            let over_rgbd = self.capture_camera_rgbd("overhead_cam")?;
-            let front_rgbd = self.capture_camera_rgbd("front_cam")?;
-            let table_z = estimate_table_z(&over_rgbd, &proprio.link_spheres);
-            self.prims.table_z = table_z;
+            let dets = extract_som_detections(&rgbd_over, &all_spheres, table_z);
+            let over_png = encode_annotated_png(&rgbd_over.rgb, rgbd_over.width, rgbd_over.height, Some(&dets))?;
+            let front_png = encode_annotated_png(&rgbd_front.rgb, rgbd_front.width, rgbd_front.height, None)?;
 
-            let dets = extract_som_detections(&over_rgbd, &proprio.link_spheres, table_z);
-            let over_png = encode_annotated_png(&over_rgbd.rgb, over_rgbd.width, over_rgbd.height, Some(&dets))?;
-            let front_png = encode_annotated_png(&front_rgbd.rgb, front_rgbd.width, front_rgbd.height, None)?;
-
-            let thermal_str = self.prims.snapshot.read().unwrap().thermal.summary_line();
+            let thermal_str = self.ctrl.snapshot.read().unwrap().thermal.summary_line();
+            let hold_l = self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m);
+            let hold_r = self.ctrl.is_holding_object(ArmId::Right, dual.right.finger_width_m);
             let proprio_str = format!(
-                "ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={}",
-                proprio.ee_pos.x,
-                proprio.ee_pos.y,
-                proprio.ee_pos.z,
-                proprio.finger_width_m * 1000.0,
-                holding
+                "LEFT: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | RIGHT: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={}",
+                dual.left.ee_pos.x, dual.left.ee_pos.y, dual.left.ee_pos.z, dual.left.finger_width_m * 1000.0, hold_l,
+                dual.right.ee_pos.x, dual.right.ee_pos.y, dual.right.ee_pos.z, dual.right.finger_width_m * 1000.0, hold_r
             );
-            self.prims.set_status(format!("[T{turn}] Querying {}...", provider.display_name()));
-            println!("[T{turn}] THINKING | {thermal_str}");
 
-            let dec = match provider.decide_next_action(
+            self.ctrl.set_status(format!("[T{turn}] Querying {}...", provider.display_name()));
+            println!("[T{turn}] THINKING  | {} ({} SoM objects)...", provider.display_name(), dets.len());
+            let dec = provider.decide_next_action(
                 &over_png,
                 &front_png,
                 task,
@@ -83,261 +101,215 @@ impl ClosedLoopKitchenAgent {
                 &proprio_str,
                 &dets,
                 &history,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    println!("[T{turn}] VLM ERROR: {e}");
-                    history.push(format!("T{turn}: VLM_ERROR({e})"));
-                    continue;
-                }
-            };
+            )?;
 
             println!(
-                "[T{turn}] PLAN     | {} id={:?} aff={:?} dir={:?} params={:?}",
-                dec.primitive, dec.target_id, dec.affordance_type, dec.direction, dec.params
+                "[T{turn}] PLAN      | arm={} prim={} id={:?} aff={:?} dir={:?} params={:?}",
+                dec.arm.as_deref().unwrap_or("auto"),
+                dec.primitive,
+                dec.target_id,
+                dec.affordance_type,
+                dec.direction,
+                dec.params
             );
-            println!("         REASON   | {}", dec.reasoning);
+            println!("     REASONING | {}", dec.reasoning);
 
-            let prim = dec.primitive.trim();
-            if prim.eq_ignore_ascii_case("DONE") {
-                self.prims.set_status(format!("DONE: {task}"));
-                println!("[T{turn}] DONE!");
-                return Ok("DONE".into());
-            }
-            if prim.eq_ignore_ascii_case("FAIL") {
-                self.prims.set_status(format!("FAIL: {}", dec.reasoning));
-                return Ok("FAIL".into());
+            if dec.primitive == "DONE" || dec.primitive == "FAIL" {
+                println!(
+                    "--- Finished: {} | turns={} | wall={:.1}s | {} ---",
+                    dec.primitive,
+                    turn + 1,
+                    t0.elapsed().as_secs_f64(),
+                    thermal_str
+                );
+                self.ctrl.set_status(format!("{}: {}", dec.primitive, dec.reasoning));
+                outcome = dec.primitive;
+                break;
             }
 
-            let res = self.dispatch_decision(&dec, &over_rgbd, &dets, &proprio.link_spheres, table_z, &proprio.ee_rot, holding);
+            let res = self.execute_decision(&dec, &rgbd_over, &dets, &dual, table_z);
             println!(
-                "[T{turn}] RESULT   | {} -> {}: {}",
+                "[T{turn}] RESULT    | [{}] {} -> {}: {}",
+                res.arm.as_str(),
                 res.primitive,
                 res.event.as_str(),
                 res.message
             );
             history.push(format!(
-                "T{turn}: {} -> {} ({})",
-                res.primitive,
+                "T{turn}: [{}] {} id={:?} -> {} ({})",
+                res.arm.as_str(),
+                dec.primitive,
+                dec.target_id,
                 res.event.as_str(),
                 res.message
             ));
-
-            // Clear arm back to observation posture after releases so next turn has unobstructed overhead view
-            let st_post = self.prims.sim.lock().unwrap().get_proprio();
-            if !self.prims.is_holding_object(st_post.finger_width_m) && prim != "release_and_clear" {
-                self.prims.release_and_clear();
-            }
         }
-        self.prims.set_status("Reached max turns.");
-        Ok("MAX_TURNS".into())
+
+        self.finish_episode_recording(task);
+        Ok(outcome)
     }
 
-    fn dispatch_decision(
+    fn resolve_arm(&self, dec: &VlmDecision, target_y_hint: Option<f64>, dual: &DualArmProprio) -> ArmId {
+        match dec.arm.as_deref().map(|s| s.trim().to_lowercase()).as_deref() {
+            Some("left") | Some("l") => return ArmId::Left,
+            Some("right") | Some("r") => return ArmId::Right,
+            _ => {}
+        }
+        // For primitives acting on a currently held object, pick the arm that is holding something!
+        if matches!(
+            dec.primitive.as_str(),
+            "guarded_transport_and_place" | "pivot_and_pour" | "constrained_slide" | "constrained_hinge"
+        ) {
+            let hl = self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m);
+            let hr = self.ctrl.is_holding_object(ArmId::Right, dual.right.finger_width_m);
+            if hl && !hr {
+                return ArmId::Left;
+            }
+            if hr && !hl {
+                return ArmId::Right;
+            }
+        }
+        if let Some(y) = target_y_hint {
+            return ArmId::nearest_for_y(y);
+        }
+        ArmId::Right
+    }
+
+    fn execute_decision(
         &mut self,
         dec: &VlmDecision,
-        over_rgbd: &RgbdFrame,
-        dets: &[crate::perception::rgbd::SoMDetection],
-        link_spheres: &[(Vector3<f64>, f64)],
+        rgbd: &RgbdFrame,
+        dets: &[SoMDetection],
+        dual: &DualArmProprio,
         table_z: f64,
-        ref_rot: &nalgebra::Matrix3<f64>,
-        holding: bool,
     ) -> ExecutionResult {
-        let param_bool = |k: &str, def: bool| -> bool {
-            dec.params.get(k).and_then(|v| v.as_bool()).unwrap_or(def)
-        };
-        let param_f64 = |k: &str, def: f64| -> f64 {
-            dec.params.get(k).and_then(|v| v.as_f64()).unwrap_or(def)
+        let all_spheres = dual.all_link_spheres();
+        let resolve_box = || -> Option<([f64; 4], Option<f64>)> {
+            if let Some(tid) = dec.target_id {
+                if let Some(d) = dets.iter().find(|x| x.id == tid) {
+                    return Some((d.box_yxyx, Some(d.center_xyz_m[1])));
+                }
+            }
+            dec.box_yxyx.map(|b| (b, None))
         };
 
-        let use_free = dec.primitive == "guarded_transport_and_place" && param_bool("use_free_slot", false);
-        let resolved_box = if use_free {
-            None
-        } else if let Some(tid) = dec.target_id {
-            dets.iter()
-                .find(|d| d.id == tid)
-                .map(|d| d.box_yxyx)
-                .or(dec.box_yxyx)
-        } else {
-            dec.box_yxyx
+        let p_f64 = |k: &str, default: f64| -> f64 {
+            dec.params.get(k).and_then(|v| v.as_f64()).unwrap_or(default)
+        };
+        let p_bool = |k: &str, default: bool| -> bool {
+            dec.params.get(k).and_then(|v| v.as_bool()).unwrap_or(default)
         };
 
         match dec.primitive.as_str() {
-            "release_and_clear" => self.prims.release_and_clear(),
+            "release_and_clear" => {
+                let arm = self.resolve_arm(dec, None, dual);
+                self.ctrl.release_and_clear(arm)
+            }
             "approach_and_grasp" => {
-                let Some(bx) = resolved_box else {
-                    return invalid_res("approach_and_grasp requires target_id or box_yxyx.");
+                let Some((bx, y_hint)) = resolve_box() else {
+                    return invalid_res(ArmId::Right, "approach_and_grasp requires target_id or box_yxyx");
                 };
                 let aff = dec.affordance_type.as_deref().unwrap_or("body_pinch");
-                match synthesize_pose_from_box(
-                    over_rgbd,
+                let arm_pre = self.resolve_arm(dec, y_hint, dual);
+                let pose = match synthesize_pose_from_box(
+                    rgbd,
                     bx,
                     aff,
-                    link_spheres,
+                    &all_spheres,
                     table_z,
                     dec.direction.as_deref(),
-                    Some(ref_rot),
+                    Some(&dual.arm(arm_pre).ee_rot),
                 ) {
-                    Ok(pose) => self.prims.approach_and_grasp(&pose, param_f64("max_grip_force", 45.0)),
-                    Err(e) => invalid_res(&format!("Pose synthesis failed: {e}")),
-                }
+                    Ok(p) => p,
+                    Err(e) => return invalid_res(arm_pre, &format!("RGB-D grasp synthesis failed: {e}")),
+                };
+                let arm = self.resolve_arm(dec, Some(pose.position.y), dual);
+                self.ctrl.approach_and_grasp(arm, &pose, p_f64("max_grip_force", 45.0))
             }
             "guarded_transport_and_place" => {
-                if !holding {
-                    return invalid_res("Gripper is empty — call approach_and_grasp first.");
-                }
-                let invert = param_bool("invert", false);
+                let arm = self.resolve_arm(dec, None, dual);
+                let use_free = p_bool("use_free_slot", false);
                 let target_pos = if use_free {
-                    find_free_placement_slot(over_rgbd, link_spheres, table_z)
-                } else if let Some(bx) = resolved_box {
-                    match synthesize_pose_from_box(over_rgbd, bx, "flat_surface", link_spheres, table_z, None, Some(ref_rot)) {
+                    find_free_placement_slot(rgbd, &all_spheres, table_z)
+                } else if let Some((bx, _)) = resolve_box() {
+                    match synthesize_pose_from_box(
+                        rgbd,
+                        bx,
+                        "flat_surface",
+                        &all_spheres,
+                        table_z,
+                        None,
+                        Some(&dual.arm(arm).ee_rot),
+                    ) {
                         Ok(p) => p.position,
-                        Err(e) => return invalid_res(&format!("Target surface synthesis failed: {e}")),
+                        Err(e) => return invalid_res(arm, &format!("RGB-D placement synthesis failed: {e}")),
                     }
                 } else {
-                    return invalid_res("guarded_transport_and_place requires target_id, box_yxyx, or use_free_slot=true.");
+                    find_free_placement_slot(rgbd, &all_spheres, table_z)
                 };
-                self.prims.guarded_transport_and_place(
+                self.ctrl.guarded_transport_and_place(
+                    arm,
                     target_pos,
-                    param_bool("upright_lock", true),
-                    param_f64("touchdown_force", 2.0),
-                    param_bool("release_on_place", true),
-                    invert,
+                    p_bool("upright_lock", true),
+                    p_f64("touchdown_force", 2.0),
+                    p_bool("release_on_place", true),
+                    p_bool("invert", false),
                 )
             }
             "constrained_slide" => {
+                let arm = self.resolve_arm(dec, None, dual);
                 let dir = parse_direction_hint(dec.direction.as_deref()).unwrap_or(-Vector3::y());
-                self.prims.constrained_slide(
+                self.ctrl.constrained_slide(
+                    arm,
                     dir,
-                    param_f64("distance", 0.13),
-                    param_f64("max_force", 20.0),
-                    param_bool("release_at_end", true),
+                    p_f64("distance", 0.13),
+                    p_f64("max_force", 20.0),
+                    p_bool("release_at_end", true),
                 )
             }
             "constrained_hinge" => {
-                let rad = param_f64("radius_hint_m", 0.0);
-                let ax = dec
-                    .params
-                    .get("hinge_axis")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_direction_hint(Some(s)))
+                let arm = self.resolve_arm(dec, None, dual);
+                let ax = parse_direction_hint(dec.params.get("hinge_axis").and_then(|v| v.as_str()))
                     .unwrap_or(Vector3::z());
-                let sweep = param_f64("sweep_angle_rad", 1.5);
-                if rad <= 0.025 && ax.z.abs() < 0.45 && sweep.abs() >= 2.2 && self.prims.last_grasp_affordance != "handle_pull" {
-                    return invalid_res("Do NOT use constrained_hinge to invert a free object — use guarded_transport_and_place with params={'invert': true} instead.");
-                }
-                self.prims.constrained_hinge(
+                let tang = parse_direction_hint(dec.direction.as_deref());
+                self.ctrl.constrained_hinge(
+                    arm,
                     ax,
-                    parse_direction_hint(dec.direction.as_deref()),
-                    sweep,
-                    rad,
-                    param_f64("max_force", 20.0),
-                    param_bool("release_at_end", true),
+                    tang,
+                    p_f64("sweep_angle_rad", 1.55),
+                    p_f64("radius_hint_m", 0.0),
+                    p_f64("max_force", 20.0),
+                    p_bool("release_at_end", true),
                 )
             }
             "pivot_and_pour" => {
-                if !holding {
-                    return invalid_res("Gripper is empty — grasp the kettle or milk pitcher first.");
-                }
-                let Some(bx) = resolved_box else {
-                    return invalid_res("pivot_and_pour requires target cup target_id or box_yxyx.");
+                let arm = self.resolve_arm(dec, None, dual);
+                let Some((bx, _)) = resolve_box() else {
+                    return invalid_res(arm, "pivot_and_pour requires target_id or box_yxyx of receiving cup");
                 };
-                match synthesize_pose_from_box(over_rgbd, bx, "flat_surface", link_spheres, table_z, None, Some(ref_rot)) {
-                    Ok(p) => self.prims.pivot_and_pour(p.position, param_f64("angle_rad", 2.05)),
-                    Err(e) => invalid_res(&format!("Pour target synthesis failed: {e}")),
-                }
+                let cup_pose = match synthesize_pose_from_box(
+                    rgbd,
+                    bx,
+                    "flat_surface",
+                    &all_spheres,
+                    table_z,
+                    None,
+                    Some(&dual.arm(arm).ee_rot),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return invalid_res(arm, &format!("Cup pose synthesis failed: {e}")),
+                };
+                let rim_pos = Vector3::new(cup_pose.position.x, cup_pose.position.y, table_z + 0.073);
+                self.ctrl.pivot_and_pour(arm, rim_pos, p_f64("angle_rad", 2.22))
             }
-            other => invalid_res(&format!("Unknown primitive: {other}")),
+            other => invalid_res(ArmId::Right, &format!("Unknown primitive: {other}")),
         }
-    }
-
-    /// Full End-to-End Autonomous Tea-Making Demo (100% real RGB-D depth + 2kHz MuJoCo physics — ZERO teleportation!).
-    /// 1. Ignite induction stove knob (glowing coil!)
-    /// 2. Drop crimson tea bag into ceramic tea cup
-    /// 3. Drop white sugar cube into ceramic tea cup
-    /// 4. Boil kettle to 100 C (live rising steam!) & pour hot water into tea cup (brews amber tea!)
-    /// 5. Pour creamy milk from milk pitcher into tea cup (turns creamy chai milk-tea!)
-    /// 6. Return vessels cleanly and turn stove off!
-    pub fn run_autonomous_make_tea_demo(&mut self) -> Result<()> {
-        println!("\n=== Autonomous Full-Kitchen Tea-Making Demo (Pure RGB-D + 2kHz Rust MuJoCo) ===");
-        let cfg = self.prims.cfg.clone();
-
-        // Helper: synthesize live 6-DoF grasp strictly from fresh Metal RGB-D crop around rough search zone!
-        let pick_at_zone = |agent: &mut Self, xy: [f64; 2], r_m: f64, aff: &str, label: &str| -> Result<bool> {
-            agent.prims.set_status(format!("Step: Grasping {label} from live RGB-D..."));
-            let proprio = agent.prims.sim.lock().unwrap().get_proprio();
-            let rgbd = agent.capture_camera_rgbd("overhead_cam")?;
-            let tz = estimate_table_z(&rgbd, &proprio.link_spheres);
-            agent.prims.table_z = tz;
-            let bx = project_disk_to_box_yxyx(&rgbd, [xy[0], xy[1], tz + 0.03], r_m)
-                .ok_or_else(|| anyhow::anyhow!("Could not project {label} into overhead camera"))?;
-            let pose = synthesize_pose_from_box(&rgbd, bx, aff, &proprio.link_spheres, tz, None, Some(&proprio.ee_rot))?;
-            let res = agent.prims.approach_and_grasp(&pose, 45.0);
-            println!("  [GRASP {label}] {} ({})", res.event.as_str(), res.message);
-            Ok(res.success)
-        };
-
-        // 1. Turn ON the Induction Stove Rotary Knob -> burner glows bright red-orange & starts boiling kettle!
-        if pick_at_zone(self, cfg.knob_xy, 0.042, "handle_pull", "induction stove knob")? {
-            let r = self.prims.constrained_hinge(Vector3::z(), None, 1.65, 0.0, 20.0, true);
-            println!("  [STOVE ON] {} ({})", r.event.as_str(), r.message);
-            self.prims.release_and_clear();
-        }
-
-        // 2. Pick Crimson Tea Bag & place gently into Ceramic Tea Cup (release clear above 73mm cup rim!)
-        if pick_at_zone(self, cfg.tea_bag_xy, 0.040, "body_pinch", "crimson tea bag")? {
-            let cup_tgt = Vector3::new(cfg.cup_xy[0], cfg.cup_xy[1], self.prims.table_z + 0.105);
-            let r = self.prims.guarded_transport_and_place(cup_tgt, true, 2.0, true, false);
-            println!("  [DROP TEA BAG] {} ({})", r.event.as_str(), r.message);
-            self.prims.release_and_clear();
-        }
-
-        // 3. Pick White Sugar Cube & place gently into Ceramic Tea Cup
-        if pick_at_zone(self, cfg.sugar_xy, 0.038, "body_pinch", "sugar cube")? {
-            let cup_tgt = Vector3::new(cfg.cup_xy[0], cfg.cup_xy[1], self.prims.table_z + 0.105);
-            let r = self.prims.guarded_transport_and_place(cup_tgt, true, 2.0, true, false);
-            println!("  [DROP SUGAR] {} ({})", r.event.as_str(), r.message);
-            self.prims.release_and_clear();
-        }
-
-        // Brief simmer so kettle reaches 100 C boiling with live Metal steam!
-        self.prims.set_status("Boiling kettle to 100 C...");
-        self.prims.compliant_hold(600.0, 0.04, Vector3::zeros());
-        println!("  [THERMAL] {}", self.prims.snapshot.read().unwrap().thermal.summary_line());
-
-        // 4. Grasp Boiling Stainless Kettle -> Pour Hot Water into Tea Cup -> Return Kettle to Stove!
-        if pick_at_zone(self, cfg.kettle_xy, 0.048, "body_pinch", "boiling kettle")? {
-            let cup_p = Vector3::new(cfg.cup_xy[0], cfg.cup_xy[1], self.prims.table_z + 0.073);
-            let rp = self.prims.pivot_and_pour(cup_p, 2.38);
-            println!("  [POUR HOT WATER] {} ({})", rp.event.as_str(), rp.message);
-            let stove_p = Vector3::new(cfg.kettle_xy[0], cfg.kettle_xy[1], self.prims.table_z + 0.010);
-            let rset = self.prims.guarded_transport_and_place(stove_p, true, 2.0, true, false);
-            println!("  [RETURN KETTLE] {} ({})", rset.event.as_str(), rset.message);
-            self.prims.release_and_clear();
-        }
-
-        // 5. Grasp Ceramic Milk Pitcher -> Pour Milk into Brewed Tea -> Creamy Chai!
-        if pick_at_zone(self, cfg.milk_xy, 0.045, "body_pinch", "milk pitcher")? {
-            let cup_p = Vector3::new(cfg.cup_xy[0], cfg.cup_xy[1], self.prims.table_z + 0.073);
-            let rp = self.prims.pivot_and_pour(cup_p, 2.38);
-            println!("  [POUR MILK] {} ({})", rp.event.as_str(), rp.message);
-            let milk_home = Vector3::new(cfg.milk_xy[0], cfg.milk_xy[1], self.prims.table_z + 0.004);
-            let rset = self.prims.guarded_transport_and_place(milk_home, true, 2.0, true, false);
-            println!("  [RETURN MILK] {} ({})", rset.event.as_str(), rset.message);
-            self.prims.release_and_clear();
-        }
-
-        // 6. Steep & print final physical tea status!
-        self.prims.compliant_hold(400.0, 0.04, Vector3::zeros());
-        let summary = self.prims.snapshot.read().unwrap().thermal.summary_line();
-        self.prims.set_status(format!("TEA READY! {summary}"));
-        println!("=== TEA READY! {summary} ===");
-        Ok(())
     }
 }
 
-fn invalid_res(msg: &str) -> ExecutionResult {
+fn invalid_res(arm: ArmId, msg: &str) -> ExecutionResult {
     ExecutionResult {
+        arm,
         primitive: "INVALID".into(),
         event: PrimitiveEvent::UnexpectedContact,
         success: false,

@@ -1,11 +1,7 @@
-//! Native 60-120 FPS macOS Metal Interactive Window (`winit 0.30` + `wgpu 31`)
-//!
-//! Main thread exclusively drives Metal PBR rendering + mouse orbit/pan/zoom + camera hotkeys;
-//! Physics + VLM Closed-Loop Agent run concurrently on a dedicated worker thread so the window
-//! NEVER stutters or freezes, even during VLM API calls!
+//! Native 120+ FPS macOS Metal Interactive Dual-Arm Kitchen Window (`winit 0.30` + `wgpu 31`).
 
-use crate::control::primitives::SharedRenderSnapshot;
-use crate::physics::mujoco::RawMeshData;
+use crate::control::types::SharedRenderSnapshot;
+use crate::physics::types::RawMeshData;
 use crate::render::camera::OrbitCamera;
 use crate::render::engine::KitchenRenderer;
 use anyhow::Result;
@@ -23,7 +19,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 pub enum WorkerCommand {
     RunTask(String),
     RunMakeTeaDemo,
-    ResetScene(bool), // randomize
+    ResetScene(bool),
     Quit,
 }
 
@@ -55,8 +51,8 @@ impl ApplicationHandler for KitchenWindowApp {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("Kitchen-RS — Apple Metal PBR Robot Simulator (1/2/3: Cam | T: Make Tea | R: Reset)")
-            .with_inner_size(LogicalSize::new(1280.0, 820.0));
+            .with_title("Kitchen-RS Dual-Arm [Apple Metal] (1-5: Cams | T: Tea Demo | R: Reset)")
+            .with_inner_size(LogicalSize::new(1360.0, 840.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create macOS window"));
         let size = window.inner_size();
 
@@ -171,12 +167,14 @@ impl ApplicationHandler for KitchenWindowApp {
                             KeyCode::Digit1 => self.camera = OrbitCamera::preset_overview(),
                             KeyCode::Digit2 => self.camera = OrbitCamera::preset_overhead(),
                             KeyCode::Digit3 => self.camera = OrbitCamera::preset_tea_closeup(),
+                            KeyCode::Digit4 => self.camera = OrbitCamera::preset_left_station(),
+                            KeyCode::Digit5 => self.camera = OrbitCamera::preset_right_cooking(),
                             KeyCode::KeyT => {
-                                println!("[UI] Triggered autonomous Make-Tea demo!");
+                                println!("[UI] Triggered Bimanual Make-Tea demo!");
                                 let _ = self.cmd_tx.send(WorkerCommand::RunMakeTeaDemo);
                             }
                             KeyCode::KeyR => {
-                                println!("[UI] Resetting kitchen scene...");
+                                println!("[UI] Resetting dual-arm kitchen scene...");
                                 let _ = self.cmd_tx.send(WorkerCommand::ResetScene(false));
                             }
                             KeyCode::Escape => {
@@ -199,7 +197,7 @@ impl ApplicationHandler for KitchenWindowApp {
                     self.fps_accum_time = 0.0;
                     if let (Some(gpu), Ok(snap)) = (&self.gpu, self.snapshot.read()) {
                         gpu.window.set_title(&format!(
-                            "Kitchen-RS [Metal {:.0} FPS] | {} | {}",
+                            "Kitchen-RS Dual-Arm [Metal {:.0} FPS] | {} | {}",
                             self.live_fps,
                             snap.thermal.summary_line(),
                             snap.status_text

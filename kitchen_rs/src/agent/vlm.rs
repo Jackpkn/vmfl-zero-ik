@@ -1,6 +1,6 @@
 //! Native Rust Multi-Provider VLM Client (Google AI Studio Gemini, Vertex AI Gemini, OpenAI, Anthropic).
 
-use crate::perception::rgbd::SoMDetection;
+use crate::perception::som::SoMDetection;
 use anyhow::{Result, bail};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -8,18 +8,20 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Command;
 
-pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop robotic physical reasoning controller operating a 7-DoF Franka Panda in a full realistic kitchen.
-You NEVER output millimeter coordinates — you choose a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000] image coordinates, plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF grasp poses.
+pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop bimanual robotic physical reasoning controller operating TWO 7-DoF Franka Panda arms ("left" and "right") in a full realistic 1.48 m kitchen.
+- "left" arm (base at y=+0.34) owns the left side (y > 0): sliding tea drawer, hinged spice cabinet, mini-fridge, sink & working faucet tap, crimson tea bag, sugar cube, and shares the central terracotta tea mug & cutting board.
+- "right" arm (base at y=-0.34) owns the right side (y < 0): 2-burner induction stove + dual rotary knobs, boiling brushed-steel kettle, porcelain milk pitcher, microwave, and shares the central terracotta tea mug & cutting board.
+You NEVER output millimeter coordinates — choose "arm": "left"|"right"|"auto", a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000], plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF grasp poses.
 
 AVAILABLE PRIMITIVES:
 1. "approach_and_grasp":
-   Grasp an object or handle cleanly.
+   Grasp an object or handle cleanly with "arm" ("left"|"right"|"auto").
    Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]),
              "affordance_type": "body_pinch"|"top_grasp"|"handle_pull"
    Optional: "direction": "+x"|"-x"|"+y"|"-y"|"-z", "params": {"max_grip_force": 45.0}
 2. "guarded_transport_and_place":
-   Lift held object, move collision-free, and place gently onto a target surface or inside a hollow cup/bowl.
-   Set "params": {"invert": true} to cleanly flip the held cup/object 180 degrees upside down in clear air before placing.
+   Lift held object with "arm", transit collision-free, and place gently flat onto a surface or into a mug.
+   Set "params": {"invert": true} to flip a cup/object 180 degrees upside down in clear air before placing.
    Set "params": {"use_free_slot": true} to place onto an onboard verified clear countertop spot.
    Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax] OR "params": {"use_free_slot": true}),
              "affordance_type": "flat_surface"
@@ -28,25 +30,20 @@ AVAILABLE PRIMITIVES:
    Pull or push a grasped sliding drawer handle along a world axis ("+x"|"-x"|"+y"|"-y").
    Required: "direction", "params": {"distance": 0.13, "max_force": 20.0, "release_at_end": true}
 4. "constrained_hinge":
-   Twist a grasped rotary stove knob ("radius_hint_m": 0.0, "hinge_axis": "+z", "sweep_angle_rad": 1.6 to turn ON or -1.6 to turn OFF)
-   OR swing a grasped hinged cabinet door ("radius_hint_m": 0.11, "hinge_axis": "-z", "direction": "-y", "sweep_angle_rad": 1.2).
-   NEVER use constrained_hinge to invert a free tabletop cup/object (use guarded_transport_and_place with "invert": true!).
+   Twist a grasped rotary stove knob or sink faucet valve ("radius_hint_m": 0.0, "hinge_axis": "+z", "sweep_angle_rad": 1.6 for ON or -1.6 for OFF)
+   OR swing a grasped hinged fridge/microwave/cabinet door ("radius_hint_m": 0.11, "hinge_axis": "-z", "direction": "-y", "sweep_angle_rad": 1.2).
 5. "pivot_and_pour":
-   Move held kettle or milk pitcher above a receiving cup and smoothly pour liquid into it!
-   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (target cup!),
-             "params": {"angle_rad": 2.05}
-6. "release_and_clear": Open gripper and retract arm to clear overhead view.
+   Move held kettle or milk pitcher above the receiving mug and execute fixed-lip spout-pivot pouring!
+   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (target mug!),
+             "params": {"angle_rad": 2.22}
+6. "release_and_clear": Open gripper on "arm" and retract it to clear overhead view.
 7. "DONE": Visually verified that EVERY part of the user's goal is complete in the CURRENT images.
 8. "FAIL": Physically impossible.
-
-TEA-MAKING PHYSICS:
-- To boil water in the kettle: grasp the red-fin rotary stove knob (front-right beside the black induction cooktop) with "handle_pull" -> call "constrained_hinge" (radius_hint_m=0.0, hinge_axis="+z", sweep_angle_rad=1.6, release_at_end=true) so the burner glows orange-red and heats the kettle to 100 C!
-- Drop the crimson tea bag and/or white sugar cube into the terracotta ceramic tea cup via approach_and_grasp -> guarded_transport_and_place.
-- Pour hot water from the stainless-steel kettle (and milk from the white milk pitcher if requested) into the tea cup via approach_and_grasp -> pivot_and_pour -> guarded_transport_and_place (set vessel back down cleanly!).
 
 Respond with STRICT JSON ONLY (no markdown fences):
 {
   "reasoning": "<concise visual + physical reasoning>",
+  "arm": "left"|"right"|"auto",
   "primitive": "<primitive name>",
   "target_id": <int> or null,
   "box_yxyx": [ymin, xmin, ymax, xmax] or null,
@@ -59,6 +56,8 @@ Respond with STRICT JSON ONLY (no markdown fences):
 pub struct VlmDecision {
     #[serde(default)]
     pub reasoning: String,
+    #[serde(default)]
+    pub arm: Option<String>,
     pub primitive: String,
     #[serde(default)]
     pub target_id: Option<usize>,
