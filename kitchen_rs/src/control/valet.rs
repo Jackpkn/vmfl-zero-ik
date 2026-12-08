@@ -257,9 +257,10 @@ impl ValetRuntime {
                         self.cmd_base[1] += (dy / dist) * step_xy;
                     }
 
-                    // Smoothly rotate heading toward travel direction mid-route, then exact dock yaw near goal!
+                    // Smooth holonomic heading: follow travel direction on multi-leg detours when unloaded,
+                    // otherwise rotate monotonically toward `target_yaw` with zero sudden whips!
                     let at_final_leg = *wp_idx + 1 >= waypoints.len();
-                    let desired_yaw = if at_final_leg || dist < 0.22 {
+                    let desired_yaw = if self.carrying_right || at_final_leg || dist < 0.25 {
                         *target_yaw
                     } else {
                         dy.atan2(dx)
@@ -508,6 +509,7 @@ impl DualArmController {
             cloth.surface_z,
             Some(yaw),
             0.51,
+            Some(start_xy),
             &self.valet.dynamic_obstacles,
         );
         let r_down = top_down_rot_for_yaw(bed_pose[2]);
@@ -823,11 +825,13 @@ impl DualArmController {
         let mut total_steps = self.valet_wait_until_idle(9000.0);
 
         // Dynamically compute pickup dock (kitchen corridor aligned) & dropoff dock (facing target)!
+        let cur = self.valet.cmd_base;
         let pick_dock = compute_dock_pose_for_target(
             [pick_xyz.x, pick_xyz.y, surface_z_pick],
             surface_z_pick,
             if pick_xyz.x > -0.10 { Some(0.0) } else { None },
             0.64,
+            Some([cur[0], cur[1]]),
             &self.valet.dynamic_obstacles,
         );
         let place_pref_yaw = if place_xyz.y > 1.35 {
@@ -840,10 +844,9 @@ impl DualArmController {
             surface_z_place,
             place_pref_yaw,
             0.58,
+            Some([pick_dock[0], pick_dock[1]]),
             &self.valet.dynamic_obstacles,
         );
-
-        let cur = self.valet.cmd_base;
         let d_dock = ((cur[0] - pick_dock[0]).powi(2) + (cur[1] - pick_dock[1]).powi(2)).sqrt();
         if d_dock > 0.05 || (cur[3] - pick_dock[3]).abs() > 0.02 || wrap_angle_diff(pick_dock[2], cur[2]).abs() > 0.08 {
             self.valet.enqueue_drive_to_pose(

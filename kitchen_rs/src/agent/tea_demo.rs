@@ -471,6 +471,7 @@ impl ClosedLoopKitchenAgent {
             snap1.table_z,
             Some(0.0),
             0.64,
+            Some(v_start),
             &self.ctrl.valet.dynamic_obstacles,
         );
         self.ctrl.valet.enqueue_drive_to_pose(

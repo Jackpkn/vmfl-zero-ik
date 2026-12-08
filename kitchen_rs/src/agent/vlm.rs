@@ -23,9 +23,10 @@ pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop multi-robot hou
   Valet can run CONCURRENTLY in the background while Chef works in the kitchen!
 
 CALIBRATED MULTI-CAMERA VIEWS PROVIDED EVERY TURN:
-- Image 1 (`"camera": "kitchen"`): Top-down Kitchen Overhead RGB-D with [0..1000] grid & numbered [id] badges (vessels, appliances, knobs, flat woven sage linen kitchen towel, flat teal serving coaster, pastry dough, yellow dish sponge). Axes: +X down-screen, +Y right-screen, -Y left-screen.
-- Image 2 (`"camera": "bedroom"`): Top-down Bedroom + Nightstand Overhead RGB-D with [0..1000] grid & numbered [id] badges (dusty-blue bed shirt, warm terracotta blanket, pillows, nightstand teal tea coaster, bedside lamp, delivered mug). Axes: +X right-screen (toward nightstand), +Y up-screen (toward headboard).
-- Image 3 (`"camera": "floor"`): Low-angle Studio Floor RGB-D (fused with opposing floor camera) with [0..1000] grid & numbered [id] badges showing movable floor objects & dynamic obstacles across the hardwood floor!
+- Image 1 (`"camera": "kitchen"`): Top-down Kitchen Overhead RGB-D with [0..1000] grid & numbered [id] badges. Each detection includes pure rendered `mean_rgb` [R,G,B] and `size_cm` [dx,dy,height] to distinguish objects cleanly (e.g. tall kettle vs low golden dough mound vs flat teal coaster vs flat green linen towel). Axes: +X down-screen, +Y right-screen, -Y left-screen.
+- Image 1B (3/4 Kitchen Perspective Close-Up): Shows exact 3D heights, burner glow, steam, dough dome vs flat coaster, and kettle spout.
+- Image 2 (`"camera": "bedroom"`): Top-down Bedroom + Nightstand Overhead RGB-D with [0..1000] grid & numbered [id] badges (blue bed shirt, terracotta blanket, pillows, nightstand teal tea coaster, lamp, delivered mug). Axes: +X right-screen (toward nightstand), +Y up-screen (toward headboard).
+- Image 3A & 3B (`"camera": "floor"`): Dual opposing low-angle Studio Floor RGB-D cameras with matching global floor [id] badges showing movable floor objects & dynamic obstacles across the hardwood floor!
 - Image 4: Full Studio Apartment Perspective Overview (plus optional active wrist camera).
 
 ZERO-HARDCODE GROUNDING RULE:
@@ -141,6 +142,7 @@ pub struct VlmDecision {
 /// Complete calibrated multi-camera visual observation fed to the VLM each turn.
 pub struct MultiCamObservation<'a> {
     pub kitchen_overhead_png: &'a [u8],
+    pub kitchen_front_png: Option<&'a [u8]>,
     pub kitchen_som: &'a [SoMDetection],
     pub bedroom_overhead_png: &'a [u8],
     pub bedroom_som: &'a [SoMDetection],
@@ -315,11 +317,17 @@ impl VlmProvider {
         );
 
         let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-        let mut images: Vec<(String, String)> = vec![
-            (
-                "Image 1 (camera='kitchen' — Calibrated Kitchen Overhead RGB-D with [0..1000] grid & Set-of-Mark badges):".into(),
-                b64(obs.kitchen_overhead_png),
-            ),
+        let mut images: Vec<(String, String)> = vec![(
+            "Image 1 (camera='kitchen' — Calibrated Kitchen Overhead RGB-D with [0..1000] grid & Set-of-Mark badges):".into(),
+            b64(obs.kitchen_overhead_png),
+        )];
+        if let Some(front_png) = obs.kitchen_front_png {
+            images.push((
+                "Image 1B (3/4 Kitchen Perspective View showing 3D heights, dough mound, kettle, mug, burner glow & steam):".into(),
+                b64(front_png),
+            ));
+        }
+        images.extend([
             (
                 "Image 2 (camera='bedroom' — Calibrated Bedroom & Nightstand Overhead RGB-D with [0..1000] grid & Set-of-Mark badges):".into(),
                 b64(obs.bedroom_overhead_png),
@@ -332,7 +340,7 @@ impl VlmProvider {
                 "Image 3B (camera='floor' view B — North-East Opposing Floor Camera RGB-D with matching global floor [id] badges):".into(),
                 b64(obs.floor_kitchen_png),
             ),
-        ];
+        ]);
         if let Some(room_png) = obs.room_overview_png {
             images.push((
                 "Image 4 (Full Studio Apartment 3/4 Overview: Bedroom + Mobile Valet + Kitchen):".into(),
@@ -810,6 +818,10 @@ fn hoist_top_level_params(val: &Value, dec: &mut VlmDecision) {
         "zone",
         "concurrent",
         "dock_after",
+        "dest_id",
+        "dest_box_yxyx",
+        "handoff_id",
+        "handoff_box_yxyx",
     ] {
         if let Some(v) = val.get(key) {
             if !v.is_null() && !dec.params.contains_key(key) {
@@ -835,11 +847,11 @@ pub fn parse_decision_json(raw: &str) -> Result<VlmDecision> {
     let start = trimmed
         .find('{')
         .ok_or_else(|| anyhow::anyhow!("VLM output missing JSON object: {}", &trimmed[..trimmed.len().min(200)]))?;
-    let end = trimmed
-        .rfind('}')
-        .ok_or_else(|| anyhow::anyhow!("VLM output missing closing brace"))?;
-    let slice = &trimmed[start..=end];
-    let val: Value = serde_json::from_str(slice)?;
+    // Stream-parse the first balanced JSON object (robust against multi-object outputs or trailing notes!)
+    let mut stream = serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<Value>();
+    let val = stream
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("VLM JSON stream empty"))??;
     let mut dec: VlmDecision = serde_json::from_value(val.clone())?;
     hoist_top_level_params(&val, &mut dec);
     Ok(dec)

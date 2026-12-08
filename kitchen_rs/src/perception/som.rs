@@ -19,6 +19,42 @@ pub struct SoMDetection {
     pub box_yxyx: [f64; 4],
     pub center_xyz_m: [f64; 3],
     pub size_cm: [f64; 3],
+    /// Pure rendered pixel mean RGB `[0..255]` inside the central core of `box_yxyx` (zero hardcoding!).
+    pub mean_rgb: [u8; 3],
+}
+
+/// Computes the mean rendered RGB `[0..255]` inside the inner 60% core of a normalized `[0..1000]` box.
+pub fn box_core_mean_rgb(frame: &RgbdFrame, box_yxyx: [f64; 4]) -> [u8; 3] {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 || frame.rgb.len() < w * h * 3 {
+        return [0, 0, 0];
+    }
+    let y_a = box_yxyx[0].min(box_yxyx[2]);
+    let y_b = box_yxyx[0].max(box_yxyx[2]);
+    let x_a = box_yxyx[1].min(box_yxyx[3]);
+    let x_b = box_yxyx[1].max(box_yxyx[3]);
+    let pad_y = 0.20 * (y_b - y_a);
+    let pad_x = 0.20 * (x_b - x_a);
+    let y0 = (((y_a + pad_y) / 1000.0) * h as f64).floor().clamp(0.0, (h - 1) as f64) as usize;
+    let y1 = (((y_b - pad_y) / 1000.0) * h as f64).ceil().clamp((y0 + 1) as f64, h as f64) as usize;
+    let x0 = (((x_a + pad_x) / 1000.0) * w as f64).floor().clamp(0.0, (w - 1) as f64) as usize;
+    let x1 = (((x_b - pad_x) / 1000.0) * w as f64).ceil().clamp((x0 + 1) as f64, w as f64) as usize;
+    let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for vy in y0..y1 {
+        for ux in x0..x1 {
+            let o = (vy * w + ux) * 3;
+            sr += frame.rgb[o] as u64;
+            sg += frame.rgb[o + 1] as u64;
+            sb += frame.rgb[o + 2] as u64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        [0, 0, 0]
+    } else {
+        [(sr / n) as u8, (sg / n) as u8, (sb / n) as u8]
+    }
 }
 
 /// Reusable 3D height-voxel connected-component clustering inside an arbitrary horizontal ROI.
@@ -143,12 +179,13 @@ fn extract_3d_roi_clusters(
                 (cz * 1000.0).round() / 1000.0,
             ],
             size_cm: [(sx * 100.0).round(), (sy * 100.0).round(), (sz * 100.0).round()],
+            mean_rgb: [0, 0, 0],
         });
     }
     out
 }
 
-fn finalize_som_ids(mut dets: Vec<SoMDetection>) -> Vec<SoMDetection> {
+fn finalize_som_ids(frame: &RgbdFrame, mut dets: Vec<SoMDetection>) -> Vec<SoMDetection> {
     dets.sort_by(|a, b| {
         a.box_yxyx[1]
             .partial_cmp(&b.box_yxyx[1])
@@ -161,6 +198,7 @@ fn finalize_som_ids(mut dets: Vec<SoMDetection>) -> Vec<SoMDetection> {
     });
     for (i, d) in dets.iter_mut().enumerate() {
         d.id = i + 1;
+        d.mean_rgb = box_core_mean_rgb(frame, d.box_yxyx);
     }
     dets
 }
@@ -195,10 +233,10 @@ pub fn extract_som_detections(
         xy_max,
         &dets,
         22.0,
-        0.34,
+        0.26,
     );
     dets.extend(flat);
-    finalize_som_ids(dets)
+    finalize_som_ids(frame, dets)
 }
 
 /// Bedroom Overhead RGB-D SoM (`bedroom_overhead_cam`): detects bed clothes (`bed_shirt`,
@@ -265,7 +303,7 @@ pub fn extract_bedroom_som_detections(
     dets.extend(ns_3d);
     dets.extend(ns_flat);
 
-    finalize_som_ids(dets)
+    finalize_som_ids(frame, dets)
 }
 
 fn digit_bitmap(d: char) -> [u8; 7] {

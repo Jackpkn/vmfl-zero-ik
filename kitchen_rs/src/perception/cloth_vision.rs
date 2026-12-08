@@ -425,12 +425,16 @@ pub fn detect_flat_surface_som(
             }
             let mut q = VecDeque::new();
             let mut pts = Vec::new();
+            let mut sum_col = [0.0f64; 3];
             q.push_back((ix, iy));
             visited[idx] = true;
             while let Some((cx, cy)) = q.pop_front() {
                 let cidx = cy * gx_n + cx;
                 let c_col = cell_rgb(cidx);
                 pts.extend_from_slice(&bins[cidx]);
+                sum_col[0] += rgb_sum[cidx][0];
+                sum_col[1] += rgb_sum[cidx][1];
+                sum_col[2] += rgb_sum[cidx][2];
                 for dy in -1isize..=1 {
                     for dx in -1isize..=1 {
                         if dx == 0 && dy == 0 {
@@ -456,6 +460,17 @@ pub fn detect_flat_surface_som(
                 }
             }
             if pts.len() < 24 {
+                continue;
+            }
+            // Skip dark achromatic built-in counter/sink/stove glass fixtures (low brightness & near-gray chroma)
+            // while keeping all real colored/bright cloths, mats, and coasters!
+            let inv_n = 1.0 / (pts.len() as f64);
+            let mr = sum_col[0] * inv_n;
+            let mg = sum_col[1] * inv_n;
+            let mb = sum_col[2] * inv_n;
+            let luma = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+            let chroma_span = mr.max(mg).max(mb) - mr.min(mg).min(mb);
+            if luma < 145.0 && chroma_span < 24.0 {
                 continue;
             }
             let mut xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
@@ -513,6 +528,7 @@ pub fn detect_flat_surface_som(
                     (cz * 1000.0).round() / 1000.0,
                 ],
                 size_cm: [(sx * 100.0).round(), (sy * 100.0).round(), (sz * 100.0).round().max(1.0)],
+                mean_rgb: [mr.round().clamp(0.0, 255.0) as u8, mg.round().clamp(0.0, 255.0) as u8, mb.round().clamp(0.0, 255.0) as u8],
             });
         }
     }

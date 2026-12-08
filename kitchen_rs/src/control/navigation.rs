@@ -64,8 +64,8 @@ impl RoomZone {
 /// Checks whether a Valet chassis center `(x, y)` is strictly free of walls and furniture.
 pub fn is_point_free(x: f64, y: f64) -> bool {
     let r = VALET_RADIUS_M;
-    // Room perimeter walls
-    if x < -3.02 || x > 0.05 || y < -1.96 + r || y > 2.18 - r {
+    // Room perimeter walls (keep Valet out of the dead-end kitchen side nook x > -0.34!)
+    if x < -3.02 || x > -0.34 || y < -1.96 + r || y > 2.18 - r {
         return false;
     }
     // Axis-aligned furniture obstacles: (min_x, max_x, min_y, max_y)
@@ -315,12 +315,14 @@ pub fn plan_room_path_with_obstacles(
 }
 
 /// Dynamically computes an obstacle-free Valet docking pose `[x, y, yaw_rad, lift_m]` from
-/// ANY vision-detected 3D object position `(tx, ty, tz)` and supporting surface height.
+/// ANY vision-detected 3D object position `(tx, ty, tz)` and supporting surface height,
+/// approaching from the unobstructed side closest to `from_xy`!
 pub fn compute_dock_pose_for_target(
     target_xyz: [f64; 3],
     surface_z: f64,
     preferred_yaw: Option<f64>,
     standoff_m: f64,
+    from_xy: Option<[f64; 2]>,
     extra_obstacles: &[([f64; 2], f64)],
 ) -> [f64; 4] {
     let lift = (surface_z - BED_TOP_Z).clamp(0.0, 0.28);
@@ -348,17 +350,32 @@ pub fn compute_dock_pose_for_target(
         }
     }
 
-    // General 360-degree radial search around ANY floor/room object!
+    // General 360-degree radial search around ANY floor/room object: pick the unobstructed side
+    // CLOSEST to Valet's current position (`from_xy`) so Valet drives straight up to the front!
+    let ref_xy = from_xy.unwrap_or([-1.10, -0.10]);
     for ring in 0..4 {
         let rad = standoff_m + (ring as f64) * 0.08;
-        for k in 0..16 {
-            let th = (k as f64) * std::f64::consts::TAU / 16.0;
+        let mut best: Option<([f64; 4], f64)> = None;
+        for k in 0..24 {
+            let th = (k as f64) * std::f64::consts::TAU / 24.0;
             let cx = target_xyz[0] + rad * th.cos();
             let cy_pos = target_xyz[1] + rad * th.sin();
             if is_point_free_with_obstacles(cx, cy_pos, extra_obstacles) {
                 let yaw = (target_xyz[1] - cy_pos).atan2(target_xyz[0] - cx);
-                return [cx, cy_pos, yaw, lift];
+                let dist_from = (cx - ref_xy[0]).hypot(cy_pos - ref_xy[1]);
+                let los_bonus = if line_of_sight_free(ref_xy, [cx, cy_pos], extra_obstacles) {
+                    -0.25
+                } else {
+                    0.0
+                };
+                let score = dist_from + los_bonus;
+                if best.map(|(_, bs)| score < bs).unwrap_or(true) {
+                    best = Some(([cx, cy_pos, yaw, lift], score));
+                }
             }
+        }
+        if let Some((pose, _)) = best {
+            return pose;
         }
     }
     VALET_HOME_POSE

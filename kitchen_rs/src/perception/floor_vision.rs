@@ -9,7 +9,7 @@
 //!   2D obstacle circles `([x, y], radius_m)` fed dynamically into Valet's A* navigation planner!
 
 use crate::perception::projection::project_world_to_norm_uv;
-use crate::perception::som::SoMDetection;
+use crate::perception::som::{SoMDetection, box_core_mean_rgb};
 use crate::render::engine::RgbdFrame;
 use nalgebra::Vector3;
 use std::collections::VecDeque;
@@ -244,18 +244,38 @@ pub fn scan_floor_from_cameras(
     for (i, (box_c, box_k, center_xyz_m, size_cm, radius_m)) in raw.into_iter().enumerate() {
         let id = i + 1;
         dynamic_obstacles_xy_r.push(([center_xyz_m[0], center_xyz_m[1]], radius_m));
+        let mean_rgb = if let Some(bc) = box_c {
+            box_core_mean_rgb(primary, bc)
+        } else if let (Some(sec), Some(bk)) = (secondary, box_k) {
+            box_core_mean_rgb(sec, bk)
+        } else {
+            [0, 0, 0]
+        };
         let main_box = box_c.or(box_k).unwrap_or([0.0; 4]);
         detections.push(SoMDetection {
             id,
             box_yxyx: main_box,
             center_xyz_m,
             size_cm,
+            mean_rgb,
         });
         if let Some(bc) = box_c {
-            corridor_overlay.push(SoMDetection { id, box_yxyx: bc, center_xyz_m, size_cm });
+            corridor_overlay.push(SoMDetection {
+                id,
+                box_yxyx: bc,
+                center_xyz_m,
+                size_cm,
+                mean_rgb,
+            });
         }
         if let Some(bk) = box_k {
-            kitchen_overlay.push(SoMDetection { id, box_yxyx: bk, center_xyz_m, size_cm });
+            kitchen_overlay.push(SoMDetection {
+                id,
+                box_yxyx: bk,
+                center_xyz_m,
+                size_cm,
+                mean_rgb,
+            });
         }
     }
 

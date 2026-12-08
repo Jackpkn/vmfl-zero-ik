@@ -31,6 +31,7 @@ use std::time::Instant;
 /// Pure RGB-D multi-camera perception snapshot across the entire studio apartment.
 pub struct StudioPerceptionSnapshot {
     pub rgbd_kitchen: RgbdFrame,
+    pub rgbd_kitchen_front: Option<RgbdFrame>,
     pub table_z: f64,
     pub kitchen_dets: Vec<SoMDetection>,
     pub rgbd_bedroom: RgbdFrame,
@@ -87,6 +88,7 @@ impl ClosedLoopKitchenAgent {
         let dual = hh.chef;
 
         let rgbd_kitchen = self.capture_camera_rgbd("overhead_cam")?;
+        let rgbd_kitchen_front = self.capture_camera_rgbd("front_cam").ok();
         let rgbd_bedroom = self.capture_camera_rgbd("bedroom_overhead_cam")?;
         let rgbd_floor_corridor = self.capture_camera_rgbd("floor_cam_corridor")?;
         let rgbd_floor_kitchen = self.capture_camera_rgbd("floor_cam_kitchen")?;
@@ -139,6 +141,7 @@ impl ClosedLoopKitchenAgent {
 
         Ok(StudioPerceptionSnapshot {
             rgbd_kitchen,
+            rgbd_kitchen_front,
             table_z,
             kitchen_dets,
             rgbd_bedroom,
@@ -264,6 +267,10 @@ impl ClosedLoopKitchenAgent {
                 snap.rgbd_kitchen.height,
                 Some(&snap.kitchen_dets),
             )?;
+            let kitchen_front_png = match &snap.rgbd_kitchen_front {
+                Some(f) => Some(encode_annotated_png(&f.rgb, f.width, f.height, None)?),
+                None => None,
+            };
             let bedroom_png = encode_annotated_png(
                 &snap.rgbd_bedroom.rgb,
                 snap.rgbd_bedroom.width,
@@ -309,6 +316,7 @@ impl ClosedLoopKitchenAgent {
 
             let obs = MultiCamObservation {
                 kitchen_overhead_png: &kitchen_png,
+                kitchen_front_png: kitchen_front_png.as_deref(),
                 kitchen_som: &snap.kitchen_dets,
                 bedroom_overhead_png: &bedroom_png,
                 bedroom_som: &snap.bedroom_dets,
@@ -729,11 +737,13 @@ impl ClosedLoopKitchenAgent {
                             ([p.position.x, p.position.y, p.position.z], table_z, "kitchen target".into())
                         }
                     };
+                    let vb = self.ctrl.valet.cmd_base;
                     let dock = compute_dock_pose_for_target(
                         target_xyz,
                         surf_z,
                         None,
                         0.58,
+                        Some([vb[0], vb[1]]),
                         &self.ctrl.valet.dynamic_obstacles,
                     );
                     return self.ctrl.valet_navigate_to_pose(dock, &label);

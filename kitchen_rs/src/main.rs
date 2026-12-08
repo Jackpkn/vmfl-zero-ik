@@ -1110,5 +1110,20 @@ mod tests {
                 );
             }
         }
+
+        // Verify nearest-side docking: approaching floor yoga block [-0.72, -1.28] from [-0.95, -0.18]
+        // must dock on the open +Y front side (facing roughly -90 deg), NOT in the kitchen nook x > -0.34!
+        let yoga_obs = [([-0.72, -1.28], 0.12)];
+        let dock = crate::control::navigation::compute_dock_pose_for_target(
+            [-0.72, -1.28, FLOOR_Z],
+            FLOOR_Z,
+            None,
+            0.58,
+            Some([-0.95, -0.18]),
+            &yoga_obs,
+        );
+        assert!(dock[0] <= -0.34, "dock drifted into dead-end kitchen nook: {:?}", dock);
+        assert!(dock[1] > -0.90, "expected front (+Y) approach toward Valet, got {:?}", dock);
+        assert!(dock[2] < -0.5 && dock[2] > -2.6, "expected Valet facing block (~-90 deg), got yaw={:.1} deg", dock[2].to_degrees());
     }
 }
