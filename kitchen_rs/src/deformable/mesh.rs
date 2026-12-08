@@ -150,7 +150,6 @@ pub struct DeformableBody {
     // 1-ring graph & NeDO optimizer state
     pub graph: MeshGraphCsr,
     pub history: OptimizerHistory,
-    pub grid_dims: Option<(usize, usize)>, // (nx, ny) for corner lookups on rectangular cloth
 }
 
 impl DeformableBody {
@@ -170,7 +169,7 @@ impl DeformableBody {
             size_xy,
             nx,
             ny,
-            [0.76, 0.84, 0.78, 1.0], // Soft woven sage linen
+            [0.36, 0.58, 0.44, 1.0], // Rich woven sage-green linen kitchen towel
             initial_scale,
         )
     }
@@ -272,7 +271,6 @@ impl DeformableBody {
             tet_volume: Vec::new(),
             graph,
             history: OptimizerHistory::zeros(n_verts, initial_scale),
-            grid_dims: Some((nx, ny)),
         }
     }
 
@@ -429,7 +427,6 @@ impl DeformableBody {
             tet_volume,
             graph,
             history: OptimizerHistory::zeros(n_verts, initial_scale),
-            grid_dims: None,
         }
     }
 
@@ -452,7 +449,7 @@ impl DeformableBody {
             name,
             DeformableKind::PlasticTet,
             DeformableMaterial::pastry_dough(),
-            [0.94, 0.87, 0.72, 1.0],
+            [0.88, 0.72, 0.44, 1.0], // Warm golden brioche pastry dough (clear contrast against oak!)
             center_xy,
             [0.056, 0.056, 0.032],
             [4, 4, 3],
@@ -475,12 +472,6 @@ impl DeformableBody {
         }
         let inv = 1.0 / (self.pos.len().max(1) as f32);
         (lo, hi, [sum[0] * inv, sum[1] * inv, sum[2] * inv])
-    }
-
-    /// Returns the 4 corner vertex indices `(front_right, front_left, back_right, back_left)` for grid cloth.
-    pub fn cloth_corner_indices(&self) -> Option<[usize; 4]> {
-        let (nx, ny) = self.grid_dims?;
-        Some([0, (ny - 1) * nx, nx - 1, ny * nx - 1])
     }
 
     /// Builds smooth per-vertex normals and packed `[px, py, pz, nx, ny, nz]` triangles for Metal PBR.

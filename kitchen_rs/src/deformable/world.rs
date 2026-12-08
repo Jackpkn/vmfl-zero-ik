@@ -58,8 +58,8 @@ impl DeformableWorld {
         let bed_z = (BED_TOP_Z + 0.0028) as f32;
         vec![
             // Kitchen Countertop Deformables (z = 0.00 m):
-            // 1. Woven sage linen kitchen dish towel centered in front shared dual-arm zone
-            DeformableBody::linen_towel("kitchen_towel", [0.22, 0.10], [0.115, 0.210], 13, 15, init_s),
+            // 1. Woven sage linen kitchen dish towel centered in front shared dual-arm zone (clear of serve coaster!)
+            DeformableBody::linen_towel("kitchen_towel", [0.24, 0.16], [0.115, 0.165], 13, 15, init_s),
             // 2. Squishable yellow elastic dish sponge right beside the stainless sink
             DeformableBody::kitchen_sponge("dish_sponge", [0.64, -0.01], init_s),
             // 3. Kneadable soft plastic pastry dough mound on front-right prep counter

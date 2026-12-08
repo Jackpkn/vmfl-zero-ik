@@ -59,6 +59,7 @@ pub fn find_free_placement_slot(
 }
 
 /// Pure RGB-D 6-DoF grasp & flat-surface affordance synthesizer from a normalized `[0..1000]` 2D box.
+/// Works on ANY calibrated camera across the entire apartment (kitchen, bed, nightstand, coffee table, or floor!).
 pub fn synthesize_pose_from_box(
     frame: &RgbdFrame,
     box_yxyx: [f64; 4],
@@ -68,7 +69,6 @@ pub fn synthesize_pose_from_box(
     direction_hint: Option<&str>,
     ref_rot: Option<&Matrix3<f64>>,
 ) -> Result<GraspPose6D> {
-    let keep = non_arm_mask(frame, all_link_spheres, 0.025);
     let w = frame.width as usize;
     let h = frame.height as usize;
 
@@ -82,12 +82,30 @@ pub fn synthesize_pose_from_box(
     for vy in y0..y1 {
         for ux in x0..x1 {
             let idx = vy * w + ux;
-            if keep[idx] {
-                let p = frame.points_world[idx];
-                all_pts.push(p);
-                if p[2] > table_z + 0.011 {
-                    fg_pts.push(p);
+            if !frame.valid_mask[idx] {
+                continue;
+            }
+            let p = frame.points_world[idx];
+            if p[2] < table_z - 0.06 || p[2] > table_z + 0.55 {
+                continue;
+            }
+            let mut hit_robot = false;
+            for (c, r) in all_link_spheres {
+                let rr = r + 0.025;
+                let dx = p[0] - c.x;
+                let dy = p[1] - c.y;
+                let dz = p[2] - c.z;
+                if dx * dx + dy * dy + dz * dz < rr * rr {
+                    hit_robot = true;
+                    break;
                 }
+            }
+            if hit_robot {
+                continue;
+            }
+            all_pts.push(p);
+            if p[2] > table_z + 0.011 {
+                fg_pts.push(p);
             }
         }
     }

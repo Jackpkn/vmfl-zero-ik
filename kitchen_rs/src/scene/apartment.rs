@@ -20,14 +20,21 @@ pub const VALET_KITCHEN_DOCK_POSE: [f64; 4] = [-0.50, 0.26, 0.0, 0.26];
 pub const VALET_NIGHTSTAND_POSE: [f64; 4] = [-1.06, 1.12, std::f64::consts::FRAC_PI_2, 0.04];
 pub const VALET_COFFEE_TABLE_POSE: [f64; 4] = [-1.14, -0.92, std::f64::consts::PI, 0.0];
 
-/// Exact countertop handoff coaster & bedside nightstand coaster targets.
-pub const KITCHEN_SERVE_XY: [f64; 2] = [0.15, 0.02];
+/// Reference countertop handoff coaster & bedside nightstand coaster coordinates (used in unit tests).
+#[allow(dead_code)]
+pub const KITCHEN_SERVE_XY: [f64; 2] = [0.14, 0.015];
+#[allow(dead_code)]
 pub const NIGHTSTAND_COASTER_XYZ: [f64; 3] = [-1.06, 1.70, NIGHTSTAND_TOP_Z];
 
 pub fn studio_apartment_xml() -> &'static str {
     r#"    <!-- =================== FULL STUDIO APARTMENT CAMERAS =================== -->
     <camera name="room_cam" pos="-3.45 -1.85 1.85" mode="fixed" fovy="46" xyaxes="0.58 -0.81 0.0 0.42 0.30 0.86"/>
     <camera name="bedroom_cam" pos="-1.88 -0.55 0.95" mode="fixed" fovy="48" xyaxes="-1 0 0 0 0.62 0.78"/>
+    <!-- Calibrated straight top-down Bedroom + Bed + Nightstand RGB-D Camera (+X right, +Y up) -->
+    <camera name="bedroom_overhead_cam" pos="-1.82 1.28 1.56" mode="fixed" fovy="54" xyaxes="1 0 0 0 1 0"/>
+    <!-- Dual Opposing Low-Angle Floor-Level RGB-D Cameras scanning entire studio floor & corridors -->
+    <camera name="floor_cam_corridor" pos="-2.95 -1.30 -0.26" mode="fixed" fovy="56" xyaxes="0.6422 -0.7665 0.0 0.1495 0.1253 0.9808"/>
+    <camera name="floor_cam_kitchen" pos="-0.28 1.88 -0.26" mode="fixed" fovy="56" xyaxes="-0.8589 0.5121 0.0 -0.0973 -0.1632 0.9818"/>
 
     <!-- =================== STUDIO APARTMENT FLOOR, RUGS & WALLS =================== -->
     <!-- Infinite studio floor contact plane at z = -0.82 m -->
@@ -157,7 +164,21 @@ pub fn studio_apartment_xml() -> &'static str {
     <geom name="coffee_table_book" type="box" pos="-1.94 -0.96 -0.328" size="0.08 0.06 0.012"
           rgba="0.20 0.36 0.46 1" contype="0" conaffinity="0" group="2"/>
 
-    <!-- Kitchen Front Delivery Coaster [0.15, 0.02, 0.00] (Handoff Zone between Chef & Valet!) -->
-    <geom name="kitchen_serve_coaster" type="cylinder" pos="0.15 0.02 0.002" size="0.048 0.002"
-          rgba="0.24 0.44 0.42 1" contype="0" conaffinity="0" group="2"/>"#
+    <!-- Kitchen Front Delivery Coaster [0.14, 0.015, 0.00] (Dead-Center Handoff Zone between Chef & Valet!) -->
+    <geom name="kitchen_serve_coaster" type="cylinder" pos="0.14 0.015 0.002" size="0.042 0.002"
+          rgba="0.24 0.44 0.42 1" contype="0" conaffinity="0" group="2"/>
+
+    <!-- =================== FLOOR-LEVEL PHYSICAL OBJECTS (Detected Live via Floor RGB-D!) =================== -->
+    <!-- Movable Coral Storage Basket on bedroom-lounge floor (clear of navigation lanes, detected dynamically!) -->
+    <body name="floor_storage_bin" pos="-2.38 -0.18 -0.73">
+      <freejoint name="floor_storage_bin_free"/>
+      <geom name="floor_storage_bin_geom" type="box" size="0.095 0.095 0.090" mass="0.65"
+            rgba="0.86 0.42 0.28 1" friction="0.80 0.04 0.01" condim="4" contype="1" conaffinity="1" group="1"/>
+    </body>
+    <!-- Movable Mint-Teal Floor Yoga Block / Parcel on south living-room hardwood floor -->
+    <body name="floor_yoga_block" pos="-0.72 -1.28 -0.765">
+      <freejoint name="floor_yoga_block_free"/>
+      <geom name="floor_yoga_block_geom" type="box" size="0.090 0.065 0.055" mass="0.40"
+            rgba="0.18 0.66 0.58 1" friction="0.80 0.04 0.01" condim="4" contype="1" conaffinity="1" group="1"/>
+    </body>"#
 }

@@ -161,6 +161,25 @@ impl HouseholdProprio {
             &self.valet_arms.right,
         ]
     }
+
+    /// Combined URDF link spheres for ALL 4 arms + Valet mobile chassis/column (100% robot proprioception!).
+    pub fn all_robot_link_spheres(&self) -> Vec<(Vector3<f64>, f64)> {
+        let mut all = Vec::with_capacity(52);
+        all.extend_from_slice(&self.chef.left.link_spheres);
+        all.extend_from_slice(&self.chef.right.link_spheres);
+        all.extend_from_slice(&self.valet_arms.left.link_spheres);
+        all.extend_from_slice(&self.valet_arms.right.link_spheres);
+        // Valet mobile chassis, telescoping torso mast, shoulder bar & head mast from base proprioception
+        let bx = self.valet_base.x;
+        let by = self.valet_base.y;
+        let lift = self.valet_base.lift;
+        all.push((Vector3::new(bx, by, -0.70), 0.31));
+        all.push((Vector3::new(bx, by, -0.45), 0.24));
+        all.push((Vector3::new(bx, by, -0.22 + lift), 0.24));
+        all.push((Vector3::new(bx, by, 0.02 + lift), 0.22));
+        all.push((Vector3::new(bx, by, 0.22 + lift), 0.18));
+        all
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

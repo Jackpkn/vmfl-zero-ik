@@ -1,8 +1,11 @@
-//! 3D Voxel Connected-Component Set-of-Mark (SoM) Clustering & Annotated PNG Overlay.
+//! 3D Voxel + Shadow-Invariant Flat-Surface Set-of-Mark (SoM) Clustering & Annotated PNG Overlay.
+//!
+//! Pure RGB-D perception across Kitchen Overhead, Bedroom Overhead, and Studio Floor cameras.
 
-use crate::perception::projection::{non_arm_mask, project_world_to_norm_uv};
+use crate::perception::cloth_vision::{detect_flat_surface_som, non_robot_roi_mask};
+use crate::perception::projection::project_world_to_norm_uv;
 use crate::render::engine::RgbdFrame;
-use crate::scene::config::{COUNTER_X_MAX, COUNTER_X_MIN, COUNTER_Y_MAX, COUNTER_Y_MIN};
+use crate::scene::config::{COUNTER_X_MAX, COUNTER_Y_MAX, COUNTER_Y_MIN};
 use anyhow::Result;
 use image::{ImageBuffer, Rgb};
 use nalgebra::Vector3;
@@ -18,17 +21,33 @@ pub struct SoMDetection {
     pub size_cm: [f64; 3],
 }
 
-pub fn extract_som_detections(
+/// Reusable 3D height-voxel connected-component clustering inside an arbitrary horizontal ROI.
+#[allow(clippy::too_many_arguments)]
+fn extract_3d_roi_clusters(
     frame: &RgbdFrame,
-    all_link_spheres: &[(Vector3<f64>, f64)],
-    table_z: f64,
+    robot_spheres: &[(Vector3<f64>, f64)],
+    surface_z: f64,
+    z_min_above: f64,
+    z_max_above: f64,
+    xy_min: [f64; 2],
+    xy_max: [f64; 2],
+    cell: f64,
+    min_pts: usize,
+    max_span_m: f64,
 ) -> Vec<SoMDetection> {
-    let keep = non_arm_mask(frame, all_link_spheres, 0.026);
-    let cell = 0.014f64;
-    let x0 = COUNTER_X_MIN + 0.02;
-    let y0 = COUNTER_Y_MIN + 0.02;
-    let gx_n = ((COUNTER_X_MAX - x0) / cell).ceil() as usize;
-    let gy_n = ((COUNTER_Y_MAX - y0) / cell).ceil() as usize;
+    let keep = non_robot_roi_mask(
+        frame,
+        robot_spheres,
+        0.026,
+        xy_min,
+        xy_max,
+        surface_z + z_min_above,
+        surface_z + z_max_above,
+    );
+    let x0 = xy_min[0];
+    let y0 = xy_min[1];
+    let gx_n = ((xy_max[0] - x0) / cell).ceil().max(1.0) as usize;
+    let gy_n = ((xy_max[1] - y0) / cell).ceil().max(1.0) as usize;
     let mut bins: Vec<Vec<[f64; 3]>> = vec![Vec::new(); gx_n * gy_n];
 
     for (i, &ok) in keep.iter().enumerate() {
@@ -36,9 +55,6 @@ pub fn extract_som_detections(
             continue;
         }
         let p = frame.points_world[i];
-        if p[2] < table_z + 0.013 || p[2] > table_z + 0.34 {
-            continue;
-        }
         let ix = ((p[0] - x0) / cell) as isize;
         let iy = ((p[1] - y0) / cell) as isize;
         if ix >= 0 && (ix as usize) < gx_n && iy >= 0 && (iy as usize) < gy_n {
@@ -77,30 +93,30 @@ pub fn extract_som_detections(
                     }
                 }
             }
-            if pts.len() >= 14 {
+            if pts.len() >= min_pts {
                 clusters.push(pts);
             }
         }
     }
 
-    let mut raw_dets = Vec::new();
+    let mut out = Vec::new();
     for pts in clusters {
         let mut xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
         let mut ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
         let mut zs: Vec<f64> = pts.iter().map(|p| p[2]).collect();
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p05 = |v: &[f64]| v[(v.len() * 5 / 100).min(v.len() - 1)];
         let p95 = |v: &[f64]| v[(v.len() * 95 / 100).min(v.len() - 1)];
         let cx = 0.5 * (p05(&xs) + p95(&xs));
         let cy = 0.5 * (p05(&ys) + p95(&ys));
         let zmax = p95(&zs);
-        let cz = 0.5 * (table_z + zmax);
+        let cz = 0.5 * (surface_z + zmax);
         let sx = (p95(&xs) - p05(&xs)).max(0.01);
         let sy = (p95(&ys) - p05(&ys)).max(0.01);
-        let sz = (zmax - table_z).max(0.01);
-        if sx > 0.34 || sy > 0.34 {
+        let sz = (zmax - surface_z).max(0.01);
+        if sx > max_span_m || sy > max_span_m {
             continue;
         }
         let mut ymin = 1000.0f64;
@@ -118,30 +134,138 @@ pub fn extract_som_detections(
         if (ymax - ymin) < 6.0 || (xmax - xmin) < 6.0 {
             continue;
         }
-        raw_dets.push((
-            [ymin, xmin, ymax, xmax],
-            [(cx * 1000.0).round() / 1000.0, (cy * 1000.0).round() / 1000.0, (cz * 1000.0).round() / 1000.0],
-            [(sx * 100.0).round(), (sy * 100.0).round(), (sz * 100.0).round()],
-        ));
+        out.push(SoMDetection {
+            id: 0,
+            box_yxyx: [ymin.round(), xmin.round(), ymax.round(), xmax.round()],
+            center_xyz_m: [
+                (cx * 1000.0).round() / 1000.0,
+                (cy * 1000.0).round() / 1000.0,
+                (cz * 1000.0).round() / 1000.0,
+            ],
+            size_cm: [(sx * 100.0).round(), (sy * 100.0).round(), (sz * 100.0).round()],
+        });
     }
+    out
+}
 
-    raw_dets.sort_by(|a, b| {
-        a.0[1]
-            .partial_cmp(&b.0[1])
+fn finalize_som_ids(mut dets: Vec<SoMDetection>) -> Vec<SoMDetection> {
+    dets.sort_by(|a, b| {
+        a.box_yxyx[1]
+            .partial_cmp(&b.box_yxyx[1])
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0[0].partial_cmp(&b.0[0]).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| {
+                a.box_yxyx[0]
+                    .partial_cmp(&b.box_yxyx[0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
+    for (i, d) in dets.iter_mut().enumerate() {
+        d.id = i + 1;
+    }
+    dets
+}
 
-    raw_dets
-        .into_iter()
-        .enumerate()
-        .map(|(i, (box_yxyx, center_xyz_m, size_cm))| SoMDetection {
-            id: i + 1,
-            box_yxyx: [box_yxyx[0].round(), box_yxyx[1].round(), box_yxyx[2].round(), box_yxyx[3].round()],
-            center_xyz_m,
-            size_cm,
-        })
-        .collect()
+/// Kitchen Overhead RGB-D SoM: fuses 3D height clusters (mug, kettle, dough, sponge, knobs, fruit)
+/// with shadow-invariant flat-surface segmentation (woven linen towel, serving coaster!).
+pub fn extract_som_detections(
+    frame: &RgbdFrame,
+    all_link_spheres: &[(Vector3<f64>, f64)],
+    table_z: f64,
+) -> Vec<SoMDetection> {
+    // Include the front serving edge (x down to 0.095 m, clear of Chef mounting bases at x = 0.0)
+    let xy_min = [0.095, COUNTER_Y_MIN + 0.02];
+    let xy_max = [COUNTER_X_MAX - 0.02, COUNTER_Y_MAX - 0.02];
+    let mut dets = extract_3d_roi_clusters(
+        frame,
+        all_link_spheres,
+        table_z,
+        0.013,
+        0.34,
+        xy_min,
+        xy_max,
+        0.014,
+        14,
+        0.34,
+    );
+    let flat = detect_flat_surface_som(
+        frame,
+        all_link_spheres,
+        table_z,
+        xy_min,
+        xy_max,
+        &dets,
+        22.0,
+        0.34,
+    );
+    dets.extend(flat);
+    finalize_som_ids(dets)
+}
+
+/// Bedroom Overhead RGB-D SoM (`bedroom_overhead_cam`): detects bed clothes (`bed_shirt`,
+/// `bed_blanket`), pillows, nightstand tea coaster, bedside lamp, and any delivered mug purely
+/// from top-down RGB-D!
+pub fn extract_bedroom_som_detections(
+    frame: &RgbdFrame,
+    all_robot_spheres: &[(Vector3<f64>, f64)],
+    bed_z: f64,
+    nightstand_z: f64,
+) -> Vec<SoMDetection> {
+    // 1. Platform Bed Mattress ROI
+    let bed_min = [-2.56, 0.54];
+    let bed_max = [-1.44, 1.98];
+    let mut dets = extract_3d_roi_clusters(
+        frame,
+        all_robot_spheres,
+        bed_z,
+        0.022,
+        0.26,
+        bed_min,
+        bed_max,
+        0.018,
+        18,
+        0.56,
+    );
+    let bed_flat = detect_flat_surface_som(
+        frame,
+        all_robot_spheres,
+        bed_z,
+        bed_min,
+        bed_max,
+        &dets,
+        24.0,
+        0.54,
+    );
+    dets.extend(bed_flat);
+
+    // 2. Oak Bedside Nightstand Top ROI (lamp, coaster, and any delivered mug!)
+    let ns_min = [-1.30, 1.58];
+    let ns_max = [-0.82, 2.06];
+    let ns_3d = extract_3d_roi_clusters(
+        frame,
+        all_robot_spheres,
+        nightstand_z,
+        0.015,
+        0.42,
+        ns_min,
+        ns_max,
+        0.014,
+        14,
+        0.30,
+    );
+    let ns_flat = detect_flat_surface_som(
+        frame,
+        all_robot_spheres,
+        nightstand_z,
+        ns_min,
+        ns_max,
+        &ns_3d,
+        24.0,
+        0.24,
+    );
+    dets.extend(ns_3d);
+    dets.extend(ns_flat);
+
+    finalize_som_ids(dets)
 }
 
 fn digit_bitmap(d: char) -> [u8; 7] {
