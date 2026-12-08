@@ -89,7 +89,9 @@ class OnlineWFSysID:
         self.lam = float(forgetting)
         self.max_trace = float(max_trace)
         self.theta = np.zeros((self.n, 3), dtype=np.float64)
-        self.P = np.array([np.diag([3.0, 2.0, 2.0]) for _ in range(self.n)], dtype=np.float64)
+        self._I3 = np.eye(3, dtype=np.float64)
+        self._P0 = np.diag([3.0, 2.0, 2.0])
+        self.P = np.array([self._P0.copy() for _ in range(self.n)], dtype=np.float64)
         self.n_updates = 0
 
     def reset(self) -> None:
@@ -108,26 +110,31 @@ class OnlineWFSysID:
         if (not np.all(np.isfinite(qd))) or (not np.all(np.isfinite(y))) or float(np.max(np.abs(y))) > 14.0:
             return
         any_upd = False
+        inv_lam = 1.0 / self.lam
         for i in range(self.n):
-            if abs(float(qd[i])) < 0.035:
+            qdi = float(qd[i])
+            if abs(qdi) < 0.035:
                 continue
-            phi = self._phi(float(qd[i]))
+            phi = np.array([1.0, -math.tanh(qdi / 0.045), -qdi], dtype=np.float64)
             Pi = self.P[i]
             Pphi = Pi @ phi
-            denom = self.lam + float(phi @ Pphi)
-            k = Pphi / max(denom, 1e-8)
-            err = float(y[i]) - float(phi @ self.theta[i])
-            self.theta[i] = self.theta[i] + k * err
-            self.theta[i, 0] = float(np.clip(self.theta[i, 0], -5.0, 5.0))
-            self.theta[i, 1] = float(np.clip(self.theta[i, 1], 0.0, 2.2))
-            self.theta[i, 2] = float(np.clip(self.theta[i, 2], 0.0, 1.2))
+            denom = self.lam + float(np.dot(phi, Pphi))
+            k = Pphi / (denom if denom > 1e-8 else 1e-8)
+            th = self.theta[i]
+            err = float(y[i]) - float(np.dot(phi, th))
+            t0 = float(th[0] + k[0] * err)
+            t1 = float(th[1] + k[1] * err)
+            t2 = float(th[2] + k[2] * err)
+            th[0] = -5.0 if t0 < -5.0 else (5.0 if t0 > 5.0 else t0)
+            th[1] = 0.0 if t1 < 0.0 else (2.2 if t1 > 2.2 else t1)
+            th[2] = 0.0 if t2 < 0.0 else (1.2 if t2 > 1.2 else t2)
 
-            I_kphi = np.eye(3) - np.outer(k, phi)
-            P_new = (I_kphi @ Pi @ I_kphi.T + np.outer(k, k) * 0.05) / self.lam
+            I_kphi = self._I3 - k[:, None] * phi[None, :]
+            P_new = (I_kphi @ Pi @ I_kphi.T + (k[:, None] * k[None, :]) * 0.05) * inv_lam
             P_new = 0.5 * (P_new + P_new.T)
-            tr = float(np.trace(P_new))
-            if (not np.isfinite(tr)) or tr <= 1e-9:
-                P_new = np.diag([3.0, 2.0, 2.0])
+            tr = float(P_new[0, 0] + P_new[1, 1] + P_new[2, 2])
+            if (not math.isfinite(tr)) or tr <= 1e-9:
+                P_new = self._P0.copy()
             elif tr > self.max_trace:
                 P_new *= self.max_trace / tr
             self.P[i] = P_new
@@ -154,4 +161,4 @@ class OnlineWFSysID:
             return np.zeros(self.n, dtype=np.float64)
         qd = np.asarray(qdot, dtype=np.float64)
         ff = float(scale) * (self.theta[:, 1] * np.tanh(qd / 0.045) + self.theta[:, 2] * qd)
-        return np.clip(np.nan_to_num(ff, nan=0.0, posinf=0.0, neginf=0.0), -3.0, 3.0)
+        return np.minimum(np.maximum(ff, -3.0), 3.0)

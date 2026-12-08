@@ -25,9 +25,11 @@ from collections import deque
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
+
+from vmfl_v2.esdf_grid import ObstacleOBB3D, VoxelESDF3D, box_or_obb_sdf_and_normal
 
 _trapz = getattr(np, "trapezoid", np.trapz)
 
@@ -58,57 +60,25 @@ def rot_axis_angle(axis: np.ndarray, angle_rad: float) -> np.ndarray:
 def so3_log_error(R_des: np.ndarray, R_cur: np.ndarray) -> np.ndarray:
     """Exact world-frame SO(3) orientation error vector e_R in R^3 driving R_cur -> R_des."""
     R_err = R_des @ R_cur.T
-    tr = float(np.clip(0.5 * (np.trace(R_err) - 1.0), -1.0, 1.0))
+    tr = 0.5 * (float(R_err[0, 0]) + float(R_err[1, 1]) + float(R_err[2, 2]) - 1.0)
+    if tr > 1.0:
+        tr = 1.0
+    elif tr < -1.0:
+        tr = -1.0
     theta = math.acos(tr)
-    if theta < 1e-6:
-        return 0.5 * np.array(
-            [R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]],
-            dtype=np.float64,
-        )
-    s = theta / (2.0 * math.sin(theta))
-    return s * np.array(
-        [R_err[2, 1] - R_err[1, 2], R_err[0, 2] - R_err[2, 0], R_err[1, 0] - R_err[0, 1]],
-        dtype=np.float64,
-    )
+    vx = float(R_err[2, 1]) - float(R_err[1, 2])
+    vy = float(R_err[0, 2]) - float(R_err[2, 0])
+    vz = float(R_err[1, 0]) - float(R_err[0, 1])
+    s = 0.5 if theta < 1e-6 else (theta / (2.0 * math.sin(theta)))
+    return np.array([s * vx, s * vy, s * vz], dtype=np.float64)
 
 
 def box3d_sdf_and_normal(
     pts: np.ndarray,
-    obstacles: Sequence[ObstacleBox3D],
+    obstacles: Sequence[ObstacleBox3D | ObstacleOBB3D],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Signed distance, outward unit normal, and fragile flag to union of 3D boxes."""
-    pts = np.asarray(pts, dtype=np.float64)
-    n = pts.shape[0]
-    min_sd = np.full(n, 1e6, dtype=np.float64)
-    best_nrm = np.zeros((n, 3), dtype=np.float64)
-    best_nrm[:, 2] = 1.0
-    is_frag = np.zeros(n, dtype=bool)
-    for cx, cy, cz, hx, hy, hz, tag in obstacles:
-        c = np.array([cx, cy, cz], dtype=np.float64)
-        h = np.array([hx, hy, hz], dtype=np.float64)
-        rel = pts - c[None, :]
-        q = np.abs(rel) - h[None, :]
-        out = np.maximum(q, 0.0)
-        sd_out = np.linalg.norm(out, axis=1)
-        sd_in = np.minimum(np.max(q, axis=1), 0.0)
-        sd = sd_out + sd_in
-
-        nrm = np.zeros_like(rel)
-        outside = sd_out > 1e-9
-        if np.any(outside):
-            nrm[outside] = (np.sign(rel[outside]) * out[outside]) / np.maximum(sd_out[outside, None], 1e-9)
-        if np.any(~outside):
-            ax = np.argmax(q[~outside], axis=1)
-            idx_in = np.where(~outside)[0]
-            for j, a in zip(idx_in, ax):
-                nrm[j, a] = 1.0 if rel[j, a] >= 0.0 else -1.0
-
-        upd = sd < min_sd
-        if np.any(upd):
-            min_sd[upd] = sd[upd]
-            best_nrm[upd] = nrm[upd]
-            is_frag[upd] = (tag == "fragile")
-    return min_sd, best_nrm, is_frag
+    """Signed distance, outward unit normal, and fragile flag to union of AABBs/OBBs."""
+    return box_or_obb_sdf_and_normal(pts, obstacles)
 
 
 # ---------------------------------------------------------------------------
@@ -286,15 +256,34 @@ class SE3VoxelFieldNet3D:
     def build_voxel_tensor(
         self,
         goal_xyz: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         is_heavy: bool = False,
+        esdf: VoxelESDF3D | None = None,
+        payload_dilation_m: float = 0.0,
     ) -> np.ndarray:
         """Build 6-channel 3D voxel feature tensor ``(6, nx, ny, nz)``."""
         pts = self.pde.grid_pts
         nx, ny, nz = self.pde.nx, self.pde.ny, self.pde.nz
-        if obstacles:
-            sd, _, is_frag = box3d_sdf_and_normal(pts, obstacles)
+        dil = float(max(0.0, payload_dilation_m))
+        if esdf is not None:
+            # Fine 1.5-2.0 cm ESDF skips AABB merging completely so curved gaps stay open
+            sd_raw, _ = esdf.query(pts)
+            sd = sd_raw - dil
+            has_frag = any(
+                (bool(getattr(o, "is_fragile", False)) or (isinstance(o, (tuple, list)) and len(o) >= 7 and str(o[6]) == "fragile"))
+                for o in obstacles
+            ) if obstacles else False
+            if has_frag:
+                _, _, is_frag = box3d_sdf_and_normal(pts, obstacles)
+            else:
+                is_frag = np.zeros(pts.shape[0], dtype=bool)
+            occ = np.clip(1.0 - sd / 0.045, 0.0, 1.0)
+            frag = np.where(is_frag, np.clip(1.0 - sd / 0.080, 0.0, 1.0), 0.0)
+            clearance = np.clip(sd / 0.15, -1.0, 1.0)
+        elif obstacles:
+            sd_raw, _, is_frag = box3d_sdf_and_normal(pts, obstacles)
+            sd = sd_raw - dil
             occ = np.clip(1.0 - sd / 0.045, 0.0, 1.0)
             frag = np.where(is_frag, np.clip(1.0 - sd / 0.080, 0.0, 1.0), 0.0)
             clearance = np.clip(sd / 0.15, -1.0, 1.0)
@@ -313,12 +302,20 @@ class SE3VoxelFieldNet3D:
     def predict_fields(
         self,
         goal_xyz: np.ndarray,
-        obstacles: Sequence[ObstacleBox3D],
+        obstacles: Sequence[Any],
         *,
         is_heavy: bool = False,
+        esdf: VoxelESDF3D | None = None,
+        payload_dilation_m: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Predict ``(rho_grid, K_iso_grid, gamma_ori_grid, u_grid)``."""
-        vox = self.build_voxel_tensor(goal_xyz, obstacles, is_heavy=is_heavy)
+        vox = self.build_voxel_tensor(
+            goal_xyz,
+            obstacles,
+            is_heavy=is_heavy,
+            esdf=esdf,
+            payload_dilation_m=payload_dilation_m,
+        )
         if self.weights is not None:
             h = _conv3d_numpy(vox, self.weights["c1_w"], self.weights["c1_b"])
             h = h / (1.0 + np.exp(-np.clip(h, -20.0, 20.0)))  # SiLU
@@ -338,20 +335,36 @@ class SE3VoxelFieldNet3D:
         u_grid, _ = self.pde.solve(rho, goal_xyz)
         return rho, K_iso, gamma_ori, u_grid
 
-    def stiffness_at(self, pt: np.ndarray, K_iso_grid: np.ndarray, obstacles: Sequence[ObstacleBox3D]) -> np.ndarray:
+    def stiffness_at(
+        self,
+        pt: np.ndarray,
+        K_iso_grid: np.ndarray,
+        obstacles: Sequence[Any],
+        *,
+        esdf: VoxelESDF3D | None = None,
+    ) -> np.ndarray:
         """Anisotropic SPD 3x3 translational stiffness: soft along obstacle normal, crisp tangentially."""
         ix = int(np.clip(round((pt[0] - self.pde.xs[0]) / self.pde.dx), 0, self.pde.nx - 1))
         iy = int(np.clip(round((pt[1] - self.pde.ys[0]) / self.pde.dy), 0, self.pde.ny - 1))
         iz = int(np.clip(round((pt[2] - self.pde.zs[0]) / self.pde.dz), 0, self.pde.nz - 1))
         k_base = float(K_iso_grid[ix, iy, iz])
-        if not obstacles:
+        if esdf is not None:
+            sd, nrm = esdf.query(pt[None, :])
+            is_frag_flag = False
+            if obstacles and float(sd[0]) < 0.08:
+                _, _, f_arr = box3d_sdf_and_normal(pt[None, :], obstacles)
+                is_frag_flag = bool(f_arr[0])
+        elif obstacles:
+            sd, nrm, f_arr = box3d_sdf_and_normal(pt[None, :], obstacles)
+            is_frag_flag = bool(f_arr[0])
+        else:
             return np.diag([k_base, k_base, k_base + 10.0])
-        sd, nrm, is_frag = box3d_sdf_and_normal(pt[None, :], obstacles)
+
         if float(sd[0]) < 0.08:
             n = nrm[0]
             P_n = np.outer(n, n)
             P_t = np.eye(3) - P_n
-            k_n = max(32.0 if bool(is_frag[0]) else 55.0, 0.45 * k_base)
+            k_n = max(32.0 if is_frag_flag else 55.0, 0.45 * k_base)
             return k_n * P_n + k_base * P_t
         return np.diag([k_base, k_base, k_base + 10.0])
 
@@ -382,21 +395,32 @@ class SE3WeakFormObserver:
         dphi = math.pi * np.sin(2.0 * math.pi * s) / ((self.win - 1) * self.dt)
         self._w_phi = phi / float(_trapz(phi, dx=self.dt))
         self._w_dphi = dphi / float(_trapz(phi, dx=self.dt))
+        trap_w = np.full(self.win, self.dt, dtype=np.float64)
+        trap_w[0] *= 0.5
+        trap_w[-1] *= 0.5
+        self._w_phi_t = self._w_phi * trap_w
+        self._w_dphi_t = self._w_dphi * trap_w
 
         si = np.linspace(0.0, 1.0, self.iwin)
         phi_i = np.sin(math.pi * si) ** 2
         dphi_i = math.pi * np.sin(2.0 * math.pi * si) / ((self.iwin - 1) * self.dt)
         self._iw_phi = phi_i / float(_trapz(phi_i, dx=self.dt))
         self._iw_dphi = dphi_i / float(_trapz(phi_i, dx=self.dt))
+        trap_iw = np.full(self.iwin, self.dt, dtype=np.float64)
+        trap_iw[0] *= 0.5
+        trap_iw[-1] *= 0.5
+        self._iw_phi_t = self._iw_phi * trap_iw
+        self._iw_dphi_t = self._iw_dphi * trap_iw
 
-        self._p_hist: deque[np.ndarray] = deque(maxlen=self.win)
-        self._rhs_hist: deque[np.ndarray] = deque(maxlen=self.win)
+        self._p_buf = np.zeros((self.win, 7), dtype=np.float64)
+        self._r_buf = np.zeros((self.win, 7), dtype=np.float64)
+        self._count = 0
+        self._I3_reg = 1e-4 * np.eye(3, dtype=np.float64)
         self._q_prev: np.ndarray | None = None
         self._qd_filt = np.zeros(7, dtype=np.float64)
 
     def reset(self, q_init: np.ndarray) -> None:
-        self._p_hist.clear()
-        self._rhs_hist.clear()
+        self._count = 0
         self._q_prev = np.asarray(q_init, dtype=np.float64).copy()
         self._qd_filt = np.zeros(7, dtype=np.float64)
 
@@ -405,6 +429,8 @@ class SE3WeakFormObserver:
         q_meas: np.ndarray,
         tau_applied: np.ndarray,
         compute_arm_dynamics: Callable,
+        *,
+        nominal_dyn: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> MIHCForceEstimate:
         q_m = np.asarray(q_meas, dtype=np.float64)
         if self._q_prev is None:
@@ -413,40 +439,40 @@ class SE3WeakFormObserver:
         self._q_prev = q_m.copy()
         self._qd_filt = 0.80 * self._qd_filt + 0.20 * qd_raw
 
-        _, _, Jp, _, M, h_bias = compute_arm_dynamics(q_m, self._qd_filt)
+        if nominal_dyn is not None:
+            Jp, M, h_bias = nominal_dyn
+        else:
+            _, _, Jp, _, M, h_bias = compute_arm_dynamics(q_m, self._qd_filt)
         p = M @ self._qd_filt
         # Generalized momentum dynamics: dp/dt = tau_applied - h_bias + tau_ext
         # Weak form: int phi * tau_ext dt = -int dphi * p dt - int phi * (tau_applied - h_bias) dt
         rhs = np.asarray(tau_applied, dtype=np.float64) - h_bias
-        self._p_hist.append(p)
-        self._rhs_hist.append(rhs)
 
-        if len(self._p_hist) < self.win:
-            z3 = np.zeros(3, dtype=np.float64)
-            return MIHCForceEstimate(np.zeros(7), z3, z3, self._qd_filt.copy(), False)
+        if self._count < self.win:
+            self._p_buf[self._count] = p
+            self._r_buf[self._count] = rhs
+            self._count += 1
+            if self._count < self.win:
+                z3 = np.zeros(3, dtype=np.float64)
+                return MIHCForceEstimate(np.zeros(7), z3, z3, self._qd_filt.copy(), False)
+        else:
+            self._p_buf[:-1] = self._p_buf[1:]
+            self._p_buf[-1] = p
+            self._r_buf[:-1] = self._r_buf[1:]
+            self._r_buf[-1] = rhs
 
-        P = np.stack(self._p_hist, axis=0)      # (win, 7)
-        R = np.stack(self._rhs_hist, axis=0)    # (win, 7)
-
-        # Trapezoidal weak-form integration (zero numerical acceleration!)
-        tau_ext = -(
-            _trapz(self._w_dphi[:, None] * P, dx=self.dt, axis=0)
-            + _trapz(self._w_phi[:, None] * R, dx=self.dt, axis=0)
-        )
-        # Fast impact/slip window (difference between recent fast window and sustained baseline)
-        P_fast = P[-self.iwin :]
-        R_fast = R[-self.iwin :]
+        # Exact trapezoidal weak-form integration via pre-weighted dot products
+        tau_ext = -(self._w_dphi_t @ self._p_buf + self._w_phi_t @ self._r_buf)
         tau_fast = -(
-            _trapz(self._iw_dphi[:, None] * P_fast, dx=self.dt, axis=0)
-            + _trapz(self._iw_phi[:, None] * R_fast, dx=self.dt, axis=0)
+            self._iw_dphi_t @ self._p_buf[-self.iwin :]
+            + self._iw_phi_t @ self._r_buf[-self.iwin :]
         )
 
         # Dynamically weighted pseudoinverse Jp^{+T} maps tau_ext -> 3D external EE force
-        JJt = Jp @ Jp.T + 1e-4 * np.eye(3)
-        J_pinv_T = np.linalg.solve(JJt, Jp)  # (3, 7)
-        f_sust = J_pinv_T @ tau_ext
-        f_imp = J_pinv_T @ (tau_fast - tau_ext)
-        return MIHCForceEstimate(tau_ext, f_sust, f_imp, self._qd_filt.copy(), True)
+        JJt = Jp @ Jp.T + self._I3_reg
+        rhs_f = Jp @ np.column_stack((tau_ext, tau_fast - tau_ext))
+        f_both = np.linalg.solve(JJt, rhs_f)
+        return MIHCForceEstimate(tau_ext, f_both[:, 0], f_both[:, 1], self._qd_filt.copy(), True)
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +540,153 @@ class OnlineConstraintManifoldEstimator:
         return v_des, lat_n
 
 
+class OnlineHingeManifoldEstimator:
+    """Discovers an unknown 3D revolute/hinge arc manifold online from MIHC forces + EE motion.
+
+    Works with ZERO prior knowledge of hinge pivot location, exact door/lid radius, or hinge
+    stiffness:
+      - Maintains unit hinge axis ``axis_hat`` and live unit arc tangent ``t_hat`` orthogonal
+        to ``axis_hat``.
+      - Decomposes external MIHC force into tangential, radial (in hinge plane), and axial
+        components; applies compliant radial + axial admittance so the arm never binds against
+        the rigid door/lid radius.
+      - Bends ``t_hat`` continuously online from BOTH the centripetal radial constraint force
+        ``f_rad`` (which points toward the true unknown pivot!) AND the real moving motion chord,
+        automatically discovering the true hinge curvature and swing direction.
+    """
+
+    def __init__(
+        self,
+        hinge_axis_world: np.ndarray,
+        tangent_hint: np.ndarray,
+        start_pos: np.ndarray,
+        *,
+        radius_hint_m: float = 0.18,
+        sweep_sign: float = 1.0,
+    ) -> None:
+        a = np.asarray(hinge_axis_world, dtype=np.float64).reshape(3)
+        a_n = float(np.linalg.norm(a))
+        self.axis_hat = a / a_n if a_n > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        t = np.asarray(tangent_hint, dtype=np.float64).reshape(3)
+        t = t - float(np.dot(t, self.axis_hat)) * self.axis_hat
+        t_n = float(np.linalg.norm(t))
+        if t_n < 1e-8:
+            ref = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+            if abs(float(np.dot(ref, self.axis_hat))) > 0.9:
+                ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            t = ref - float(np.dot(ref, self.axis_hat)) * self.axis_hat
+            t_n = float(np.linalg.norm(t))
+        self.t_hat = t / max(t_n, 1e-9)
+        self.t_initial = self.t_hat.copy()
+        self.start_pos = np.asarray(start_pos, dtype=np.float64).reshape(3).copy()
+        self.radius_est_m = max(0.03, float(radius_hint_m))
+        self.sweep_sign = 1.0 if float(sweep_sign) >= 0.0 else -1.0
+
+        self._prev_pos = self.start_pos.copy()
+        self._chord_anchor = self.start_pos.copy()
+        self.arc_length_m = 0.0
+        self.tangent_turn_rad = 0.0
+        self.max_radial_force_n = 0.0
+        self._signed_turn_accum = 0.0
+
+    def _project_unit_tangent(self, vec: np.ndarray) -> np.ndarray:
+        v = vec - float(np.dot(vec, self.axis_hat)) * self.axis_hat
+        n = float(np.linalg.norm(v))
+        if n < 1e-9:
+            return self.t_hat.copy()
+        return v / n
+
+    def update(
+        self,
+        ee_pos: np.ndarray,
+        f_ext_mihc: np.ndarray,
+        *,
+        dt: float = 0.001,
+        tangential_speed: float = 0.080,
+        admittance_gain: float = 0.020,
+    ) -> tuple[np.ndarray, float, float]:
+        """Return ``(v_des_3d, radial_force_n, opposing_tangential_force_n)``."""
+        p = np.asarray(ee_pos, dtype=np.float64).reshape(3)
+        f = np.asarray(f_ext_mihc, dtype=np.float64).reshape(3)
+
+        # Track incremental planar arc displacement
+        step_dp = p - self._prev_pos
+        step_dp_plane = step_dp - float(np.dot(step_dp, self.axis_hat)) * self.axis_hat
+        ds_forward = max(0.0, float(np.dot(step_dp_plane, self.t_hat)))
+        self.arc_length_m += ds_forward
+        self._prev_pos = p.copy()
+
+        # Force decomposition: tangential, axial (along hinge pin), radial (in hinge plane)
+        f_tan_scalar = float(np.dot(f, self.t_hat))
+        f_tan = f_tan_scalar * self.t_hat
+        f_ax = float(np.dot(f, self.axis_hat)) * self.axis_hat
+        f_rad = f - f_tan - f_ax
+        rad_n = float(np.linalg.norm(f_rad))
+        oppose_n = max(0.0, -f_tan_scalar)
+        self.max_radial_force_n = max(self.max_radial_force_n, rad_n)
+
+        t_prev = self.t_hat.copy()
+
+        # 1. Nominal kinematic curvature advance along estimated arc radius
+        if ds_forward > 1e-6 and self.radius_est_m > 0.025:
+            dtheta_nom = self.sweep_sign * (ds_forward / self.radius_est_m)
+            # Small nominal turn (capped to avoid overshoot if actual radius is larger)
+            dtheta_nom = float(np.clip(dtheta_nom, -0.02, 0.02))
+            self.t_hat = self._project_unit_tangent(rot_axis_angle(self.axis_hat, 0.45 * dtheta_nom) @ self.t_hat)
+
+        # 2. Online geodesic bend toward centripetal radial constraint force (auto-discovers pivot side!)
+        if rad_n > 1.0:
+            t_cand = self.t_hat + (0.30 * dt) * (f_rad / max(rad_n, 1.0)) * min(rad_n, 10.0)
+            self.t_hat = self._project_unit_tangent(t_cand)
+
+        # 3. Online sliding-window chord refinement from actual low-resistance planar motion
+        chord_vec = p - self._chord_anchor
+        chord_plane = chord_vec - float(np.dot(chord_vec, self.axis_hat)) * self.axis_hat
+        chord_len = float(np.linalg.norm(chord_plane))
+        if chord_len >= 0.014:
+            chord_dir = chord_plane / chord_len
+            if float(np.dot(chord_dir, self.t_hat)) > 0.30:
+                self.t_hat = self._project_unit_tangent(0.84 * self.t_hat + 0.16 * chord_dir)
+                # Update effective radius estimate from observed turn vs chord length
+                sin_turn = float(np.dot(np.cross(self.t_initial, self.t_hat), self.axis_hat))
+                cos_turn = float(np.clip(np.dot(self.t_initial, self.t_hat), -1.0, 1.0))
+                total_turn = abs(math.atan2(sin_turn, cos_turn))
+                if total_turn > 0.08 and self.arc_length_m > 0.025:
+                    r_obs = float(np.clip(self.arc_length_m / total_turn, 0.04, 0.70))
+                    self.radius_est_m = 0.85 * self.radius_est_m + 0.15 * r_obs
+                    if abs(sin_turn) > 0.08:
+                        self.sweep_sign = 1.0 if sin_turn >= 0.0 else -1.0
+            self._chord_anchor = p.copy()
+
+        # Accumulate exact signed tangent turn angle around axis_hat
+        d_sin = float(np.dot(np.cross(t_prev, self.t_hat), self.axis_hat))
+        d_cos = float(np.clip(np.dot(t_prev, self.t_hat), -1.0, 1.0))
+        self._signed_turn_accum += math.atan2(d_sin, d_cos)
+        self.tangent_turn_rad = abs(self._signed_turn_accum)
+
+        # 4. Compliant radial + axial velocity relief + gentle axial plane hold
+        v_adm_rad = np.clip(admittance_gain * f_rad, -0.10, 0.10)
+        v_adm_ax = np.clip(0.45 * admittance_gain * f_ax, -0.04, 0.04)
+        ax_err = float(np.dot(self.start_pos - p, self.axis_hat))
+        v_ax_hold = float(np.clip(3.2 * ax_err, -0.05, 0.05)) * self.axis_hat
+
+        v_des = tangential_speed * self.t_hat + v_adm_rad + v_adm_ax + v_ax_hold
+        return v_des, rad_n, oppose_n
+
+    @property
+    def signed_turn_rad(self) -> float:
+        return float(self._signed_turn_accum)
+
+    @property
+    def estimated_swept_angle_rad(self) -> float:
+        """Best online estimate of swept hinge angle [rad] (max of tangent turn & arc/radius)."""
+        arc_angle = self.arc_length_m / max(self.radius_est_m, 0.03)
+        if self.tangent_turn_rad > 0.12:
+            return float(0.60 * self.tangent_turn_rad + 0.40 * arc_angle)
+        return float(max(self.tangent_turn_rad, arc_angle))
+
+
 # ---------------------------------------------------------------------------
 # 6. Full 6-DoF Zero-IK SE(3) Riemannian Torque Controller
 # ---------------------------------------------------------------------------
@@ -541,6 +714,14 @@ class SE3RiemannianController:
         self.kd_ori = float(kd_ori)
         self.k_null_pos = float(k_null_pos)
         self.k_null_vel = float(k_null_vel)
+        self._eye7 = np.eye(7, dtype=np.float64)
+        self._I7_reg = 1e-4 * self._eye7
+        self._I6_reg = 1.5e-3 * np.eye(6, dtype=np.float64)
+        self._lim_gain = 18.0 * np.minimum(1.0, self.torque_limit / 35.0)
+        self._lim_cap = 0.70 * self.torque_limit
+        self._null_q_cache: np.ndarray | None = None
+        self._null_N_cache: np.ndarray | None = None
+        self._null_sing_cache: float = 1.0
 
     def compute_torque(
         self,
@@ -559,6 +740,7 @@ class SE3RiemannianController:
         f_comp: np.ndarray | None = None,
         pos_corr: np.ndarray | None = None,
         kp_ori_override: float | None = None,
+        tau_null_extra: np.ndarray | None = None,
     ) -> np.ndarray:
         v_cur = Jp @ qdot
         w_cur = Jr @ qdot
@@ -571,32 +753,52 @@ class SE3RiemannianController:
 
         kp_r = self.kp_ori if kp_ori_override is None else float(kp_ori_override)
         e_R = so3_log_error(R_des, ee_rot)
-        w_ref = np.zeros(3, dtype=np.float64) if omega_ff is None else np.asarray(omega_ff, dtype=np.float64)
-        m_ori = kp_r * e_R + self.kd_ori * (w_ref - w_cur)
+        if omega_ff is None:
+            m_ori = kp_r * e_R - self.kd_ori * w_cur
+        else:
+            m_ori = kp_r * e_R + self.kd_ori * (np.asarray(omega_ff, dtype=np.float64) - w_cur)
 
         tau_task = Jp.T @ f_task + Jr.T @ m_ori
 
-        # Dynamically consistent 6-DoF nullspace projection + soft joint-limit barrier
-        J = np.vstack([Jp, Jr])  # (6, 7)
-        M_inv = np.linalg.inv(M + 1e-4 * np.eye(7))
-        Lam_inv = J @ M_inv @ J.T + 1.5e-3 * np.eye(6)
-        J_bar = M_inv @ J.T @ np.linalg.inv(Lam_inv)
-        N = np.eye(7) - J.T @ J_bar.T
+        # Dynamically consistent 6-DoF nullspace projector + singularity scale (varies slowly with q)
+        if (
+            self._null_q_cache is None
+            or self._null_N_cache is None
+            or float(np.max(np.abs(q - self._null_q_cache))) > 0.003
+        ):
+            J = np.vstack((Jp, Jr))  # (6, 7)
+            M_inv_JT = np.linalg.solve(M + self._I7_reg, J.T)  # (7, 6)
+            Lam_inv = J @ M_inv_JT + self._I6_reg
+            J_bar = np.linalg.solve(Lam_inv, M_inv_JT.T).T  # (7, 6)
+            self._null_N_cache = self._eye7 - J.T @ J_bar.T
+            s_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+            sc = (s_min - 0.025) / 0.065
+            self._null_sing_cache = 0.25 if sc < 0.25 else (1.0 if sc > 1.0 else sc)
+            self._null_q_cache = q.copy()
+        N = self._null_N_cache
+        sing_scale = self._null_sing_cache
 
-        # Joint-limit repulsive barrier (keeps Panda smoothly away from stops during 115deg pours!)
-        tau_lim = np.zeros(7, dtype=np.float64)
+        # Vectorized torque-budget-aware joint-limit barrier
         margin = 0.22
-        for i in range(7):
-            d_lo = q[i] - self.q_min[i]
-            d_hi = self.q_max[i] - q[i]
-            if d_lo < margin:
-                tau_lim[i] += 18.0 * (margin - d_lo) / max(d_lo, 0.04)
-            if d_hi < margin:
-                tau_lim[i] -= 18.0 * (margin - d_hi) / max(d_hi, 0.04)
+        d_lo = q - self.q_min
+        d_hi = self.q_max - q
+        tau_lim = np.where(
+            d_lo < margin,
+            np.minimum(self._lim_cap, self._lim_gain * (margin - d_lo) / np.maximum(d_lo, 0.04)),
+            0.0,
+        ) - np.where(
+            d_hi < margin,
+            np.minimum(self._lim_cap, self._lim_gain * (margin - d_hi) / np.maximum(d_hi, 0.04)),
+            0.0,
+        )
 
-        tau_null = N @ (self.k_null_pos * (self.q_home - q) - self.k_null_vel * qdot + tau_lim)
-        tau = h_bias + tau_task + tau_null
-        return np.clip(tau, -self.torque_limit, self.torque_limit)
+        qd_norm = math.sqrt(float(np.dot(qdot, qdot)))
+        kd_null = self.k_null_vel + (3.0 * (qd_norm - 1.6) if qd_norm > 1.6 else 0.0)
+        tau_null_raw = sing_scale * (self.k_null_pos * (self.q_home - q) + tau_lim) - kd_null * qdot
+        if tau_null_extra is not None:
+            tau_null_raw = tau_null_raw + sing_scale * np.asarray(tau_null_extra, dtype=np.float64)
+        tau = h_bias + tau_task + N @ tau_null_raw
+        return np.minimum(np.maximum(tau, -self.torque_limit), self.torque_limit)
 
 
 # ---------------------------------------------------------------------------

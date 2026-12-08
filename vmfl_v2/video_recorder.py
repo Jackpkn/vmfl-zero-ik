@@ -17,6 +17,7 @@ import mujoco
 import numpy as np
 
 from vmfl_v2.kitchen_env import SE3KitchenEnv
+from vmfl_v2.motion_viz import MotionVizState, render_motion_viz_into_scene
 
 # Crisp 5x7 uppercase ASCII bitmap font (stdlib-only, zero PIL/OpenCV required)
 _FONT_5X7: dict[str, tuple[str, ...]] = {
@@ -112,6 +113,7 @@ class DualViewMP4Recorder:
         hud_height: int = 48,
         step_stride: int = 80,
         fps: int = 20,
+        viz: MotionVizState | None = None,
     ) -> None:
         self.env = env
         self.output_path = Path(output_path)
@@ -124,6 +126,7 @@ class DualViewMP4Recorder:
         self.frame_h = self.hud_h + self.panel_h
         self.step_stride = max(1, int(step_stride))
         self.fps = max(1, int(fps))
+        self.viz = viz
 
         self._renderer: mujoco.Renderer | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -137,6 +140,16 @@ class DualViewMP4Recorder:
         self.status: str = "STARTING"
         self.detail: str = ""
 
+    def set_task_prompt(self, task_prompt: str, *, hold_frames: int = 16) -> None:
+        """Update the top HUD task caption cleanly between prompts in a multi-turn video."""
+        self.task_prompt = str(task_prompt)
+        self.turn_index = 0
+        self.primitive = "NEW_PROMPT"
+        self.status = "PLANNING"
+        self.detail = ""
+        if self._proc is not None and hold_frames > 0:
+            self._write_current_frame(repeat=int(hold_frames))
+
     def update_status(self, turn: int, primitive: str, status: str, detail: str = "") -> None:
         self.turn_index = int(turn)
         self.primitive = str(primitive)
@@ -144,11 +157,13 @@ class DualViewMP4Recorder:
         self.detail = str(detail)
         # Capture an instant keyframe on turn/event transitions so viewers see every state change
         if self._proc is not None:
-            self._write_current_frame(repeat=4 if status in ("DONE", "FAIL") or status.startswith("EVENT_") else 1)
+            self._write_current_frame(repeat=6 if status in ("DONE", "FAIL") or status.startswith("EVENT_") else 2)
 
     def _render_panel(self, camera_name: str) -> np.ndarray:
         if self._renderer is not None:
             self._renderer.update_scene(self.env.data, camera=camera_name)
+            if self.viz is not None and self.viz.enabled:
+                render_motion_viz_into_scene(self._renderer.scene, self.viz, append=True)
             return self._renderer.render()
         # Headless fallback when OpenGL context is unavailable (e.g. sandboxed CI)
         u_crop = (0.20, 0.80) if camera_name == "overhead_cam" else (0.0, 1.0)
@@ -174,8 +189,9 @@ class DualViewMP4Recorder:
         # Crisp 2 px center divider between views
         canvas[self.hud_h :, self.panel_w - 1 : self.panel_w + 1] = (45, 52, 66)
 
-        # HUD Line 1: Task + Model
-        task_str = self.task_prompt if len(self.task_prompt) <= 68 else (self.task_prompt[:65] + "...")
+        # HUD Line 1: Task + Model (auto-fit width cleanly for 768..1280px frames)
+        max_chars = max(56, (self.frame_w - 60) // 6)
+        task_str = self.task_prompt if len(self.task_prompt) <= max_chars else (self.task_prompt[: max_chars - 3] + "...")
         _draw_text_5x7(canvas, f"TASK: {task_str}", 8, 12, (238, 242, 248), scale=1)
 
         # HUD Line 2: Turn | Primitive | Status | Jaw | Time

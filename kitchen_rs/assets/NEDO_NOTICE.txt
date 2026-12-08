@@ -1,0 +1,17 @@
+NeDO (Neural Deformable Optimizer) Pretrained Weights & Solver Attribution
+==========================================================================
+
+The pretrained optimizer weights in `nedo_2026_12_05.bin` (converted to raw FP32
+from `checkpoints/2026-12-05.pt`) and the Rust adaptations of the LearnedOptimizer
+architecture, physical incremental potential gradients, and Divide-and-Truncate
+(DAT) separating-plane projection are derived from:
+
+  Neural Deformable Optimizer (NeDO)
+  Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, Anka He Chen
+  Dalian University of Technology & NVIDIA
+  Repository: https://github.com/zhojyu/nedo
+  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+Divide-and-Truncate (DAT) separating-plane utilities in the upstream NeDO
+repository are adapted from Newton (https://github.com/newton-physics/newton),
+Copyright (c) 2025-2026 The Newton Developers, Apache License 2.0.

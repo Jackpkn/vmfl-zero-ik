@@ -582,6 +582,8 @@ class SE3KitchenEnv:
         ]
 
         self.dt = float(self.model.opt.timestep)
+        self.check_divider_contacts: bool = True
+        self._arm_ix = np.ix_(self.arm_dof_adr, self.arm_dof_adr)
         self._m_full_buf = np.zeros((self.model.nv, self.model.nv), dtype=np.float64)
         self._jacp_buf = np.zeros((3, self.model.nv), dtype=np.float64)
         self._jacr_buf = np.zeros((3, self.model.nv), dtype=np.float64)
@@ -688,10 +690,11 @@ class SE3KitchenEnv:
                 spilled += 1
         return {"in_pitcher": in_pitcher, "in_bowl": in_bowl, "spilled": spilled, "total": len(self.liquid_body_ids)}
 
+    check_divider_contacts: bool = True
+
     def compute_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
-        self.dyn_data.qpos[:] = self.data.qpos
-        self.dyn_data.qvel[:] = 0.0
         self.dyn_data.qpos[self.arm_qpos_adr] = q
+        self.dyn_data.qpos[self.finger_qpos_adr] = self.data.qpos[self.finger_qpos_adr]
         self.dyn_data.qvel[self.arm_dof_adr] = qdot
         mujoco.mj_kinematics(self.model, self.dyn_data)
         mujoco.mj_comPos(self.model, self.dyn_data)
@@ -704,12 +707,16 @@ class SE3KitchenEnv:
         mujoco.mj_rne(self.model, self.dyn_data, 0, self._rne_buf)
         mujoco.mj_jacSite(self.model, self.dyn_data, self._jacp_buf, self._jacr_buf, self.ee_site_id)
         idx = self.arm_dof_adr
+        arm_ix = getattr(self, "_arm_ix", None)
+        if arm_ix is None:
+            arm_ix = np.ix_(idx, idx)
+            self._arm_ix = arm_ix
         return (
             self.dyn_data.site_xpos[self.ee_site_id].copy(),
             self.dyn_data.site_xmat[self.ee_site_id].reshape(3, 3).copy(),
             self._jacp_buf[:, idx].copy(),
             self._jacr_buf[:, idx].copy(),
-            self._m_full_buf[np.ix_(idx, idx)].copy(),
+            self._m_full_buf[arm_ix].copy(),
             self._rne_buf[idx].copy(),
         )
 
@@ -717,6 +724,8 @@ class SE3KitchenEnv:
         self.data.ctrl[:7] = np.clip(np.asarray(tau_arm, dtype=np.float64), -self.torque_limit, self.torque_limit)
         self.data.ctrl[7] = float(np.clip(gripper_half_target, 0.0, 0.04))
         mujoco.mj_step(self.model, self.data)
+        if not self.check_divider_contacts:
+            return {"arm_hit_divider": False, "pitcher_hit_divider": False}
 
         arm_hit = False
         pitcher_hit = False

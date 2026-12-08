@@ -232,6 +232,22 @@ class LiberoSensorBoundary(RobotSensorBoundary):
                 rne_buf[arm_dof_adr].copy(),
             )
 
+        def _compute_arm_kinematics(q: np.ndarray):
+            dyn_data.qpos[:] = 0.0
+            dyn_data.qvel[:] = 0.0
+            dyn_data.qpos[arm_qpos_adr] = q
+            mujoco.mj_kinematics(m, dyn_data)
+            mujoco.mj_comPos(m, dyn_data)
+            mujoco.mj_jacSite(m, dyn_data, jacp_buf, jacr_buf, ee_site_id)
+            spheres = tuple((dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs)
+            return (
+                dyn_data.site_xpos[ee_site_id].copy(),
+                (dyn_data.site_xmat[ee_site_id].reshape(3, 3) @ _ROBOSUITE_SITE_TO_CANONICAL_EE).copy(),
+                jacp_buf[:, arm_dof_adr].copy(),
+                jacr_buf[:, arm_dof_adr].copy(),
+                spheres,
+            )
+
         def _get_proprio() -> ProprioceptiveState:
             q = d.qpos[arm_qpos_adr].copy().astype(np.float64)
             qdot = d.qvel[arm_dof_adr].copy().astype(np.float64)
@@ -241,6 +257,12 @@ class LiberoSensorBoundary(RobotSensorBoundary):
             f2 = float(d.qpos[grip_qpos_adr[1]])
             jaw_w = float(np.clip(abs(f1 - f2), 0.0, 0.085))
             spheres = tuple((dyn_data.xpos[bid].copy(), rad) for bid, rad in robot_body_specs)
+            link_jacs: list[tuple[np.ndarray, float, np.ndarray]] = []
+            for bid, rad in robot_body_specs:
+                bname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+                if any(bname.endswith(s) for s in ("link3", "link4", "link5", "link6")):
+                    mujoco.mj_jacBody(m, dyn_data, jacp_buf, None, bid)
+                    link_jacs.append((dyn_data.xpos[bid].copy(), rad, jacp_buf[:, arm_dof_adr].copy()))
             return ProprioceptiveState(
                 q=q,
                 qdot=qdot,
@@ -253,6 +275,7 @@ class LiberoSensorBoundary(RobotSensorBoundary):
                 M=M_mat,
                 h_bias=h_bias,
                 arm_link_spheres=spheres,
+                arm_link_jacobians=tuple(link_jacs),
             )
 
         def _capture_rgbd(camera_name: str, width: int, height: int) -> SanitizedRGBDFrame:
@@ -316,6 +339,7 @@ class LiberoSensorBoundary(RobotSensorBoundary):
                 self._post_step_hook()
 
         self._fn_compute_arm_dyn = _compute_arm_dyn
+        self._fn_compute_arm_kin = _compute_arm_kinematics
         self._fn_get_proprio = _get_proprio
         self._fn_capture_rgbd = _capture_rgbd
         self._fn_step_torque = _step_torque
@@ -340,6 +364,9 @@ class LiberoSensorBoundary(RobotSensorBoundary):
 
     def compute_nominal_arm_dynamics(self, q: np.ndarray, qdot: np.ndarray):
         return self._fn_compute_arm_dyn(q, qdot)
+
+    def compute_arm_kinematics(self, q: np.ndarray):
+        return self._fn_compute_arm_kin(q)
 
     def capture_rgbd(
         self,
