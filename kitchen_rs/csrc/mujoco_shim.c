@@ -5,6 +5,7 @@
 #include <string.h>
 #include <mujoco/mujoco.h>
 
+#define MAX_ARMS 2
 #define MAX_LINK_BODIES 11
 #define GEOM_NAME_LEN 48
 
@@ -40,55 +41,85 @@ typedef struct {
 } MjGeomSnapshot;
 
 typedef struct {
-    mjModel* m;
-    mjData* d;
-    mjData* dyn_d;       // Robot-only shadow dynamics (zero external object leakage!)
+    int present;
     int ee_site_id;
     int arm_qpos_adr[7];
     int arm_dof_adr[7];
+    int arm_act_id[7];
+    int grip_act_id;
     int finger_qpos_adr[2];
     int finger_dof_adr[2];
     int link_body_ids[MAX_LINK_BODIES];
+} MjArmIds;
+
+typedef struct {
+    mjModel* m;
+    mjData* d;
+    mjData* dyn_d;       // Robot-only shadow dynamics (zero external object leakage)
+    int num_arms;
+    MjArmIds arms[MAX_ARMS];
     double* jacp_buf;
     double* jacr_buf;
     double* full_m_buf;
 } MjShim;
 
-static void init_ids(MjShim* s) {
-    s->ee_site_id = mj_name2id(s->m, mjOBJ_SITE, "ee_tip");
-    if (s->ee_site_id < 0) {
-        s->ee_site_id = mj_name2id(s->m, mjOBJ_SITE, "grip_site");
-    }
-    if (s->ee_site_id < 0 && s->m->nsite > 0) {
-        s->ee_site_id = 0;
-    }
+static void resolve_arm_ids(const mjModel* m, const char* prefix, MjArmIds* out) {
+    memset(out, 0, sizeof(*out));
+    char buf[64];
 
-    static const char* ARM_JOINTS[7] = {
-        "joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"
-    };
+    snprintf(buf, sizeof(buf), "%sjoint1", prefix);
+    if (mj_name2id(m, mjOBJ_JOINT, buf) < 0) {
+        out->present = 0;
+        return;
+    }
+    out->present = 1;
+
+    snprintf(buf, sizeof(buf), "%see_tip", prefix);
+    out->ee_site_id = mj_name2id(m, mjOBJ_SITE, buf);
+
     for (int i = 0; i < 7; ++i) {
-        int jid = mj_name2id(s->m, mjOBJ_JOINT, ARM_JOINTS[i]);
-        s->arm_qpos_adr[i] = (jid >= 0) ? s->m->jnt_qposadr[jid] : i;
-        s->arm_dof_adr[i] = (jid >= 0) ? s->m->jnt_dofadr[jid] : i;
+        snprintf(buf, sizeof(buf), "%sjoint%d", prefix, i + 1);
+        int jid = mj_name2id(m, mjOBJ_JOINT, buf);
+        out->arm_qpos_adr[i] = (jid >= 0) ? m->jnt_qposadr[jid] : i;
+        out->arm_dof_adr[i] = (jid >= 0) ? m->jnt_dofadr[jid] : i;
+
+        snprintf(buf, sizeof(buf), "%stau%d", prefix, i + 1);
+        out->arm_act_id[i] = mj_name2id(m, mjOBJ_ACTUATOR, buf);
     }
 
-    int j1 = mj_name2id(s->m, mjOBJ_JOINT, "finger_joint1");
-    int j2 = mj_name2id(s->m, mjOBJ_JOINT, "finger_joint2");
-    s->finger_qpos_adr[0] = (j1 >= 0) ? s->m->jnt_qposadr[j1] : 7;
-    s->finger_qpos_adr[1] = (j2 >= 0) ? s->m->jnt_qposadr[j2] : 8;
-    s->finger_dof_adr[0] = (j1 >= 0) ? s->m->jnt_dofadr[j1] : 7;
-    s->finger_dof_adr[1] = (j2 >= 0) ? s->m->jnt_dofadr[j2] : 8;
+    snprintf(buf, sizeof(buf), "%sgripper_act", prefix);
+    out->grip_act_id = mj_name2id(m, mjOBJ_ACTUATOR, buf);
+
+    for (int f = 0; f < 2; ++f) {
+        snprintf(buf, sizeof(buf), "%sfinger_joint%d", prefix, f + 1);
+        int jid = mj_name2id(m, mjOBJ_JOINT, buf);
+        out->finger_qpos_adr[f] = (jid >= 0) ? m->jnt_qposadr[jid] : (7 + f);
+        out->finger_dof_adr[f] = (jid >= 0) ? m->jnt_dofadr[jid] : (7 + f);
+    }
 
     for (int i = 0; i < MAX_LINK_BODIES; ++i) {
-        s->link_body_ids[i] = mj_name2id(s->m, mjOBJ_BODY, PANDA_LINKS[i]);
+        snprintf(buf, sizeof(buf), "%s%s", prefix, PANDA_LINKS[i]);
+        out->link_body_ids[i] = mj_name2id(m, mjOBJ_BODY, buf);
+    }
+}
+
+static void init_all_arms(MjShim* s) {
+    resolve_arm_ids(s->m, "left_", &s->arms[0]);
+    resolve_arm_ids(s->m, "right_", &s->arms[1]);
+    if (s->arms[0].present && s->arms[1].present) {
+        s->num_arms = 2;
+    } else if (!s->arms[0].present) {
+        // Fallback for single-arm unprefixed scenes
+        resolve_arm_ids(s->m, "", &s->arms[0]);
+        s->num_arms = s->arms[0].present ? 1 : 0;
+    } else {
+        s->num_arms = 1;
     }
 }
 
 MjShim* mj_shim_load_xml(const char* xml_path, char* err_buf, int err_len) {
     mjModel* m = mj_loadXML(xml_path, NULL, err_buf, err_len);
-    if (!m) {
-        return NULL;
-    }
+    if (!m) return NULL;
     MjShim* s = (MjShim*)calloc(1, sizeof(MjShim));
     if (!s) {
         mj_deleteModel(m);
@@ -101,7 +132,7 @@ MjShim* mj_shim_load_xml(const char* xml_path, char* err_buf, int err_len) {
     s->jacp_buf = (double*)calloc((size_t)(3 * m->nv), sizeof(double));
     s->jacr_buf = (double*)calloc((size_t)(3 * m->nv), sizeof(double));
     s->full_m_buf = (double*)calloc((size_t)(m->nv * m->nv), sizeof(double));
-    init_ids(s);
+    init_all_arms(s);
     mj_forward(s->m, s->d);
     return s;
 }
@@ -121,112 +152,190 @@ double mj_shim_timestep(const MjShim* s) {
     return s ? s->m->opt.timestep : 0.002;
 }
 
-void mj_shim_reset(MjShim* s, const double* q7, int settle_steps) {
-    if (!s) return;
-    mj_resetData(s->m, s->d);
-    if (q7) {
+int mj_shim_num_arms(const MjShim* s) {
+    return s ? s->num_arms : 0;
+}
+
+static void apply_arm_ctrl(MjShim* s, int arm_idx, const double* tau7, double grip_half_m) {
+    if (arm_idx < 0 || arm_idx >= MAX_ARMS || !s->arms[arm_idx].present) return;
+    const MjArmIds* a = &s->arms[arm_idx];
+    if (tau7) {
         for (int i = 0; i < 7; ++i) {
-            s->d->qpos[s->arm_qpos_adr[i]] = q7[i];
+            int aid = a->arm_act_id[i];
+            if (aid >= 0 && aid < s->m->nu) {
+                s->d->ctrl[aid] = tau7[i];
+            }
         }
     }
-    s->d->qpos[s->finger_qpos_adr[0]] = 0.04;
-    s->d->qpos[s->finger_qpos_adr[1]] = 0.04;
+    if (a->grip_act_id >= 0 && a->grip_act_id < s->m->nu) {
+        double g = grip_half_m;
+        if (g < 0.0) g = 0.0;
+        if (g > 0.04) g = 0.04;
+        s->d->ctrl[a->grip_act_id] = g;
+    }
+}
+
+void mj_shim_reset_dual(MjShim* s, const double* q_left, const double* q_right, int settle_steps) {
+    if (!s) return;
+    mj_resetData(s->m, s->d);
+    const double* q_in[2] = { q_left, q_right };
+    for (int a_idx = 0; a_idx < MAX_ARMS; ++a_idx) {
+        const MjArmIds* a = &s->arms[a_idx];
+        if (!a->present) continue;
+        if (q_in[a_idx]) {
+            for (int i = 0; i < 7; ++i) {
+                s->d->qpos[a->arm_qpos_adr[i]] = q_in[a_idx][i];
+            }
+        }
+        s->d->qpos[a->finger_qpos_adr[0]] = 0.04;
+        s->d->qpos[a->finger_qpos_adr[1]] = 0.04;
+    }
     mj_forward(s->m, s->d);
 
     for (int k = 0; k < settle_steps; ++k) {
-        for (int i = 0; i < 7; ++i) {
-            int qp = s->arm_qpos_adr[i];
-            int qv = s->arm_dof_adr[i];
-            double q_err = (q7 ? q7[i] : s->m->qpos0[qp]) - s->d->qpos[qp];
-            double tau = s->d->qfrc_bias[qv] + 120.0 * q_err - 20.0 * s->d->qvel[qv];
-            if (tau > 87.0) tau = 87.0;
-            if (tau < -87.0) tau = -87.0;
-            s->d->ctrl[i] = tau;
-        }
-        if (s->m->nu > 7) {
-            s->d->ctrl[7] = 0.04; // full open (0.04m per finger on tendon split)
+        for (int a_idx = 0; a_idx < MAX_ARMS; ++a_idx) {
+            const MjArmIds* a = &s->arms[a_idx];
+            if (!a->present) continue;
+            double tau[7];
+            for (int i = 0; i < 7; ++i) {
+                int qp = a->arm_qpos_adr[i];
+                int qv = a->arm_dof_adr[i];
+                double q_tgt = q_in[a_idx] ? q_in[a_idx][i] : s->m->qpos0[qp];
+                double t = s->d->qfrc_bias[qv] + 120.0 * (q_tgt - s->d->qpos[qp]) - 20.0 * s->d->qvel[qv];
+                if (t > 87.0) t = 87.0;
+                if (t < -87.0) t = -87.0;
+                tau[i] = t;
+            }
+            apply_arm_ctrl(s, a_idx, tau, 0.04);
         }
         mj_step(s->m, s->d);
     }
     mj_forward(s->m, s->d);
 }
 
-void mj_shim_step(MjShim* s, const double* tau7, double grip_half_m) {
-    if (!s || !tau7) return;
-    for (int i = 0; i < 7 && i < s->m->nu; ++i) {
-        s->d->ctrl[i] = tau7[i];
-    }
-    if (s->m->nu > 7) {
-        double g = grip_half_m;
-        if (g < 0.0) g = 0.0;
-        if (g > 0.04) g = 0.04;
-        // Panda tendon position actuator ctrlrange is [0.0, 0.04] m directly
-        s->d->ctrl[7] = g;
-    }
+void mj_shim_step_dual(MjShim* s, const double* tau_left, double grip_left,
+                       const double* tau_right, double grip_right) {
+    if (!s) return;
+    apply_arm_ctrl(s, 0, tau_left, grip_left);
+    apply_arm_ctrl(s, 1, tau_right, grip_right);
     mj_step(s->m, s->d);
 }
 
-static void fill_kinematics_from_dyn(MjShim* s, const double* q7, const double* qdot7,
-                                     double* ee_pos, double* ee_mat,
-                                     double* jp, double* jr,
-                                     double* mass_m, double* h_bias,
-                                     double* link_pos) {
-    // Pure robot-only URDF kinematics & dynamics on isolated shadow mjData (zero collision/solver overhead!)
+static void extract_arm_from_dyn(MjShim* s, int arm_idx, MjProprio* out, int include_dyn) {
+    const MjArmIds* a = &s->arms[arm_idx];
+    if (!a->present) return;
+
     for (int i = 0; i < 7; ++i) {
-        s->dyn_d->qpos[s->arm_qpos_adr[i]] = q7[i];
-        s->dyn_d->qvel[s->arm_dof_adr[i]] = qdot7 ? qdot7[i] : 0.0;
+        out->q[i] = s->dyn_d->qpos[a->arm_qpos_adr[i]];
+        out->qdot[i] = s->dyn_d->qvel[a->arm_dof_adr[i]];
     }
-    s->dyn_d->qpos[s->finger_qpos_adr[0]] = s->d->qpos[s->finger_qpos_adr[0]];
-    s->dyn_d->qpos[s->finger_qpos_adr[1]] = s->d->qpos[s->finger_qpos_adr[1]];
-    s->dyn_d->qvel[s->finger_dof_adr[0]] = 0.0;
-    s->dyn_d->qvel[s->finger_dof_adr[1]] = 0.0;
+    double fw = s->d->qpos[a->finger_qpos_adr[0]] + s->d->qpos[a->finger_qpos_adr[1]];
+    out->finger_width_m = (fw > 0.0) ? fw : 0.0;
+    out->timestamp_s = s->d->time;
 
-    mj_kinematics(s->m, s->dyn_d);
-    mj_comPos(s->m, s->dyn_d);
-    if (mass_m) {
-        mj_crb(s->m, s->dyn_d);
-    }
-    if (h_bias) {
-        mj_comVel(s->m, s->dyn_d);
-        mj_rne(s->m, s->dyn_d, 0, s->dyn_d->qfrc_bias);
-    }
-
-    if (ee_pos && s->ee_site_id >= 0) {
-        memcpy(ee_pos, s->dyn_d->site_xpos + 3 * s->ee_site_id, 3 * sizeof(double));
-    }
-    if (ee_mat && s->ee_site_id >= 0) {
-        memcpy(ee_mat, s->dyn_d->site_xmat + 9 * s->ee_site_id, 9 * sizeof(double));
-    }
-    if ((jp || jr) && s->ee_site_id >= 0) {
-        mj_jacSite(s->m, s->dyn_d, s->jacp_buf, s->jacr_buf, s->ee_site_id);
+    if (a->ee_site_id >= 0) {
+        memcpy(out->ee_pos, s->dyn_d->site_xpos + 3 * a->ee_site_id, 3 * sizeof(double));
+        memcpy(out->ee_mat, s->dyn_d->site_xmat + 9 * a->ee_site_id, 9 * sizeof(double));
+        mj_jacSite(s->m, s->dyn_d, s->jacp_buf, s->jacr_buf, a->ee_site_id);
         int nv = s->m->nv;
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 7; ++c) {
-                int dof = s->arm_dof_adr[c];
+                int dof = a->arm_dof_adr[c];
+                out->jp[r * 7 + c] = s->jacp_buf[r * nv + dof];
+                out->jr[r * 7 + c] = s->jacr_buf[r * nv + dof];
+            }
+        }
+    }
+    if (include_dyn) {
+        int nv = s->m->nv;
+        for (int r = 0; r < 7; ++r) {
+            int dr = a->arm_dof_adr[r];
+            out->h_bias[r] = s->dyn_d->qfrc_bias[dr];
+            for (int c = 0; c < 7; ++c) {
+                int dc = a->arm_dof_adr[c];
+                out->mass_m[r * 7 + c] = s->full_m_buf[dr * nv + dc];
+            }
+        }
+    }
+    for (int i = 0; i < MAX_LINK_BODIES; ++i) {
+        int bid = a->link_body_ids[i];
+        if (bid >= 0) {
+            memcpy(out->link_pos + 3 * i, s->dyn_d->xpos + 3 * bid, 3 * sizeof(double));
+        } else {
+            out->link_pos[3 * i + 0] = 0.0;
+            out->link_pos[3 * i + 1] = 0.0;
+            out->link_pos[3 * i + 2] = 0.0;
+        }
+    }
+}
+
+static void sync_arm_into_dyn(MjShim* s, int arm_idx) {
+    const MjArmIds* a = &s->arms[arm_idx];
+    if (!a->present) return;
+    for (int i = 0; i < 7; ++i) {
+        s->dyn_d->qpos[a->arm_qpos_adr[i]] = s->d->qpos[a->arm_qpos_adr[i]];
+        s->dyn_d->qvel[a->arm_dof_adr[i]] = s->d->qvel[a->arm_dof_adr[i]];
+    }
+    s->dyn_d->qpos[a->finger_qpos_adr[0]] = s->d->qpos[a->finger_qpos_adr[0]];
+    s->dyn_d->qpos[a->finger_qpos_adr[1]] = s->d->qpos[a->finger_qpos_adr[1]];
+    s->dyn_d->qvel[a->finger_dof_adr[0]] = 0.0;
+    s->dyn_d->qvel[a->finger_dof_adr[1]] = 0.0;
+}
+
+/// Computes robot-only kinematics + M(q) + h(q,qdot) for BOTH arms in a single zero-collision pass.
+void mj_shim_get_dual_proprio(MjShim* s, MjProprio* left_out, MjProprio* right_out) {
+    if (!s) return;
+    sync_arm_into_dyn(s, 0);
+    sync_arm_into_dyn(s, 1);
+
+    mj_kinematics(s->m, s->dyn_d);
+    mj_comPos(s->m, s->dyn_d);
+    mj_crb(s->m, s->dyn_d);
+    mj_comVel(s->m, s->dyn_d);
+    mj_rne(s->m, s->dyn_d, 0, s->dyn_d->qfrc_bias);
+    mj_fullM(s->m, s->dyn_d, s->full_m_buf);
+
+    if (left_out && s->arms[0].present) {
+        extract_arm_from_dyn(s, 0, left_out, 1);
+    }
+    if (right_out && s->arms[1].present) {
+        extract_arm_from_dyn(s, 1, right_out, 1);
+    }
+}
+
+void mj_shim_compute_arm_kinematics(MjShim* s, int arm_idx, const double* q7,
+                                    double* ee_pos, double* ee_mat,
+                                    double* jp, double* jr,
+                                    double* link_pos) {
+    if (!s || !q7 || arm_idx < 0 || arm_idx >= MAX_ARMS || !s->arms[arm_idx].present) return;
+    const MjArmIds* a = &s->arms[arm_idx];
+    for (int i = 0; i < 7; ++i) {
+        s->dyn_d->qpos[a->arm_qpos_adr[i]] = q7[i];
+        s->dyn_d->qvel[a->arm_dof_adr[i]] = 0.0;
+    }
+    mj_kinematics(s->m, s->dyn_d);
+    mj_comPos(s->m, s->dyn_d);
+
+    if (ee_pos && a->ee_site_id >= 0) {
+        memcpy(ee_pos, s->dyn_d->site_xpos + 3 * a->ee_site_id, 3 * sizeof(double));
+    }
+    if (ee_mat && a->ee_site_id >= 0) {
+        memcpy(ee_mat, s->dyn_d->site_xmat + 9 * a->ee_site_id, 9 * sizeof(double));
+    }
+    if ((jp || jr) && a->ee_site_id >= 0) {
+        mj_jacSite(s->m, s->dyn_d, s->jacp_buf, s->jacr_buf, a->ee_site_id);
+        int nv = s->m->nv;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 7; ++c) {
+                int dof = a->arm_dof_adr[c];
                 if (jp) jp[r * 7 + c] = s->jacp_buf[r * nv + dof];
                 if (jr) jr[r * 7 + c] = s->jacr_buf[r * nv + dof];
             }
         }
     }
-    if (mass_m) {
-        mj_fullM(s->m, s->dyn_d, s->full_m_buf);
-        int nv = s->m->nv;
-        for (int r = 0; r < 7; ++r) {
-            int dr = s->arm_dof_adr[r];
-            for (int c = 0; c < 7; ++c) {
-                int dc = s->arm_dof_adr[c];
-                mass_m[r * 7 + c] = s->full_m_buf[dr * nv + dc];
-            }
-        }
-    }
-    if (h_bias) {
-        for (int i = 0; i < 7; ++i) {
-            h_bias[i] = s->dyn_d->qfrc_bias[s->arm_dof_adr[i]];
-        }
-    }
     if (link_pos) {
         for (int i = 0; i < MAX_LINK_BODIES; ++i) {
-            int bid = s->link_body_ids[i];
+            int bid = a->link_body_ids[i];
             if (bid >= 0) {
                 memcpy(link_pos + 3 * i, s->dyn_d->xpos + 3 * bid, 3 * sizeof(double));
             } else {
@@ -236,32 +345,6 @@ static void fill_kinematics_from_dyn(MjShim* s, const double* q7, const double* 
             }
         }
     }
-}
-
-void mj_shim_get_proprio(MjShim* s, MjProprio* out) {
-    if (!s || !out) return;
-    for (int i = 0; i < 7; ++i) {
-        out->q[i] = s->d->qpos[s->arm_qpos_adr[i]];
-        out->qdot[i] = s->d->qvel[s->arm_dof_adr[i]];
-    }
-    double fw = s->d->qpos[s->finger_qpos_adr[0]] + s->d->qpos[s->finger_qpos_adr[1]];
-    out->finger_width_m = (fw > 0.0) ? fw : 0.0;
-    out->timestamp_s = s->d->time;
-    fill_kinematics_from_dyn(
-        s, out->q, out->qdot,
-        out->ee_pos, out->ee_mat,
-        out->jp, out->jr,
-        out->mass_m, out->h_bias,
-        out->link_pos
-    );
-}
-
-void mj_shim_compute_arm_kinematics(MjShim* s, const double* q7,
-                                    double* ee_pos, double* ee_mat,
-                                    double* jp, double* jr,
-                                    double* link_pos) {
-    if (!s || !q7) return;
-    fill_kinematics_from_dyn(s, q7, NULL, ee_pos, ee_mat, jp, jr, NULL, NULL, link_pos);
 }
 
 int mj_shim_ngeom(const MjShim* s) {
@@ -315,7 +398,6 @@ int mj_shim_mesh_face_count(const MjShim* s, int mesh_id) {
     return s->m->mesh_facenum[mesh_id];
 }
 
-// Writes 3 vertices * 6 floats (px, py, pz, nx, ny, nz) per triangle into out_buf.
 int mj_shim_extract_mesh_triangles(const MjShim* s, int mesh_id, float* out_buf, int max_faces) {
     if (!s || !out_buf || mesh_id < 0 || mesh_id >= s->m->nmesh) return 0;
     const mjModel* m = s->m;
@@ -336,7 +418,6 @@ int mj_shim_extract_mesh_triangles(const MjShim* s, int mesh_id, float* out_buf,
         const float* p1 = &m->mesh_vert[3 * vi1];
         const float* p2 = &m->mesh_vert[3 * vi2];
 
-        // Compute fallback face normal
         float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
         float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
         float fnx = e1y * e2z - e1z * e2y;
@@ -392,17 +473,5 @@ int mj_shim_get_joint_qpos(const MjShim* s, const char* joint_name, double* out_
     if (jid < 0) return 0;
     int adr = s->m->jnt_qposadr[jid];
     *out_val = s->d->qpos[adr];
-    return 1;
-}
-
-int mj_shim_set_body_free_pos(MjShim* s, const char* joint_name, const double* xyz) {
-    if (!s || !joint_name || !xyz) return 0;
-    int jid = mj_name2id(s->m, mjOBJ_JOINT, joint_name);
-    if (jid < 0) return 0;
-    int adr = s->m->jnt_qposadr[jid];
-    s->d->qpos[adr + 0] = xyz[0];
-    s->d->qpos[adr + 1] = xyz[1];
-    s->d->qpos[adr + 2] = xyz[2];
-    mj_forward(s->m, s->d);
     return 1;
 }

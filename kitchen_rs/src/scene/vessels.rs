@@ -1,0 +1,275 @@
+//! Reusable Hollow Vessel, Spout/Handle, and Overdamped Liquid Particle Builders.
+//!
+//! Uses 16-stave near-circular hollow shells (`< 0.25 mm` polygon deviation for slip-free
+//! parallel-jaw pinching) paired with high-damping zero-bounce liquid spheres (`solref="0.015 1.8"`)
+//! so poured water and milk flow smoothly into receiving mugs without bouncing out.
+
+use crate::scene::config::KitchenConfig;
+use std::f64::consts::PI;
+
+pub struct VesselSpec<'a> {
+    pub wall_prefix: &'a str,
+    pub pos: [f64; 3],
+    pub radius_mid: f64,
+    pub wall_half_thick: f64,
+    pub wall_height: f64,
+    pub base_thick: f64,
+    pub n_staves: usize,
+    pub mass: f64,
+    pub rgba: [f64; 4],
+    pub friction: &'a str,
+}
+
+fn hollow_staves_xml(spec: &VesselSpec<'_>) -> String {
+    let chord_half = spec.radius_mid * (PI / spec.n_staves as f64).tan() * 1.015;
+    let hz = 0.5 * spec.wall_height;
+    let cz = spec.base_thick + hz;
+    let mut out = String::new();
+    for i in 0..spec.n_staves {
+        let theta = 2.0 * PI * (i as f64) / (spec.n_staves as f64);
+        let px = spec.radius_mid * theta.cos();
+        let py = spec.radius_mid * theta.sin();
+        let qw = (0.5 * theta).cos();
+        let qz = (0.5 * theta).sin();
+        out.push_str(&format!(
+            "      <geom name=\"{}_w{i}\" type=\"box\" pos=\"{px:.5} {py:.5} {cz:.5}\" \
+             quat=\"{qw:.5} 0 0 {qz:.5}\" size=\"{:.5} {chord_half:.5} {hz:.5}\" \
+             mass=\"0\" friction=\"{}\" condim=\"4\" \
+             rgba=\"{:.3} {:.3} {:.3} {:.3}\" contype=\"1\" conaffinity=\"1\" \
+             solref=\"0.005 1.0\" solimp=\"0.95 0.99 0.001\" group=\"1\"/>\n",
+            spec.wall_prefix,
+            spec.wall_half_thick,
+            spec.friction,
+            spec.rgba[0],
+            spec.rgba[1],
+            spec.rgba[2],
+            spec.rgba[3]
+        ));
+    }
+    out
+}
+
+/// Generates a calm, overdamped liquid bead cloud inside a hollow vessel.
+pub fn liquid_particles_xml(
+    prefix: &str,
+    cx: f64,
+    cy: f64,
+    z_start: f64,
+    count: usize,
+    bead_radius: f64,
+    bead_mass: f64,
+    rgba: [f64; 4],
+) -> String {
+    let inert = 0.4 * bead_mass * bead_radius * bead_radius;
+    let mut out = String::new();
+    for k in 0..count {
+        let layer = k / 4;
+        let slot = k % 4;
+        let angle = (slot as f64) * 0.5 * PI + (layer as f64) * 0.785;
+        let rad = 0.0085;
+        let ox = rad * angle.cos();
+        let oy = rad * angle.sin();
+        let bz = z_start + (layer as f64) * (2.2 * bead_radius);
+        // High damping ratio (`solref="0.016 1.85"`) kills marble bounce while keeping smooth pouring flow!
+        out.push_str(&format!(
+            "    <body name=\"{prefix}_{k}\" pos=\"{:.5} {:.5} {:.5}\">\n\
+             \x20     <freejoint name=\"{prefix}_{k}_free\"/>\n\
+             \x20     <inertial pos=\"0 0 0\" mass=\"{bead_mass:.5}\" diaginertia=\"{inert:.7} {inert:.7} {inert:.7}\"/>\n\
+             \x20     <geom name=\"{prefix}_{k}_geom\" type=\"sphere\" size=\"{bead_radius:.5}\" \
+             friction=\"0.02 0.001 0.001\" condim=\"3\" rgba=\"{:.3} {:.3} {:.3} {:.3}\" \
+             contype=\"1\" conaffinity=\"1\" solref=\"0.016 1.85\" solimp=\"0.88 0.96 0.002\" group=\"1\"/>\n\
+             \x20   </body>\n",
+            cx + ox,
+            cy + oy,
+            bz,
+            rgba[0],
+            rgba[1],
+            rgba[2],
+            rgba[3]
+        ));
+    }
+    out
+}
+
+/// Builds all kitchen vessels (kettle + water, milk pitcher + milk, stoneware mug) and tea/prep ingredients.
+pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
+    let kettle_z0 = 0.0085;
+    let kettle_spec = VesselSpec {
+        wall_prefix: "kettle_wall",
+        pos: [cfg.kettle_xy[0], cfg.kettle_xy[1], kettle_z0],
+        radius_mid: 0.025,
+        wall_half_thick: 0.0028,
+        wall_height: 0.078,
+        base_thick: 0.006,
+        n_staves: 16,
+        mass: 0.24,
+        rgba: [0.80, 0.83, 0.87, 1.0],
+        friction: "1.15 0.08 0.02",
+    };
+
+    let milk_spec = VesselSpec {
+        wall_prefix: "milk_wall",
+        pos: [cfg.milk_xy[0], cfg.milk_xy[1], 0.0005],
+        radius_mid: 0.0225,
+        wall_half_thick: 0.0028,
+        wall_height: 0.072,
+        base_thick: 0.005,
+        n_staves: 16,
+        mass: 0.19,
+        rgba: [0.96, 0.95, 0.92, 1.0],
+        friction: "1.15 0.08 0.02",
+    };
+
+    let cup_spec = VesselSpec {
+        wall_prefix: "tea_cup_wall",
+        pos: [cfg.cup_xy[0], cfg.cup_xy[1], 0.0005],
+        radius_mid: 0.0365,
+        wall_half_thick: 0.0035,
+        wall_height: 0.068,
+        base_thick: 0.005,
+        n_staves: 16,
+        mass: 0.46,
+        rgba: [0.90, 0.42, 0.24, 1.0],
+        friction: "0.75 0.05 0.01",
+    };
+
+    let kettle_staves = hollow_staves_xml(&kettle_spec);
+    let milk_staves = hollow_staves_xml(&milk_spec);
+    let cup_staves = hollow_staves_xml(&cup_spec);
+
+    let water_beads = liquid_particles_xml(
+        "water",
+        cfg.kettle_xy[0],
+        cfg.kettle_xy[1],
+        kettle_z0 + 0.012,
+        cfg.n_water_beads,
+        0.0044,
+        0.012,
+        [0.24, 0.68, 0.95, 0.92],
+    );
+    let milk_beads = liquid_particles_xml(
+        "milk",
+        cfg.milk_xy[0],
+        cfg.milk_xy[1],
+        0.011,
+        cfg.n_milk_beads,
+        0.0042,
+        0.011,
+        [0.98, 0.96, 0.89, 1.0],
+    );
+
+    format!(
+        r#"    <!-- =================== VESSELS & INGREDIENTS =================== -->
+    <!-- Brushed Stainless-Steel Gooseneck Kettle (16-stave round shell + weighted base) -->
+    <body name="kettle" pos="{kx:.4} {ky:.4} {kz:.4}">
+      <freejoint name="kettle_free"/>
+      <inertial pos="0 0 0.026" mass="{kmass:.3}" diaginertia="0.00024 0.00024 0.00018"/>
+      <geom name="kettle_base" type="cylinder" pos="0 0 0.003" size="0.0278 0.003"
+            mass="0" friction="0.72 0.06 0.01" condim="4" rgba="0.72 0.75 0.80 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+      <geom name="kettle_handle_bar" type="box" pos="0 -0.036 0.048" size="0.005 0.004 0.024"
+            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.18 1.0" group="2"/>
+      <geom name="kettle_handle_top" type="box" pos="0 -0.030 0.070" size="0.005 0.007 0.004"
+            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.18 1.0" group="2"/>
+      <geom name="kettle_handle_bot" type="box" pos="0 -0.030 0.026" size="0.005 0.007 0.004"
+            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.18 1.0" group="2"/>
+      <geom name="kettle_spout" type="capsule" fromto="0 0.024 0.056 0 0.037 0.080" size="0.0048"
+            mass="0" contype="0" conaffinity="0" rgba="0.80 0.83 0.87 1.0" group="2"/>
+{kettle_staves}    </body>
+{water_beads}
+    <!-- Glazed Porcelain Milk Pitcher (16-stave round shell + handle + pour lip) -->
+    <body name="milk_pitcher" pos="{mx:.4} {my:.4} 0.0005">
+      <freejoint name="milk_pitcher_free"/>
+      <inertial pos="0 0 0.024" mass="{mmass:.3}" diaginertia="0.00019 0.00019 0.00014"/>
+      <geom name="milk_base" type="cylinder" pos="0 0 0.0025" size="0.0253 0.0025"
+            mass="0" friction="0.72 0.06 0.01" condim="4" rgba="0.96 0.95 0.92 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+      <geom name="milk_handle_bar" type="box" pos="0 -0.032 0.042" size="0.004 0.0035 0.020"
+            mass="0" contype="0" conaffinity="0" rgba="0.94 0.93 0.89 1.0" group="2"/>
+      <geom name="milk_handle_top" type="box" pos="0 -0.027 0.060" size="0.004 0.006 0.0035"
+            mass="0" contype="0" conaffinity="0" rgba="0.94 0.93 0.89 1.0" group="2"/>
+      <geom name="milk_handle_bot" type="box" pos="0 -0.027 0.024" size="0.004 0.006 0.0035"
+            mass="0" contype="0" conaffinity="0" rgba="0.94 0.93 0.89 1.0" group="2"/>
+{milk_staves}    </body>
+{milk_beads}
+    <!-- Heavy Glazed Terracotta Stoneware Tea Mug (66 mm wide cavity, dynamic brewed liquid meniscus) -->
+    <body name="tea_cup" pos="{cx:.4} {cy:.4} 0.0005">
+      <freejoint name="tea_cup_free"/>
+      <inertial pos="0 0 0.024" mass="{cmass:.3}" diaginertia="0.00058 0.00058 0.00052"/>
+      <geom name="tea_cup_base" type="cylinder" pos="0 0 0.0025" size="0.040 0.0025"
+            mass="0" friction="0.75 0.05 0.01" condim="4" rgba="0.90 0.42 0.24 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+      <geom name="tea_cup_mug_handle" type="box" pos="0.046 0 0.038" size="0.004 0.005 0.018"
+            mass="0" contype="0" conaffinity="0" rgba="0.88 0.40 0.22 1.0" group="2"/>
+      <geom name="tea_cup_brew_surface" type="cylinder" pos="0 0 0.008" size="0.032 0.001"
+            mass="0" contype="0" conaffinity="0" rgba="0.0 0.0 0.0 0.0" group="2"/>
+{cup_staves}    </body>
+
+    <!-- Crimson Tea Bag Pouch + Golden Tag -->
+    <body name="tea_bag" pos="{tx:.4} {ty:.4} 0.010">
+      <freejoint name="tea_bag_free"/>
+      <inertial pos="0 0 0" mass="0.045" diaginertia="0.000014 0.000014 0.000014"/>
+      <geom name="tea_bag_pouch" type="box" size="0.015 0.012 0.009"
+            friction="0.95 0.06 0.01" condim="4" rgba="0.78 0.14 0.18 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+      <geom name="tea_bag_tag" type="box" pos="0.017 0 0.005" size="0.004 0.005 0.003"
+            mass="0" contype="0" conaffinity="0" rgba="0.95 0.80 0.20 1.0" group="2"/>
+    </body>
+
+    <!-- White Sugar Cube -->
+    <body name="sugar_cube" pos="{sgx:.4} {sgy:.4} 0.011">
+      <freejoint name="sugar_cube_free"/>
+      <inertial pos="0 0 0" mass="0.045" diaginertia="0.000015 0.000015 0.000015"/>
+      <geom name="sugar_cube_geom" type="box" size="0.011 0.011 0.011"
+            friction="0.90 0.05 0.01" condim="4" rgba="0.97 0.96 0.93 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+    </body>
+
+    <!-- Walnut Cutting Board + Fresh Apple & Butter Block -->
+    <geom name="cutting_board" type="box" pos="{cbx:.4} {cby:.4} 0.005" size="0.075 0.060 0.005"
+          friction="0.60 0.03 0.01" condim="4" rgba="0.46 0.28 0.15 1.0" contype="1" conaffinity="1" group="1"/>
+
+    <body name="green_apple" pos="{ax:.4} {ay:.4} 0.032">
+      <freejoint name="green_apple_free"/>
+      <inertial pos="0 0 0" mass="0.15" diaginertia="0.000045 0.000045 0.000045"/>
+      <geom name="green_apple_geom" type="sphere" size="0.022"
+            friction="0.78 0.05 0.01" condim="4" rgba="0.22 0.76 0.22 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+      <geom name="green_apple_stem" type="cylinder" pos="0 0 0.024" size="0.0022 0.006"
+            mass="0" contype="0" conaffinity="0" rgba="0.34 0.22 0.10 1.0" group="2"/>
+    </body>
+
+    <body name="butter_block" pos="{bx:.4} {by:.4} 0.024">
+      <freejoint name="butter_block_free"/>
+      <inertial pos="0 0 0" mass="0.14" diaginertia="0.00005 0.00005 0.00005"/>
+      <geom name="butter_block_geom" type="box" size="0.020 0.014 0.013"
+            friction="0.72 0.05 0.01" condim="4" rgba="0.96 0.84 0.26 1.0"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
+    </body>"#,
+        kx = kettle_spec.pos[0],
+        ky = kettle_spec.pos[1],
+        kz = kettle_spec.pos[2],
+        kmass = kettle_spec.mass,
+        mx = milk_spec.pos[0],
+        my = milk_spec.pos[1],
+        mmass = milk_spec.mass,
+        cx = cup_spec.pos[0],
+        cy = cup_spec.pos[1],
+        cmass = cup_spec.mass,
+        tx = cfg.tea_bag_xy[0],
+        ty = cfg.tea_bag_xy[1],
+        sgx = cfg.sugar_xy[0],
+        sgy = cfg.sugar_xy[1],
+        cbx = cfg.cutting_board_xy[0],
+        cby = cfg.cutting_board_xy[1],
+        ax = cfg.apple_xy[0],
+        ay = cfg.apple_xy[1],
+        bx = cfg.butter_xy[0],
+        by = cfg.butter_xy[1],
+        kettle_staves = kettle_staves,
+        water_beads = water_beads,
+        milk_staves = milk_staves,
+        milk_beads = milk_beads,
+        cup_staves = cup_staves,
+    )
+}

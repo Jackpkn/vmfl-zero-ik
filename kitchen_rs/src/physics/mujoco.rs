@@ -1,28 +1,16 @@
-//! Safe Rust FFI wrapper over MuJoCo 3.17.0 via `csrc/mujoco_shim.c`.
-//!
-//! Strictly enforces the real-robot sensor boundary for control & perception:
-//! `get_proprio()` and `compute_arm_kinematics()` query a robot-only shadow `mjData`
-//! (`dyn_d`) so joint mass matrices, bias forces, and link spheres never leak external object poses.
+//! Safe Rust FFI Wrapper over MuJoCo 3.17.0 (`csrc/mujoco_shim.c`), Dual-Arm Ready.
 
+use crate::physics::types::{
+    ArmId, CameraPose, DualArmProprio, GeomSnapshot, GeomType, MAX_LINK_BODIES, PANDA_LINK_RADII,
+    PANDA_TORQUE_LIMIT, ProprioState, RawMeshData,
+};
 use anyhow::{Result, bail};
 use glam::{Mat3, Vec3};
 use nalgebra::{Matrix3, SMatrix, SVector, Vector3};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::Path;
 
-pub const MAX_LINK_BODIES: usize = 11;
 const GEOM_NAME_LEN: usize = 48;
-
-/// Conservative URDF link collision radii [m] for robot self-filtering in RGB-D point clouds.
-pub const PANDA_LINK_RADII: [f64; MAX_LINK_BODIES] = [
-    0.095, 0.085, 0.085, 0.085, 0.085, 0.075, 0.075, 0.068, 0.075, 0.036, 0.036,
-];
-
-pub const PANDA_Q_MIN: [f64; 7] = [-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973];
-pub const PANDA_Q_MAX: [f64; 7] = [2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973];
-pub const PANDA_TORQUE_LIMIT: [f64; 7] = [87.0, 87.0, 87.0, 87.0, 12.0, 12.0, 12.0];
-pub const PANDA_OBSERVATION_Q: [f64; 7] = [-0.55, -0.45, 0.0, -2.35, 0.0, 1.90, 0.905];
-pub const PANDA_HOME_Q: [f64; 7] = [0.0, -0.40, 0.0, -2.25, 0.0, 1.85, 0.785];
 
 #[repr(C)]
 struct MjShimRaw {
@@ -63,11 +51,28 @@ unsafe extern "C" {
     fn mj_shim_load_xml(xml_path: *const c_char, err_buf: *mut c_char, err_len: c_int) -> *mut MjShimRaw;
     fn mj_shim_free(s: *mut MjShimRaw);
     fn mj_shim_timestep(s: *const MjShimRaw) -> f64;
-    fn mj_shim_reset(s: *mut MjShimRaw, q7: *const f64, settle_steps: c_int);
-    fn mj_shim_step(s: *mut MjShimRaw, tau7: *const f64, grip_half_m: f64);
-    fn mj_shim_get_proprio(s: *mut MjShimRaw, out: *mut MjProprioRaw);
+    fn mj_shim_num_arms(s: *const MjShimRaw) -> c_int;
+    fn mj_shim_reset_dual(
+        s: *mut MjShimRaw,
+        q_left: *const f64,
+        q_right: *const f64,
+        settle_steps: c_int,
+    );
+    fn mj_shim_step_dual(
+        s: *mut MjShimRaw,
+        tau_left: *const f64,
+        grip_left: f64,
+        tau_right: *const f64,
+        grip_right: f64,
+    );
+    fn mj_shim_get_dual_proprio(
+        s: *mut MjShimRaw,
+        left_out: *mut MjProprioRaw,
+        right_out: *mut MjProprioRaw,
+    );
     fn mj_shim_compute_arm_kinematics(
         s: *mut MjShimRaw,
+        arm_idx: c_int,
         q7: *const f64,
         ee_pos: *mut f64,
         ee_mat: *mut f64,
@@ -103,92 +108,49 @@ unsafe extern "C" {
         joint_name: *const c_char,
         out_val: *mut f64,
     ) -> c_int;
-    #[allow(dead_code)]
-    fn mj_shim_set_body_free_pos(
-        s: *mut MjShimRaw,
-        joint_name: *const c_char,
-        xyz: *const f64,
-    ) -> c_int;
 }
 
-/// Robot-only proprioceptive snapshot (zero external scene ground-truth).
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct ProprioState {
-    pub q: SVector<f64, 7>,
-    pub qdot: SVector<f64, 7>,
-    pub finger_width_m: f64,
-    pub timestamp_s: f64,
-    pub ee_pos: Vector3<f64>,
-    pub ee_rot: Matrix3<f64>,
-    pub jp: SMatrix<f64, 3, 7>,
-    pub jr: SMatrix<f64, 3, 7>,
-    pub mass_m: SMatrix<f64, 7, 7>,
-    pub h_bias: SVector<f64, 7>,
-    pub link_spheres: Vec<(Vector3<f64>, f64)>,
-}
-
-/// MuJoCo geom primitive types (matching `mjtGeom` enum in `mjmodel.h`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GeomType {
-    Plane = 0,
-    Sphere = 2,
-    Capsule = 3,
-    Cylinder = 5,
-    Box = 6,
-    Mesh = 7,
-    Other = 99,
-}
-
-impl From<i32> for GeomType {
-    fn from(v: i32) -> Self {
-        match v {
-            0 => GeomType::Plane,
-            2 => GeomType::Sphere,
-            3 => GeomType::Capsule,
-            5 => GeomType::Cylinder,
-            6 => GeomType::Box,
-            7 => GeomType::Mesh,
-            _ => GeomType::Other,
-        }
+fn convert_proprio(raw_p: &MjProprioRaw) -> ProprioState {
+    let mut link_spheres = Vec::with_capacity(MAX_LINK_BODIES);
+    for i in 0..MAX_LINK_BODIES {
+        let p = Vector3::new(
+            raw_p.link_pos[3 * i],
+            raw_p.link_pos[3 * i + 1],
+            raw_p.link_pos[3 * i + 2],
+        );
+        link_spheres.push((p, PANDA_LINK_RADII[i]));
+    }
+    ProprioState {
+        q: SVector::<f64, 7>::from_column_slice(&raw_p.q),
+        qdot: SVector::<f64, 7>::from_column_slice(&raw_p.qdot),
+        finger_width_m: raw_p.finger_width_m,
+        timestamp_s: raw_p.timestamp_s,
+        ee_pos: Vector3::new(raw_p.ee_pos[0], raw_p.ee_pos[1], raw_p.ee_pos[2]),
+        ee_rot: Matrix3::from_row_slice(&raw_p.ee_mat),
+        jp: SMatrix::<f64, 3, 7>::from_row_slice(&raw_p.jp),
+        jr: SMatrix::<f64, 3, 7>::from_row_slice(&raw_p.jr),
+        mass_m: SMatrix::<f64, 7, 7>::from_row_slice(&raw_p.mass_m),
+        h_bias: SVector::<f64, 7>::from_column_slice(&raw_p.h_bias),
+        link_spheres,
     }
 }
 
-/// Render-ready snapshot of a single MuJoCo geom in world coordinates.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct GeomSnapshot {
-    pub pos: Vec3,
-    pub rot: Mat3,
-    pub size: Vec3,
-    pub rgba: [f32; 4],
-    pub geom_type: GeomType,
-    pub dataid: i32,
-    pub group: i32,
-    pub body_id: i32,
-    pub name: String,
+fn clamp_torques(tau: &SVector<f64, 7>) -> [f64; 7] {
+    let mut out = [0.0f64; 7];
+    for i in 0..7 {
+        out[i] = tau[i].clamp(-PANDA_TORQUE_LIMIT[i], PANDA_TORQUE_LIMIT[i]);
+    }
+    out
 }
 
-#[derive(Clone, Debug)]
-pub struct CameraPose {
-    pub pos: Vec3,
-    pub rot: Mat3, // MuJoCo OpenGL camera-to-world rotation matrix (+X right, +Y up, -Z forward)
-    pub fovy_deg: f32,
-}
-
-/// Compiled MuJoCo triangle mesh (`[px, py, pz, nx, ny, nz]` per vertex, 3 vertices/face).
-#[derive(Clone, Debug)]
-pub struct RawMeshData {
-    pub vertices_p3_n3: Vec<f32>,
-}
-
-/// Owned handle to a live MuJoCo 3.17.0 physics instance.
+/// Owned handle to a live MuJoCo 3.17.0 dual-arm physics instance.
 pub struct MujocoSim {
     raw: *mut MjShimRaw,
     dt: f64,
+    #[allow(dead_code)]
+    num_arms: usize,
 }
 
-// SAFETY: `MujocoSim` owns its `mjModel`/`mjData` exclusively; caller synchronizes via `&mut self` / `Mutex`.
 unsafe impl Send for MujocoSim {}
 
 impl Drop for MujocoSim {
@@ -217,70 +179,65 @@ impl MujocoSim {
             bail!("MuJoCo XML load failed for {}: {}", path_str, msg);
         }
         let dt = unsafe { mj_shim_timestep(raw) };
-        Ok(Self { raw, dt })
+        let num_arms = unsafe { mj_shim_num_arms(raw) }.max(0) as usize;
+        Ok(Self { raw, dt, num_arms })
     }
 
     pub fn dt(&self) -> f64 {
         self.dt
     }
 
-    pub fn reset(&mut self, q_init: &[f64; 7], settle_steps: usize) {
-        unsafe {
-            mj_shim_reset(self.raw, q_init.as_ptr(), settle_steps as c_int);
-        }
+    #[allow(dead_code)]
+    pub fn num_arms(&self) -> usize {
+        self.num_arms
     }
 
-    pub fn step(&mut self, tau: &SVector<f64, 7>, grip_half_m: f64) {
-        let mut t_clamped = [0.0f64; 7];
-        for i in 0..7 {
-            t_clamped[i] = tau[i].clamp(-PANDA_TORQUE_LIMIT[i], PANDA_TORQUE_LIMIT[i]);
-        }
+    pub fn reset_dual(&mut self, q_left: &[f64; 7], q_right: &[f64; 7], settle_steps: usize) {
         unsafe {
-            mj_shim_step(self.raw, t_clamped.as_ptr(), grip_half_m);
-        }
-    }
-
-    pub fn get_proprio(&mut self) -> ProprioState {
-        let mut raw_p = unsafe { std::mem::zeroed::<MjProprioRaw>() };
-        unsafe { mj_shim_get_proprio(self.raw, &mut raw_p) };
-
-        let q = SVector::<f64, 7>::from_column_slice(&raw_p.q);
-        let qdot = SVector::<f64, 7>::from_column_slice(&raw_p.qdot);
-        let ee_pos = Vector3::new(raw_p.ee_pos[0], raw_p.ee_pos[1], raw_p.ee_pos[2]);
-        let ee_rot = Matrix3::from_row_slice(&raw_p.ee_mat);
-        let jp = SMatrix::<f64, 3, 7>::from_row_slice(&raw_p.jp);
-        let jr = SMatrix::<f64, 3, 7>::from_row_slice(&raw_p.jr);
-        let mass_m = SMatrix::<f64, 7, 7>::from_row_slice(&raw_p.mass_m);
-        let h_bias = SVector::<f64, 7>::from_column_slice(&raw_p.h_bias);
-
-        let mut link_spheres = Vec::with_capacity(MAX_LINK_BODIES);
-        for i in 0..MAX_LINK_BODIES {
-            let p = Vector3::new(
-                raw_p.link_pos[3 * i],
-                raw_p.link_pos[3 * i + 1],
-                raw_p.link_pos[3 * i + 2],
+            mj_shim_reset_dual(
+                self.raw,
+                q_left.as_ptr(),
+                q_right.as_ptr(),
+                settle_steps as c_int,
             );
-            link_spheres.push((p, PANDA_LINK_RADII[i]));
-        }
-
-        ProprioState {
-            q,
-            qdot,
-            finger_width_m: raw_p.finger_width_m,
-            timestamp_s: raw_p.timestamp_s,
-            ee_pos,
-            ee_rot,
-            jp,
-            jr,
-            mass_m,
-            h_bias,
-            link_spheres,
         }
     }
 
-    /// Robot-only URDF forward kinematics + Jacobians at an arbitrary joint config `q`.
+    pub fn step_dual(
+        &mut self,
+        tau_left: &SVector<f64, 7>,
+        grip_left: f64,
+        tau_right: &SVector<f64, 7>,
+        grip_right: f64,
+    ) {
+        let tl = clamp_torques(tau_left);
+        let tr = clamp_torques(tau_right);
+        unsafe {
+            mj_shim_step_dual(self.raw, tl.as_ptr(), grip_left, tr.as_ptr(), grip_right);
+        }
+    }
+
+    pub fn get_dual_proprio(&mut self) -> DualArmProprio {
+        let mut raw_l = unsafe { std::mem::zeroed::<MjProprioRaw>() };
+        let mut raw_r = unsafe { std::mem::zeroed::<MjProprioRaw>() };
+        unsafe { mj_shim_get_dual_proprio(self.raw, &mut raw_l, &mut raw_r) };
+        DualArmProprio {
+            left: convert_proprio(&raw_l),
+            right: convert_proprio(&raw_r),
+        }
+    }
+
+    pub fn get_arm_proprio(&mut self, arm: ArmId) -> ProprioState {
+        let dual = self.get_dual_proprio();
+        match arm {
+            ArmId::Left => dual.left,
+            ArmId::Right => dual.right,
+        }
+    }
+
     pub fn compute_arm_kinematics(
         &mut self,
+        arm: ArmId,
         q: &SVector<f64, 7>,
     ) -> (Vector3<f64>, Matrix3<f64>, SMatrix<f64, 3, 7>, SMatrix<f64, 3, 7>, Vec<(Vector3<f64>, f64)>) {
         let q_arr: [f64; 7] = [q[0], q[1], q[2], q[3], q[4], q[5], q[6]];
@@ -292,6 +249,7 @@ impl MujocoSim {
         unsafe {
             mj_shim_compute_arm_kinematics(
                 self.raw,
+                arm.index() as c_int,
                 q_arr.as_ptr(),
                 ee_pos.as_mut_ptr(),
                 ee_mat.as_mut_ptr(),
@@ -325,7 +283,6 @@ impl MujocoSim {
             let name = unsafe { CStr::from_ptr(r.name.as_ptr()) }
                 .to_string_lossy()
                 .to_string();
-            // Convert row-major MuJoCo 3x3 to glam::Mat3 (column-major!)
             let rot = Mat3::from_cols(
                 Vec3::new(r.mat[0], r.mat[3], r.mat[6]),
                 Vec3::new(r.mat[1], r.mat[4], r.mat[7]),
@@ -348,7 +305,7 @@ impl MujocoSim {
 
     pub fn extract_all_meshes(&self) -> Vec<RawMeshData> {
         let nmesh = unsafe { mj_shim_nmesh(self.raw) } as usize;
-        let mut out = Vec::with_capacity(nmesh);
+        let mut meshes = Vec::with_capacity(nmesh);
         for mid in 0..nmesh {
             let nfaces = unsafe { mj_shim_mesh_face_count(self.raw, mid as c_int) } as usize;
             let mut buf = vec![0.0f32; nfaces * 3 * 6];
@@ -362,9 +319,9 @@ impl MujocoSim {
                     );
                 }
             }
-            out.push(RawMeshData { vertices_p3_n3: buf });
+            meshes.push(RawMeshData { vertices_p3_n3: buf });
         }
-        out
+        meshes
     }
 
     pub fn get_camera(&self, name: &str) -> Option<CameraPose> {
@@ -396,7 +353,7 @@ impl MujocoSim {
         })
     }
 
-    /// Physical simulator truth query (strictly for thermodynamics, tea scoring, & tests — NEVER perception/control!).
+    /// Physical simulator truth query (strictly for thermodynamics, eval scoring & tests — NEVER perception/control!).
     pub fn get_body_pose(&self, name: &str) -> Option<(Vector3<f64>, Matrix3<f64>)> {
         let c_name = CString::new(name).ok()?;
         let mut pos = [0.0f64; 3];
@@ -418,13 +375,5 @@ impl MujocoSim {
         let mut val = 0.0f64;
         let ok = unsafe { mj_shim_get_joint_qpos(self.raw, c_name.as_ptr(), &mut val) };
         if ok == 0 { None } else { Some(val) }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_body_free_pos(&mut self, joint_name: &str, xyz: [f64; 3]) -> bool {
-        let Ok(c_name) = CString::new(joint_name) else {
-            return false;
-        };
-        unsafe { mj_shim_set_body_free_pos(self.raw, c_name.as_ptr(), xyz.as_ptr()) != 0 }
     }
 }
