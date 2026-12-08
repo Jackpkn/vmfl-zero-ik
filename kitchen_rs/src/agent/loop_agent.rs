@@ -82,6 +82,7 @@ impl ClosedLoopKitchenAgent {
             let all_spheres = dual.all_link_spheres();
             let rgbd_over = self.capture_camera_rgbd("overhead_cam")?;
             let rgbd_front = self.capture_camera_rgbd("front_cam")?;
+            let rgbd_room = self.capture_camera_rgbd("room_cam").ok();
             let hold_l = self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m);
             let hold_r = self.ctrl.is_holding_object(ArmId::Right, dual.right.finger_width_m);
 
@@ -102,9 +103,31 @@ impl ClosedLoopKitchenAgent {
             let dets = extract_som_detections(&rgbd_over, &all_spheres, table_z);
             let over_png = encode_annotated_png(&rgbd_over.rgb, rgbd_over.width, rgbd_over.height, Some(&dets))?;
             let front_png = encode_annotated_png(&rgbd_front.rgb, rgbd_front.width, rgbd_front.height, None)?;
+            let room_png = match &rgbd_room {
+                Some(r) => Some(encode_annotated_png(&r.rgb, r.width, r.height, None)?),
+                None => None,
+            };
             let wrist_png = encode_annotated_png(&rgbd_wrist.rgb, rgbd_wrist.width, rgbd_wrist.height, None)?;
 
-            let thermal_str = self.ctrl.snapshot.read().unwrap().thermal.summary_line();
+            let towel_mm = self.ctrl.deformables.body_by_name("kitchen_towel").map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                (hi[0] - lo[0]) * 1000.0
+            }).unwrap_or(0.0);
+            let shirt_mm = self.ctrl.deformables.body_by_name("bed_shirt").map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                (hi[1] - lo[1]) * 1000.0
+            }).unwrap_or(0.0);
+            let dough_mm = self.ctrl.deformables.body_by_name("pastry_dough").map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                (hi[2] - lo[2]) * 1000.0
+            }).unwrap_or(0.0);
+            let thermal_str = format!(
+                "{} | Deformables: kitchen_towel={:.0}mm bed_shirt={:.0}mm pastry_dough_h={:.0}mm",
+                self.ctrl.snapshot.read().unwrap().thermal.summary_line(),
+                towel_mm,
+                shirt_mm,
+                dough_mm
+            );
             let vb = self.ctrl.valet.cmd_base;
             let proprio_str = format!(
                 "CHEF_L: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | CHEF_R: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | VALET_MOBILE: pos=[{:.2},{:.2}] yaw={:.0}deg lift={:.2}m idle={} ({})",
@@ -115,13 +138,14 @@ impl ClosedLoopKitchenAgent {
 
             self.ctrl.set_status(format!("[T{turn}] Querying {}...", provider.display_name()));
             println!(
-                "[T{turn}] THINKING  | {} ({} SoM objects, wrist={wrist_cam_name})...",
+                "[T{turn}] THINKING  | {} ({} SoM objects, 4 views: overhead+front+room+{wrist_cam_name})...",
                 provider.display_name(),
                 dets.len()
             );
             let dec = provider.decide_next_action(
                 &over_png,
                 &front_png,
+                room_png.as_deref(),
                 Some((&wrist_png, wrist_cam_name)),
                 task,
                 &thermal_str,
@@ -142,12 +166,31 @@ impl ClosedLoopKitchenAgent {
             println!("     REASONING | {}", dec.reasoning);
 
             if dec.primitive == "DONE" || dec.primitive == "FAIL" {
+                if dec.primitive == "DONE" && !self.ctrl.valet.is_idle() {
+                    println!("     [SYNC] Waiting for Mobile Valet to complete in-flight room task...");
+                    self.ctrl.valet_wait_until_idle(14000.0);
+                }
+                let bed_mm_end = self.ctrl.deformables.body_by_name("bed_shirt").map(|b| {
+                    let (lo, hi, _) = b.aabb_and_center();
+                    (hi[1] - lo[1]) * 1000.0
+                }).unwrap_or(0.0);
+                let towel_mm_end = self.ctrl.deformables.body_by_name("kitchen_towel").map(|b| {
+                    let (lo, hi, _) = b.aabb_and_center();
+                    (hi[0] - lo[0]) * 1000.0
+                }).unwrap_or(0.0);
+                let dough_mm_end = self.ctrl.deformables.body_by_name("pastry_dough").map(|b| {
+                    let (lo, hi, _) = b.aabb_and_center();
+                    (hi[2] - lo[2]) * 1000.0
+                }).unwrap_or(0.0);
                 println!(
-                    "--- Finished: {} | turns={} | wall={:.1}s | {} ---",
+                    "--- Finished: {} | turns={} | wall={:.1}s | kitchen_towel={:.0}mm bed_shirt={:.0}mm dough_h={:.0}mm | {} ---",
                     dec.primitive,
                     turn + 1,
                     t0.elapsed().as_secs_f64(),
-                    thermal_str
+                    towel_mm_end,
+                    bed_mm_end,
+                    dough_mm_end,
+                    self.ctrl.snapshot.read().unwrap().thermal.summary_line()
                 );
                 self.ctrl.set_status(format!("{}: {}", dec.primitive, dec.reasoning));
                 outcome = dec.primitive;

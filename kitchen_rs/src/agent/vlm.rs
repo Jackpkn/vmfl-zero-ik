@@ -67,8 +67,7 @@ COOPERATIVE BIMANUAL SKILLS ("mode": "bimanual"):
    Optional: "params": {"cloth_name": "kitchen_towel"}
 13. "knead_or_press":
    Press/knead a soft or plastic deformable (pastry dough or yellow dish sponge) compliantly with closed fingers.
-   Required: ("target_id" OR "box_yxyx" OR "params": {"target_name": "pastry_dough"|"dish_sponge"}),
-   Optional: "params": {"presses": 2}
+   Required: "params": {"target_name": "pastry_dough"|"dish_sponge", "presses": 2} (always prefer "target_name" over target_id for dough/sponge!).
 
 MOBILE VALET HOME ASSISTANT SKILLS (Full Studio Apartment + Concurrent Multitasking!):
 14. "valet_navigate":
@@ -100,15 +99,23 @@ Respond with STRICT JSON ONLY (no markdown fences):
   "right_action": null
 }"#;
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VlmDecision {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reasoning: String,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
     pub arm: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub primitive: String,
     #[serde(default)]
     pub target_id: Option<usize>,
@@ -118,7 +125,7 @@ pub struct VlmDecision {
     pub affordance_type: Option<String>,
     #[serde(default)]
     pub direction: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub params: HashMap<String, Value>,
     #[serde(default)]
     pub left_action: Option<Box<VlmDecision>>,
@@ -162,14 +169,22 @@ impl VlmProvider {
         let m = mode.trim().to_lowercase();
         let try_gemini = || -> Option<Self> {
             let key = env_opt(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])?;
+            let use_vertex = env_opt(&["GOOGLE_GENAI_USE_VERTEXAI"])
+                .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            if use_vertex || key.starts_with("AQ.") {
+                return None; // Vertex Express keys route through try_vertex
+            }
             let model = model_override
                 .clone()
                 .or_else(|| env_opt(&["GEMINI_MODEL"]))
-                .unwrap_or_else(|| "gemini-3.8-flash".into());
+                .unwrap_or_else(|| "gemini-2.5-flash".into());
             Some(VlmProvider::Gemini { api_key: key, model })
         };
         let try_vertex = || -> Option<Self> {
-            let api_key = env_opt(&["VERTEX_API_KEY", "GOOGLE_CLOUD_API_KEY"]);
+            let api_key = env_opt(&["VERTEX_API_KEY", "GOOGLE_CLOUD_API_KEY"]).or_else(|| {
+                env_opt(&["GEMINI_API_KEY"]).filter(|k| k.starts_with("AQ."))
+            });
             let proj = env_opt(&["GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT", "GCLOUD_PROJECT"])
                 .or_else(detect_gcloud_project);
             if api_key.is_none() && proj.is_none() {
@@ -178,7 +193,7 @@ impl VlmProvider {
             let model = model_override
                 .clone()
                 .or_else(|| env_opt(&["VERTEX_MODEL", "GEMINI_MODEL"]))
-                .unwrap_or_else(|| "gemini-4-argon".into());
+                .unwrap_or_else(|| "gemini-3-flash-preview".into());
             let loc = env_opt(&["GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"]).unwrap_or_else(|| "global".into());
             Some(VlmProvider::Vertex {
                 project: proj.unwrap_or_default(),
@@ -220,7 +235,9 @@ impl VlmProvider {
         };
 
         match m.as_str() {
-            "gemini" => try_gemini().ok_or_else(|| anyhow::anyhow!("Set GEMINI_API_KEY in .env or environment for --backend gemini.")),
+            "gemini" => try_gemini()
+                .or_else(try_vertex)
+                .ok_or_else(|| anyhow::anyhow!("Set GEMINI_API_KEY (AI Studio) or configure Vertex gcloud ADC for --backend gemini.")),
             "vertex" => try_vertex().ok_or_else(|| anyhow::anyhow!("Configure gcloud ADC + GOOGLE_CLOUD_PROJECT or VERTEX_API_KEY for --backend vertex.")),
             "openai" => try_openai().ok_or_else(|| anyhow::anyhow!("Set OPENAI_API_KEY for --backend openai.")),
             "claude-cli" | "claude" => try_claude_cli().ok_or_else(|| anyhow::anyhow!("Claude Code CLI (`claude`) not found in PATH or /opt/homebrew/bin/claude.")),
@@ -257,6 +274,7 @@ impl VlmProvider {
         &self,
         overhead_png: &[u8],
         front_png: &[u8],
+        room_png: Option<&[u8]>,
         wrist_png: Option<(&[u8], &str)>,
         task: &str,
         thermal_summary: &str,
@@ -266,45 +284,71 @@ impl VlmProvider {
     ) -> Result<VlmDecision> {
         let user_text = format!(
             "TASK: {task}\n\
-             IMAGE AXES: In Image 1 (overhead), +X is down-screen (toward backsplash), +Y is right-screen (toward cabinets/sink/fridge), -Y is left-screen (toward induction stove/microwave).\n\
-             KITCHEN STATE: {thermal_summary}\n\
+             IMAGE AXES: In Image 1 (kitchen overhead), +X is down-screen (toward backsplash), +Y is right-screen (toward sink/fridge), -Y is left-screen (toward stove/microwave). In Full Studio Room View, left side is Bedroom (bed + blue bed_shirt + nightstand), center is Mobile Valet, back is Kitchen (Chef).\n\
+             STUDIO & KITCHEN STATE: {thermal_summary}\n\
              ROBOT PROPRIOCEPTION: {proprio_summary}\n\
-             SET-OF-MARK DETECTIONS (Image 1): {}\n\
+             SET-OF-MARK DETECTIONS (Image 1 Kitchen Overhead): {}\n\
              RECENT HISTORY:\n{}\n\
-             Output STRICT JSON for the next action (single, parallel, or cooperative bimanual):",
+             Output STRICT JSON for the next action (single, parallel, bimanual, or mobile valet):",
             serde_json::to_string(som_dets)?,
             if history.is_empty() {
                 "  (none yet)".to_string()
             } else {
-                history.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join("\n")
+                history.iter().rev().take(8).rev().cloned().collect::<Vec<_>>().join("\n")
             }
         );
 
         let b64_over = base64::engine::general_purpose::STANDARD.encode(overhead_png);
         let b64_front = base64::engine::general_purpose::STANDARD.encode(front_png);
+        let b64_room = room_png.map(|b| base64::engine::general_purpose::STANDARD.encode(b));
         let b64_wrist = wrist_png.map(|(bytes, label)| {
             (base64::engine::general_purpose::STANDARD.encode(bytes), label)
         });
 
         let raw = match self {
             VlmProvider::Gemini { api_key, model } => {
-                call_gemini_studio(api_key, model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_gemini_studio(api_key, model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::Vertex { project, location, api_key, model } => {
-                call_vertex_gemini(project, location, api_key.as_deref(), model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_vertex_gemini(project, location, api_key.as_deref(), model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::OpenAi { api_key, base_url, model } => {
-                call_openai(api_key, base_url, model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_openai(api_key, base_url, model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::Anthropic { api_key, model } => {
-                call_anthropic(api_key, model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_anthropic(api_key, model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::ClaudeCli { bin_path, model, oauth_token } => {
-                call_claude_cli(bin_path, model, oauth_token.as_deref(), &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_claude_cli(bin_path, model, oauth_token.as_deref(), &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
         };
         parse_decision_json(&raw)
     }
+}
+
+fn http_agent() -> ureq::Agent {
+    let mut custom_certs = Vec::new();
+    for env_key in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"] {
+        if let Ok(path) = std::env::var(env_key) {
+            if let Ok(pem_bytes) = std::fs::read(path.trim()) {
+                for item in ureq::tls::parse_pem(&pem_bytes).flatten() {
+                    if let ureq::tls::PemItem::Certificate(cert) = item {
+                        custom_certs.push(cert.to_owned());
+                    }
+                }
+                if !custom_certs.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    let roots = if custom_certs.is_empty() {
+        ureq::tls::RootCerts::PlatformVerifier
+    } else {
+        ureq::tls::RootCerts::new_with_certs(&custom_certs)
+    };
+    let tls = ureq::tls::TlsConfig::builder().root_certs(roots).build();
+    ureq::Agent::config_builder().tls_config(tls).build().into()
 }
 
 fn locate_claude_cli() -> Option<String> {
@@ -369,15 +413,17 @@ fn extract_gemini_text(body: &Value) -> Result<String> {
     bail!("No text part in Gemini response")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_gemini_studio(
     api_key: &str,
     primary_model: &str,
     b64_over: &str,
     b64_front: &str,
+    b64_room: Option<&str>,
     wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Result<String> {
-    let fallbacks = ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"];
+    let fallbacks = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-3.1-pro-preview"];
     let mut cands = vec![primary_model.to_string()];
     for f in fallbacks {
         if f != primary_model {
@@ -385,13 +431,17 @@ fn call_gemini_studio(
         }
     }
     let mut parts = vec![
-        json!({"text": "Image 1 (Calibrated Overhead Camera with [0..1000] grid & Set-of-Mark badges):"}),
+        json!({"text": "Image 1 (Calibrated Kitchen Overhead Camera with [0..1000] grid & Set-of-Mark badges):"}),
         json!({"inline_data": {"mime_type": "image/png", "data": b64_over}}),
-        json!({"text": "Image 2 (3/4 Perspective Kitchen View showing heights, stove glow, steam & glass fridge):"}),
+        json!({"text": "Image 2 (3/4 Kitchen Perspective View showing heights, stove glow, steam & glass fridge):"}),
         json!({"inline_data": {"mime_type": "image/png", "data": b64_front}}),
     ];
+    if let Some(b64_r) = b64_room {
+        parts.push(json!({"text": "Image 3 (Full Studio Apartment Overview: Kitchen + Chef, Bedroom + Bed + Blue Shirt + Nightstand, Mobile Valet):"}));
+        parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64_r}}));
+    }
     if let Some((b64_w, lbl)) = wrist {
-        parts.push(json!({"text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        parts.push(json!({"text": format!("Active Wrist Camera ({lbl}):")}));
         parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64_w}}));
     }
     parts.push(json!({"text": user_text}));
@@ -406,11 +456,12 @@ fn call_gemini_studio(
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": 4096,
-                "responseMimeType": "application/json"
+                "maxOutputTokens": 8192,
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingBudget": 1024}
             }
         });
-        match ureq::post(&url).send_json(&payload) {
+        match http_agent().post(&url).send_json(&payload) {
             Ok(mut resp) => {
                 let body: Value = resp.body_mut().read_json()?;
                 return extract_gemini_text(&body);
@@ -436,18 +487,23 @@ fn call_vertex_gemini(
     primary_model: &str,
     b64_over: &str,
     b64_front: &str,
+    b64_room: Option<&str>,
     wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Result<String> {
     let token = get_gcloud_token();
     let mut parts = vec![
-        json!({"text": "Image 1 (Overhead with [0..1000] grid & Set-of-Mark badges):"}),
+        json!({"text": "Image 1 (Kitchen Overhead with [0..1000] grid & Set-of-Mark badges):"}),
         json!({"inlineData": {"mimeType": "image/png", "data": b64_over}}),
-        json!({"text": "Image 2 (3/4 Perspective Kitchen View):"}),
+        json!({"text": "Image 2 (3/4 Kitchen Perspective View):"}),
         json!({"inlineData": {"mimeType": "image/png", "data": b64_front}}),
     ];
+    if let Some(b64_r) = b64_room {
+        parts.push(json!({"text": "Image 3 (Full Studio Apartment Overview: Kitchen + Chef, Bedroom + Bed + Blue Shirt + Nightstand, Mobile Valet):"}));
+        parts.push(json!({"inlineData": {"mimeType": "image/png", "data": b64_r}}));
+    }
     if let Some((b64_w, lbl)) = wrist {
-        parts.push(json!({"text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        parts.push(json!({"text": format!("Active Wrist Camera ({lbl}):")}));
         parts.push(json!({"inlineData": {"mimeType": "image/png", "data": b64_w}}));
     }
     parts.push(json!({"text": user_text}));
@@ -457,42 +513,70 @@ fn call_vertex_gemini(
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 4096,
-            "responseMimeType": "application/json"
+            "maxOutputTokens": 8192,
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 1024}
         }
     });
 
-    let mut resp = if let Some(tok) = token {
-        let host = if location == "global" {
-            "aiplatform.googleapis.com".to_string()
+    let fallbacks = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-3.1-pro-preview"];
+    let mut cands = vec![primary_model.to_string()];
+    for f in fallbacks {
+        if f != primary_model {
+            cands.push(f.to_string());
+        }
+    }
+
+    let mut last_err = String::new();
+    for m in cands {
+        let res = if let Some(tok) = &token {
+            let host = if location == "global" {
+                "aiplatform.googleapis.com".to_string()
+            } else {
+                format!("{location}-aiplatform.googleapis.com")
+            };
+            let url = format!(
+                "https://{host}/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{m}:generateContent"
+            );
+            http_agent()
+                .post(&url)
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("x-goog-user-project", project)
+                .send_json(&payload)
+        } else if let Some(key) = api_key {
+            let url = format!(
+                "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{m}:generateContent?key={key}"
+            );
+            http_agent().post(&url).send_json(&payload)
         } else {
-            format!("{location}-aiplatform.googleapis.com")
+            bail!("Vertex AI requires gcloud ADC or VERTEX_API_KEY");
         };
-        let url = format!(
-            "https://{host}/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{primary_model}:generateContent"
-        );
-        ureq::post(&url)
-            .header("Authorization", &format!("Bearer {tok}"))
-            .header("x-goog-user-project", project)
-            .send_json(&payload)?
-    } else if let Some(key) = api_key {
-        let url = format!(
-            "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{primary_model}:generateContent?key={key}"
-        );
-        ureq::post(&url).send_json(&payload)?
-    } else {
-        bail!("Vertex AI requires gcloud ADC or VERTEX_API_KEY");
-    };
-    let body: Value = resp.body_mut().read_json()?;
-    extract_gemini_text(&body)
+        match res {
+            Ok(mut resp) => {
+                let body: Value = resp.body_mut().read_json()?;
+                return extract_gemini_text(&body);
+            }
+            Err(e) => {
+                last_err = format!("model={m}: {e}");
+                let es = e.to_string();
+                if es.contains("404") || es.contains("429") || es.contains("503") {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    bail!("Vertex Gemini API failed ({last_err})")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_openai(
     api_key: &str,
     base_url: &str,
     model: &str,
     b64_over: &str,
     b64_front: &str,
+    b64_room: Option<&str>,
     wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Result<String> {
@@ -503,8 +587,12 @@ fn call_openai(
         json!({"type": "text", "text": "Image 2 (3/4 Kitchen View):"}),
         json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_front}")}}),
     ];
+    if let Some(b64_r) = b64_room {
+        content.push(json!({"type": "text", "text": "Image 3 (Full Studio Apartment Overview):"}));
+        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_r}")}}));
+    }
     if let Some((b64_w, lbl)) = wrist {
-        content.push(json!({"type": "text", "text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        content.push(json!({"type": "text", "text": format!("Active Wrist Camera ({lbl}):")}));
         content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_w}")}}));
     }
     content.push(json!({"type": "text", "text": user_text}));
@@ -519,7 +607,8 @@ fn call_openai(
             {"role": "user", "content": content}
         ]
     });
-    let mut resp = ureq::post(&url)
+    let mut resp = http_agent()
+        .post(&url)
         .header("Authorization", &format!("Bearer {api_key}"))
         .send_json(&payload)?;
     let body: Value = resp.body_mut().read_json()?;
@@ -532,6 +621,7 @@ fn call_openai(
 fn build_anthropic_content(
     b64_over: &str,
     b64_front: &str,
+    b64_room: Option<&str>,
     wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Vec<Value> {
@@ -541,23 +631,29 @@ fn build_anthropic_content(
         json!({"type": "text", "text": "Image 2 (3/4 Perspective Kitchen View):"}),
         json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_front}}),
     ];
+    if let Some(b64_r) = b64_room {
+        content.push(json!({"type": "text", "text": "Image 3 (Full Studio Apartment Overview):"}));
+        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_r}}));
+    }
     if let Some((b64_w, lbl)) = wrist {
-        content.push(json!({"type": "text", "text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        content.push(json!({"type": "text", "text": format!("Active Wrist Camera ({lbl}):")}));
         content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_w}}));
     }
     content.push(json!({"type": "text", "text": user_text}));
     content
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_anthropic(
     api_key: &str,
     primary_model: &str,
     b64_over: &str,
     b64_front: &str,
+    b64_room: Option<&str>,
     wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Result<String> {
-    let content = build_anthropic_content(b64_over, b64_front, wrist, user_text);
+    let content = build_anthropic_content(b64_over, b64_front, b64_room, wrist, user_text);
     let fallbacks = ["claude-sonnet-4-6", "claude-3-7-sonnet-latest"];
     let mut cands = vec![primary_model.to_string()];
     for f in fallbacks {
@@ -574,7 +670,8 @@ fn call_anthropic(
             "system": KITCHEN_SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": content}]
         });
-        match ureq::post("https://api.anthropic.com/v1/messages")
+        match http_agent()
+            .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
             .send_json(&payload)
@@ -599,16 +696,18 @@ fn call_anthropic(
 }
 
 /// Official headless Claude Code CLI multimodal adapter (`--input-format stream-json --output-format stream-json`).
+#[allow(clippy::too_many_arguments)]
 fn call_claude_cli(
     bin_path: &str,
     model: &str,
     oauth_token: Option<&str>,
     b64_over: &str,
     b64_front: &str,
+    b64_room: Option<&str>,
     wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Result<String> {
-    let content = build_anthropic_content(b64_over, b64_front, wrist, user_text);
+    let content = build_anthropic_content(b64_over, b64_front, b64_room, wrist, user_text);
     let stdin_line = serde_json::to_string(&json!({
         "type": "user",
         "message": {
