@@ -273,21 +273,13 @@ impl DualArmController {
 
         let n_max = self.steps_for_ms(max_ms);
         let mut steps = 0usize;
-        let mut done_l = false;
-        let mut done_r = false;
 
         for _ in 0..n_max {
             let err_l = left.goal_pos - dual.left.ee_pos;
             let err_r = right.goal_pos - dual.right.ee_pos;
             let dist_l = err_l.norm();
             let dist_r = err_r.norm();
-            if dist_l <= left.pos_tol {
-                done_l = true;
-            }
-            if dist_r <= right.pos_tol {
-                done_r = true;
-            }
-            if done_l && done_r {
+            if dist_l <= left.pos_tol && dist_r <= right.pos_tol {
                 return (true, true, dual, steps);
             }
 

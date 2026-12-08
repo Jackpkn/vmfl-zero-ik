@@ -19,18 +19,6 @@ use crate::physics::types::ArmId;
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 
-fn top_down_frame_with_jaw_axis(jaw_axis_xy: Vector3<f64>) -> Matrix3<f64> {
-    let mut y_ax = Vector3::new(jaw_axis_xy.x, jaw_axis_xy.y, 0.0);
-    if y_ax.norm() < 1e-4 {
-        y_ax = Vector3::x();
-    } else {
-        y_ax = y_ax.normalize();
-    }
-    let z_ax = -Vector3::z();
-    let x_ax = y_ax.cross(&z_ax).normalize();
-    Matrix3::from_columns(&[x_ax, y_ax, z_ax])
-}
-
 impl DualArmController {
     /// Simultaneous dual-arm approach & grasp of two separate targets in a single 500 Hz loop!
     pub fn parallel_approach_and_grasp(
@@ -223,10 +211,15 @@ impl DualArmController {
         let st_p0 = dual0.arm(pour_arm).clone();
         let r_up = level_upright_frame(&st_p0.ee_rot);
 
-        // Compute horizontal pour direction perpendicular to jaw-pinch axis, pointing toward cup
-        let mut pour_dir = Vector3::new(r_up[(0, 0)], r_up[(1, 0)], 0.0);
+        // Rotate upright pouring wrist yaw +33 deg (natural inward wrist posture for Right Arm!) so
+        // pour_arm's forearm/wrist swings into -X while hold_arm braces from back-side (+X, ±Y) (>18 cm gap!).
+        let side_sign = if hold_arm == ArmId::Left { 1.0 } else { -1.0 };
+        let yaw_sep = 0.58 * side_sign;
+        let r_pour_up = rot_axis_angle(Vector3::z(), yaw_sep) * r_up;
+
+        let mut pour_dir = Vector3::new(r_pour_up[(0, 0)], r_pour_up[(1, 0)], 0.0);
         if pour_dir.norm() < 1e-4 {
-            pour_dir = Vector3::y();
+            pour_dir = Vector3::new(-0.55, side_sign * 0.84, 0.0).normalize();
         } else {
             pour_dir = pour_dir.normalize();
         }
@@ -236,16 +229,29 @@ impl DualArmController {
         }
         let tilt_axis = Vector3::z().cross(&pour_dir).normalize();
 
-        // Anchor pouring lip over mug cavity center & stabilizing cradle on opposite exterior (+pour_dir)
+        // Anchor pouring lip identically to verified 10/10 fixed-lip spout pivot
         let r_lip_0 = pour_dir * 0.026 + Vector3::z() * top_off;
         let p_lip_fixed = Vector3::new(cup_pos.x, cup_pos.y, cup_pos.z + 0.044) - pour_dir * 0.012;
         let p_pour_start = p_lip_fixed - r_lip_0;
 
-        let side_sign = if hold_arm == ArmId::Left { 1.0 } else { -1.0 };
-        let brace_dir = Vector3::new(0.0, side_sign, 0.0);
-        let r_brace = top_down_frame_with_jaw_axis(Vector3::x()); // Jaws span X, cradling mug exterior from ±Y
-        let p_brace_hover = Vector3::new(cup_pos.x, cup_pos.y + brace_dir.y * 0.056, (cup_pos.z + 0.11).max(self.table_z + 0.18));
-        let p_brace_hold = Vector3::new(cup_pos.x, cup_pos.y + brace_dir.y * 0.048, (cup_pos.z - 0.026).max(self.table_z + 0.042));
+        // Back-side (+X, ±Y) horizontal mug brace: hand sits at x = 0.60 m while pour_arm sweeps x = 0.39 m!
+        let approach_dir = Vector3::new(-0.68, -side_sign * 0.73, 0.0).normalize();
+        let z_brace = (approach_dir - Vector3::z() * 0.18).normalize();
+        let y_brace_raw = Vector3::z().cross(&approach_dir).normalize();
+        let x_brace = y_brace_raw.cross(&z_brace).normalize();
+        let y_brace = z_brace.cross(&x_brace).normalize();
+        let r_brace = Matrix3::from_columns(&[x_brace, y_brace, z_brace]);
+
+        let p_brace_hover = Vector3::new(
+            cup_pos.x - approach_dir.x * 0.140,
+            cup_pos.y - approach_dir.y * 0.140,
+            (cup_pos.z + 0.020).max(self.table_z + 0.095),
+        );
+        let p_brace_hold = Vector3::new(
+            cup_pos.x - approach_dir.x * 0.074,
+            cup_pos.y - approach_dir.y * 0.074,
+            (cup_pos.z - 0.024).max(self.table_z + 0.048),
+        );
 
         let make_pair = |p_target: ArmTransitTarget, h_target: ArmTransitTarget| -> (ArmTransitTarget, ArmTransitTarget) {
             if pour_arm == ArmId::Left {
@@ -255,19 +261,19 @@ impl DualArmController {
             }
         };
 
-        // 1. PARALLEL: pour_arm lifts vessel vertically while hold_arm glides to hover above mug handle side!
+        // 1. PARALLEL: pour_arm lifts vessel vertically while hold_arm glides to hover on front-side!
         let lift_pt = Vector3::new(st_p0.ee_pos.x, st_p0.ee_pos.y, (self.table_z + 0.23).max(cup_pos.z + 0.14));
         let (tl1, tr1) = make_pair(
-            ArmTransitTarget { goal_pos: lift_pt, r_des: r_up, grip_half_m: grip_pour, max_speed: 0.13, pos_tol: 0.014, f_comp, kp_ori: 92.0 },
+            ArmTransitTarget { goal_pos: lift_pt, r_des: r_pour_up, grip_half_m: grip_pour, max_speed: 0.13, pos_tol: 0.014, f_comp, kp_ori: 92.0 },
             ArmTransitTarget { goal_pos: p_brace_hover, r_des: r_brace, grip_half_m: 0.036, max_speed: 0.26, pos_tol: 0.014, f_comp: Vector3::zeros(), kp_ori: 74.0 },
         );
         let (_, _, _, ns1) = self.transit_both_arms(&tl1, &tr1, 1900.0, true);
         total_steps += ns1;
 
-        // 2. PARALLEL: pour_arm moves to spout-pivot start while hold_arm descends to gently cradle the mug!
+        // 2. PARALLEL: pour_arm moves to spout-pivot start while hold_arm glides in to gently cradle the mug!
         let (tl2, tr2) = make_pair(
-            ArmTransitTarget { goal_pos: p_pour_start, r_des: r_up, grip_half_m: grip_pour, max_speed: 0.16, pos_tol: 0.012, f_comp, kp_ori: 95.0 },
-            ArmTransitTarget { goal_pos: p_brace_hold, r_des: r_brace, grip_half_m: 0.028, max_speed: 0.16, pos_tol: 0.012, f_comp: Vector3::zeros(), kp_ori: 78.0 },
+            ArmTransitTarget { goal_pos: p_pour_start, r_des: r_pour_up, grip_half_m: grip_pour, max_speed: 0.16, pos_tol: 0.012, f_comp, kp_ori: 95.0 },
+            ArmTransitTarget { goal_pos: p_brace_hold, r_des: r_brace, grip_half_m: 0.034, max_speed: 0.16, pos_tol: 0.012, f_comp: Vector3::zeros(), kp_ori: 78.0 },
         );
         let (_, _, mut dual, ns2) = self.transit_both_arms(&tl2, &tr2, 2100.0, false);
         total_steps += ns2;
@@ -281,9 +287,9 @@ impl DualArmController {
             let tau_p = ctrl.controllers[pour_arm.index()].compute_torque(st_p, vp, Vector3::new(150.0, 150.0, 155.0), rd, fc, kp_o, None);
             let tau_h = ctrl.controllers[hold_arm.index()].compute_torque(st_h, vh, Vector3::new(80.0, 80.0, 90.0), &r_brace, Vector3::zeros(), 68.0, None);
             let (tau_l, g_l, tau_r, g_r) = if pour_arm == ArmId::Left {
-                (tau_p, grip_pour, tau_h, 0.024)
+                (tau_p, grip_pour, tau_h, 0.034)
             } else {
-                (tau_h, 0.024, tau_p, grip_pour)
+                (tau_h, 0.034, tau_p, grip_pour)
             };
             let (d_post, _, _) = ctrl.step_both_arms(&tau_l, g_l, &tau_r, g_r, pour_arm);
             *dual = d_post;
@@ -295,35 +301,36 @@ impl DualArmController {
         for k in 0..n_pour {
             let th = tilt_target * ((k + 1) as f64 / n_pour as f64);
             let r_rot = rot_axis_angle(tilt_axis, th);
-            step_coop(self, &mut dual, p_lip_fixed - r_rot * r_lip_0, &(r_rot * r_up), f_comp, 140.0);
+            let p_d = p_lip_fixed - r_rot * r_lip_0;
+            step_coop(self, &mut dual, p_d, &(r_rot * r_pour_up), f_comp, 145.0);
             total_steps += 1;
         }
 
         // 4. Hold tilted 850 ms with gentle micro-ripple while hold_arm keeps mug steady
         let r_rot_max = rot_axis_angle(tilt_axis, tilt_target);
-        let r_tilted = r_rot_max * r_up;
+        let r_tilted = r_rot_max * r_pour_up;
         let p_tilted = p_lip_fixed - r_rot_max * r_lip_0;
         let n_hold = self.steps_for_ms(850.0);
         for k in 0..n_hold {
             let phase = (k as f64 / n_hold as f64) * 4.0 * PI;
             let p_ripple = p_tilted + Vector3::new(0.0, 0.0, 0.006 * phase.sin());
-            step_coop(self, &mut dual, p_ripple, &r_tilted, 0.7 * f_comp, 140.0);
+            step_coop(self, &mut dual, p_ripple, &r_tilted, 0.7 * f_comp, 145.0);
             total_steps += 1;
         }
 
-        // 5. Reverse fixed-lip arc back to upright `r_up`
+        // 5. Reverse fixed-lip arc back to upright `r_pour_up`
         let n_back = self.steps_for_ms(900.0);
         for k in 0..n_back {
             let frac = 1.0 - ((k + 1) as f64 / n_back as f64);
             let r_rot = rot_axis_angle(tilt_axis, tilt_target * frac);
-            step_coop(self, &mut dual, p_lip_fixed - r_rot * r_lip_0, &(r_rot * r_up), 0.6 * f_comp, 125.0);
+            step_coop(self, &mut dual, p_lip_fixed - r_rot * r_lip_0, &(r_rot * r_pour_up), 0.6 * f_comp, 125.0);
             total_steps += 1;
         }
 
-        // 6. PARALLEL: hold_arm opens & lifts clear of mug while pour_arm holds upright ready for stove return!
+        // 6. PARALLEL: hold_arm opens & backs clear of mug while pour_arm holds upright ready for stove return!
         let p_pour_now = dual.arm(pour_arm).ee_pos;
         let (tl3, tr3) = make_pair(
-            ArmTransitTarget { goal_pos: p_pour_now, r_des: r_up, grip_half_m: grip_pour, max_speed: 0.14, pos_tol: 0.014, f_comp: 0.6 * f_comp, kp_ori: 92.0 },
+            ArmTransitTarget { goal_pos: p_pour_now, r_des: r_pour_up, grip_half_m: grip_pour, max_speed: 0.14, pos_tol: 0.014, f_comp: 0.6 * f_comp, kp_ori: 92.0 },
             ArmTransitTarget { goal_pos: p_brace_hover, r_des: r_brace, grip_half_m: 0.04, max_speed: 0.26, pos_tol: 0.016, f_comp: Vector3::zeros(), kp_ori: 62.0 },
         );
         let (_, _, dual_end, ns3) = self.transit_both_arms(&tl3, &tr3, 950.0, false);

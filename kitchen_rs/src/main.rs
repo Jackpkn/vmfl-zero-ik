@@ -501,6 +501,43 @@ mod tests {
     }
 
     #[test]
+    fn test_bimanual_stabilize_and_pour_water_delivery() {
+        let cfg = KitchenConfig::default();
+        let sim = build_kitchen_sim(&cfg).expect("load kitchen");
+        let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
+        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg.clone(), snap, false);
+
+        // Grasp kettle using exact `+x` jaw-pinch frame (jaws along X, pour_dir along +Y toward mug!)
+        let r_grasp = nalgebra::Matrix3::from_columns(&[Vector3::y(), Vector3::x(), -Vector3::z()]);
+        let pose = crate::control::types::GraspPose6D {
+            position: Vector3::new(cfg.kettle_xy[0], cfg.kettle_xy[1], 0.056),
+            rotation: r_grasp,
+            gripper_width_m: 0.078,
+            affordance_type: "body_pinch".into(),
+            object_top_z: 0.092,
+            object_bottom_z: 0.0085,
+        };
+        let g = ctrl.approach_and_grasp(ArmId::Right, &pose, 45.0);
+        assert!(g.success, "kettle grasp failed: {}", g.message);
+
+        let cup_rim = Vector3::new(cfg.cup_xy[0], cfg.cup_xy[1], 0.073);
+        let rp = ctrl.bimanual_stabilize_and_pour(ArmId::Right, ArmId::Left, cup_rim, 2.22);
+        assert!(rp.success);
+
+        let sim = ctrl.sim.lock().unwrap();
+        let (cup_p, _) = sim.get_body_pose("tea_cup").unwrap();
+        let mut in_cup = 0usize;
+        for k in 0..cfg.n_water_beads {
+            let (wp, _) = sim.get_body_pose(&format!("water_{k}")).unwrap();
+            let d_xy = ((wp.x - cup_p.x).powi(2) + (wp.y - cup_p.y).powi(2)).sqrt();
+            if d_xy < 0.036 && wp.z < cup_p.z + 0.072 {
+                in_cup += 1;
+            }
+        }
+        assert!(in_cup >= 8, "expected >=8/10 water beads in mug, got {in_cup}");
+    }
+
+    #[test]
     fn test_vlm_json_parser_with_dual_arm_routing() {
         let raw = "```json\n{\"reasoning\": \"Use right arm to pour kettle into mug\", \"arm\": \"right\", \"primitive\": \"pivot_and_pour\", \"target_id\": 5, \"angle_rad\": 2.2}\n```";
         let dec = parse_decision_json(raw).expect("parse dual-arm VLM JSON");
