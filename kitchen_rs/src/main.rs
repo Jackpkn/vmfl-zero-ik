@@ -465,6 +465,42 @@ mod tests {
     }
 
     #[test]
+    fn test_simultaneous_dual_arm_transit_both_arms_move() {
+        let cfg = KitchenConfig::default();
+        let sim = build_kitchen_sim(&cfg).expect("load kitchen for dual transit test");
+        let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
+        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
+
+        let d0 = ctrl.sim.lock().unwrap().get_dual_proprio();
+        let goal_l = Vector3::new(0.42, 0.22, 0.28);
+        let goal_r = Vector3::new(0.42, -0.22, 0.28);
+        let tl = crate::control::motion::ArmTransitTarget {
+            goal_pos: goal_l,
+            r_des: d0.left.ee_rot,
+            grip_half_m: 0.04,
+            max_speed: 0.28,
+            pos_tol: 0.018,
+            f_comp: Vector3::zeros(),
+            kp_ori: 70.0,
+        };
+        let tr = crate::control::motion::ArmTransitTarget {
+            goal_pos: goal_r,
+            r_des: d0.right.ee_rot,
+            grip_half_m: 0.04,
+            max_speed: 0.28,
+            pos_tol: 0.018,
+            f_comp: Vector3::zeros(),
+            kp_ori: 70.0,
+        };
+        let (ok_l, ok_r, d1, steps) = ctrl.transit_both_arms(&tl, &tr, 1800.0, true);
+        assert!(ok_l, "left arm should reach simultaneous goal: {:?}", d1.left.ee_pos);
+        assert!(ok_r, "right arm should reach simultaneous goal: {:?}", d1.right.ee_pos);
+        assert!(steps > 0);
+        assert!((d1.left.ee_pos - goal_l).norm() < 0.035);
+        assert!((d1.right.ee_pos - goal_r).norm() < 0.035);
+    }
+
+    #[test]
     fn test_vlm_json_parser_with_dual_arm_routing() {
         let raw = "```json\n{\"reasoning\": \"Use right arm to pour kettle into mug\", \"arm\": \"right\", \"primitive\": \"pivot_and_pour\", \"target_id\": 5, \"angle_rad\": 2.2}\n```";
         let dec = parse_decision_json(raw).expect("parse dual-arm VLM JSON");

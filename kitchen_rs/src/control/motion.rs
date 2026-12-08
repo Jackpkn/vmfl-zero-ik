@@ -11,6 +11,18 @@ use nalgebra::{Matrix3, SVector, Vector3};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+/// Cartesian transit goal for one arm during simultaneous dual-arm motion (`transit_both_arms`).
+#[derive(Clone, Debug)]
+pub struct ArmTransitTarget {
+    pub goal_pos: Vector3<f64>,
+    pub r_des: Matrix3<f64>,
+    pub grip_half_m: f64,
+    pub max_speed: f64,
+    pub pos_tol: f64,
+    pub f_comp: Vector3<f64>,
+    pub kp_ori: f64,
+}
+
 /// Synchronized dual-arm step telemetry emitted to optional VLA dataset recorders.
 #[derive(Clone, Debug)]
 pub struct StepTelemetry {
@@ -144,35 +156,28 @@ impl DualArmController {
         self.last_snap_time = Instant::now();
     }
 
-    /// Steps physics for ONE active arm while the sibling arm smoothly holds its locked posture & grip!
-    pub fn step_active_arm(
+    /// Steps physics for BOTH arms simultaneously in a single 500 Hz MuJoCo step,
+    /// updating both momentum observers, live Metal render snapshots, and VLA telemetry.
+    pub fn step_both_arms(
         &mut self,
-        arm: ArmId,
-        tau_active: &SVector<f64, 7>,
-        grip_active: f64,
-    ) -> (ProprioState, ForceEstimate, DualArmProprio) {
-        let other = arm.other();
-        let dual_pre = self.sim.lock().unwrap().get_dual_proprio();
-        let tau_other = self.controllers[other.index()]
-            .compute_joint_hold(dual_pre.arm(other), &self.hold_q[other.index()]);
-        let grip_other = self.arm_states[other.index()].held_grip_half_m;
-
-        let (tau_l, g_l, tau_r, g_r) = match arm {
-            ArmId::Left => (*tau_active, grip_active, tau_other, grip_other),
-            ArmId::Right => (tau_other, grip_other, *tau_active, grip_active),
-        };
-
+        tau_left: &SVector<f64, 7>,
+        grip_left: f64,
+        tau_right: &SVector<f64, 7>,
+        grip_right: f64,
+        primary_arm: ArmId,
+    ) -> (DualArmProprio, ForceEstimate, ForceEstimate) {
         let (dt, dual_post) = {
             let mut sim = self.sim.lock().unwrap();
-            sim.step_dual(&tau_l, g_l, &tau_r, g_r);
+            sim.step_dual(tau_left, grip_left, tau_right, grip_right);
             let dt = sim.dt();
             let d = sim.get_dual_proprio();
             (dt, d)
         };
 
-        let est_l = self.observers[0].update(&dual_post.left, &tau_l, dt);
-        let est_r = self.observers[1].update(&dual_post.right, &tau_r, dt);
-        self.hold_q[arm.index()] = dual_post.arm(arm).q;
+        let est_l = self.observers[0].update(&dual_post.left, tau_left, dt);
+        let est_r = self.observers[1].update(&dual_post.right, tau_right, dt);
+        self.hold_q[0] = dual_post.left.q;
+        self.hold_q[1] = dual_post.right.q;
         self.step_counter += 1;
 
         if self.step_counter % 8 == 0 {
@@ -198,18 +203,201 @@ impl DualArmController {
                     step_idx: self.step_counter,
                     sim_time_s: dual_post.left.timestamp_s,
                     dual_proprio: dual_post.clone(),
-                    action_grip: [g_l, g_r],
-                    active_arm: arm,
+                    action_grip: [grip_left, grip_right],
+                    active_arm: primary_arm,
                     status,
                 });
             }
         }
+
+        (dual_post, est_l, est_r)
+    }
+
+    /// Steps physics for ONE active arm while the sibling arm smoothly holds its locked posture & grip!
+    pub fn step_active_arm(
+        &mut self,
+        arm: ArmId,
+        tau_active: &SVector<f64, 7>,
+        grip_active: f64,
+    ) -> (ProprioState, ForceEstimate, DualArmProprio) {
+        let other = arm.other();
+        let dual_pre = self.sim.lock().unwrap().get_dual_proprio();
+        let saved_other_q = self.hold_q[other.index()];
+        let tau_other = self.controllers[other.index()]
+            .compute_joint_hold(dual_pre.arm(other), &saved_other_q);
+        let grip_other = self.arm_states[other.index()].held_grip_half_m;
+
+        let (tau_l, g_l, tau_r, g_r) = match arm {
+            ArmId::Left => (*tau_active, grip_active, tau_other, grip_other),
+            ArmId::Right => (tau_other, grip_other, *tau_active, grip_active),
+        };
+
+        let (dual_post, est_l, est_r) = self.step_both_arms(&tau_l, g_l, &tau_r, g_r, arm);
+        // Preserve idle arm's locked hold target without drift
+        self.hold_q[other.index()] = saved_other_q;
 
         let (st_a, est_a) = match arm {
             ArmId::Left => (dual_post.left.clone(), est_l),
             ArmId::Right => (dual_post.right.clone(), est_r),
         };
         (st_a, est_a, dual_post)
+    }
+
+    /// Simultaneous collision-aware Cartesian transit for BOTH arms in the same 500 Hz loop.
+    pub fn transit_both_arms(
+        &mut self,
+        left: &ArmTransitTarget,
+        right: &ArmTransitTarget,
+        max_ms: f64,
+        enable_repulsion: bool,
+    ) -> (bool, bool, DualArmProprio, usize) {
+        let mut dual = self.sim.lock().unwrap().get_dual_proprio();
+        let start_l = dual.left.ee_pos;
+        let start_r = dual.right.ee_pos;
+
+        if let Ok(mut snap) = self.snapshot.write() {
+            let viz = &mut snap.viz;
+            for (av, start, goal) in [
+                (&mut viz.left, start_l, left.goal_pos),
+                (&mut viz.right, start_r, right.goal_pos),
+            ] {
+                av.planned_path.clear();
+                for k in 0..=16 {
+                    let a = (k as f64) / 16.0;
+                    let p = start * (1.0 - a) + goal * a;
+                    av.planned_path.push(Vec3::new(p.x as f32, p.y as f32, p.z as f32));
+                }
+                av.target_pos = Some(Vec3::new(goal.x as f32, goal.y as f32, goal.z as f32));
+            }
+        }
+
+        let n_max = self.steps_for_ms(max_ms);
+        let mut steps = 0usize;
+        let mut done_l = false;
+        let mut done_r = false;
+
+        for _ in 0..n_max {
+            let err_l = left.goal_pos - dual.left.ee_pos;
+            let err_r = right.goal_pos - dual.right.ee_pos;
+            let dist_l = err_l.norm();
+            let dist_r = err_r.norm();
+            if dist_l <= left.pos_tol {
+                done_l = true;
+            }
+            if dist_r <= right.pos_tol {
+                done_r = true;
+            }
+            if done_l && done_r {
+                return (true, true, dual, steps);
+            }
+
+            let v_l = if dist_l <= left.pos_tol {
+                (4.0 * err_l).map(|c| c.clamp(-0.04, 0.04))
+            } else {
+                let spd = (4.2 * dist_l).clamp(0.045, left.max_speed);
+                (err_l / dist_l.max(1e-9)) * spd
+            };
+            let v_r = if dist_r <= right.pos_tol {
+                (4.0 * err_r).map(|c| c.clamp(-0.04, 0.04))
+            } else {
+                let spd = (4.2 * dist_r).clamp(0.045, right.max_speed);
+                (err_r / dist_r.max(1e-9)) * spd
+            };
+
+            let sp_for_l = if enable_repulsion { Some(dual.right.link_spheres.as_slice()) } else { None };
+            let sp_for_r = if enable_repulsion { Some(dual.left.link_spheres.as_slice()) } else { None };
+
+            let tau_l = self.controllers[0].compute_torque(
+                &dual.left,
+                v_l,
+                Vector3::new(145.0, 145.0, 155.0),
+                &left.r_des,
+                left.f_comp,
+                left.kp_ori,
+                sp_for_l,
+            );
+            let tau_r = self.controllers[1].compute_torque(
+                &dual.right,
+                v_r,
+                Vector3::new(145.0, 145.0, 155.0),
+                &right.r_des,
+                right.f_comp,
+                right.kp_ori,
+                sp_for_r,
+            );
+            let (d_post, _, _) =
+                self.step_both_arms(&tau_l, left.grip_half_m, &tau_r, right.grip_half_m, ArmId::Right);
+            dual = d_post;
+            steps += 1;
+        }
+
+        let ok_l = (left.goal_pos - dual.left.ee_pos).norm() <= left.pos_tol * 2.2;
+        let ok_r = (right.goal_pos - dual.right.ee_pos).norm() <= right.pos_tol * 2.2;
+        (ok_l, ok_r, dual, steps)
+    }
+
+    /// Simultaneously returns BOTH arms to their camera-clear side observation postures.
+    pub fn release_and_clear_both(&mut self) -> ExecutionResult {
+        self.set_status("[Dual] Returning BOTH arms to observation postures");
+        self.arm_states = [ArmGraspState::default(), ArmGraspState::default()];
+
+        let mut dual = self.sim.lock().unwrap().get_dual_proprio();
+        let lift_l = ArmTransitTarget {
+            goal_pos: Vector3::new(dual.left.ee_pos.x, dual.left.ee_pos.y, (dual.left.ee_pos.z + 0.12).clamp(self.table_z + 0.28, self.table_z + 0.42)),
+            r_des: dual.left.ee_rot,
+            grip_half_m: 0.04,
+            max_speed: 0.28,
+            pos_tol: 0.018,
+            f_comp: Vector3::zeros(),
+            kp_ori: 55.0,
+        };
+        let lift_r = ArmTransitTarget {
+            goal_pos: Vector3::new(dual.right.ee_pos.x, dual.right.ee_pos.y, (dual.right.ee_pos.z + 0.12).clamp(self.table_z + 0.28, self.table_z + 0.42)),
+            r_des: dual.right.ee_rot,
+            grip_half_m: 0.04,
+            max_speed: 0.28,
+            pos_tol: 0.018,
+            f_comp: Vector3::zeros(),
+            kp_ori: 55.0,
+        };
+        let (_, _, d_lift, mut total_steps) = self.transit_both_arms(&lift_l, &lift_r, 850.0, true);
+        dual = d_lift;
+
+        let q_l_clr = SVector::<f64, 7>::from_column_slice(&ArmId::Left.observation_q());
+        let q_r_clr = SVector::<f64, 7>::from_column_slice(&ArmId::Right.observation_q());
+        for _ in 0..self.steps_for_ms(950.0) {
+            let dl = (q_l_clr - dual.left.q).norm();
+            let dr = (q_r_clr - dual.right.q).norm();
+            if dl < 0.045 && dr < 0.045 && dual.left.qdot.norm() < 0.07 && dual.right.qdot.norm() < 0.07 {
+                break;
+            }
+            let mut tau_l = dual.left.h_bias + 78.0 * (q_l_clr - dual.left.q) - 16.0 * dual.left.qdot;
+            let mut tau_r = dual.right.h_bias + 78.0 * (q_r_clr - dual.right.q) - 16.0 * dual.right.qdot;
+            for i in 0..7 {
+                tau_l[i] = tau_l[i].clamp(-PANDA_TORQUE_LIMIT[i], PANDA_TORQUE_LIMIT[i]);
+                tau_r[i] = tau_r[i].clamp(-PANDA_TORQUE_LIMIT[i], PANDA_TORQUE_LIMIT[i]);
+            }
+            let (d_post, _, _) = self.step_both_arms(&tau_l, 0.04, &tau_r, 0.04, ArmId::Right);
+            dual = d_post;
+            total_steps += 1;
+        }
+        if let Ok(mut snap) = self.snapshot.write() {
+            snap.viz.left.planned_path.clear();
+            snap.viz.left.target_pos = None;
+            snap.viz.right.planned_path.clear();
+            snap.viz.right.target_pos = None;
+        }
+        ExecutionResult {
+            arm: ArmId::Right,
+            primitive: "release_and_clear_both".into(),
+            event: PrimitiveEvent::Success,
+            success: true,
+            message: "[Dual] Released both grippers and cleared camera view simultaneously.".into(),
+            jaw_width_mm: 80.0,
+            payload_n: 0.0,
+            peak_force_n: 0.0,
+            steps_taken: total_steps,
+        }
     }
 
     pub fn compliant_hold(

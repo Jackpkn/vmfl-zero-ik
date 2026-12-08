@@ -1,4 +1,5 @@
 pub mod articulated;
+pub mod bimanual;
 pub mod grasp;
 pub mod impedance;
 pub mod motion;
