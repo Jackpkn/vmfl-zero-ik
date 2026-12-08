@@ -1,6 +1,6 @@
 //! Generalized Momentum Observer (De Luca & Mattone) — Zero F/T Sensor Force Estimation.
 
-use crate::physics::mujoco::ProprioState;
+use crate::physics::types::ProprioState;
 use nalgebra::{Matrix3, SVector, Vector3};
 
 #[derive(Clone, Debug)]
@@ -9,6 +9,16 @@ pub struct ForceEstimate {
     pub ee_force_raw: Vector3<f64>,
     pub ee_force_sustained: Vector3<f64>,
     pub ready: bool,
+}
+
+impl ForceEstimate {
+    pub fn zero() -> Self {
+        Self {
+            ee_force_raw: Vector3::zeros(),
+            ee_force_sustained: Vector3::zeros(),
+            ready: false,
+        }
+    }
 }
 
 pub struct MomentumObserver {
@@ -55,25 +65,18 @@ impl MomentumObserver {
             self.sustained_f = Vector3::zeros();
             self.warmup_steps = 0;
             self.initialized = true;
-            return ForceEstimate {
-                ee_force_raw: Vector3::zeros(),
-                ee_force_sustained: Vector3::zeros(),
-                ready: false,
-            };
+            return ForceEstimate::zero();
         }
 
-        // p_dot = tau_cmd - h_bias + tau_ext  =>  tau_ext_hat = K_o * (p - integral(tau_cmd - h_bias + tau_ext_hat))
         self.integral_term += (*tau_cmd - st.h_bias + self.tau_ext_hat) * dt;
         self.tau_ext_hat = self.k_o * (p - self.integral_term);
 
-        // Map joint external torques -> Cartesian EE external force via damped pseudoinverse of Jp^T
         let jpjpt = st.jp * st.jp.transpose() + Matrix3::identity() * 0.004;
         let f_raw = jpjpt
             .try_inverse()
             .map(|inv| inv * (st.jp * self.tau_ext_hat))
             .unwrap_or_else(Vector3::zeros);
 
-        // Exponential smoothing (tau ~ 28ms)
         let alpha = (dt / 0.028).clamp(0.02, 0.35);
         self.sustained_f = (1.0 - alpha) * self.sustained_f + alpha * f_raw;
         self.warmup_steps += 1;

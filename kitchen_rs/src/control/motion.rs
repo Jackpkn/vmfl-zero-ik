@@ -1,0 +1,380 @@
+//! Dual-Arm Physics Stepping, Idle-Arm Posture Hold, Snapshot Streaming & Core Transit Motion.
+
+use crate::control::impedance::OperationalSpaceController;
+use crate::control::observer::{ForceEstimate, MomentumObserver};
+use crate::control::types::{ArmGraspState, ExecutionResult, PrimitiveEvent, SharedRenderSnapshot};
+use crate::physics::mujoco::MujocoSim;
+use crate::physics::types::{ArmId, DualArmProprio, PANDA_TORQUE_LIMIT, ProprioState};
+use crate::scene::config::KitchenConfig;
+use glam::Vec3;
+use nalgebra::{Matrix3, SVector, Vector3};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// Synchronized dual-arm step telemetry emitted to optional VLA dataset recorders.
+#[derive(Clone, Debug)]
+pub struct StepTelemetry {
+    pub step_idx: usize,
+    pub sim_time_s: f64,
+    pub dual_proprio: DualArmProprio,
+    pub action_grip: [f64; 2],
+    pub active_arm: ArmId,
+    pub status: String,
+}
+
+pub struct DualArmController {
+    pub sim: Arc<Mutex<MujocoSim>>,
+    pub cfg: KitchenConfig,
+    pub snapshot: Arc<RwLock<SharedRenderSnapshot>>,
+    pub controllers: [OperationalSpaceController; 2],
+    pub observers: [MomentumObserver; 2],
+    pub arm_states: [ArmGraspState; 2],
+    pub hold_q: [SVector<f64, 7>; 2],
+    pub table_z: f64,
+    pub realtime_pacing: bool,
+    pub telemetry_log: Option<Vec<StepTelemetry>>,
+
+    step_counter: usize,
+    last_snap_time: Instant,
+    last_step_pace: Instant,
+}
+
+impl DualArmController {
+    pub fn new(
+        sim: Arc<Mutex<MujocoSim>>,
+        cfg: KitchenConfig,
+        snapshot: Arc<RwLock<SharedRenderSnapshot>>,
+        realtime_pacing: bool,
+    ) -> Self {
+        let hold_l = SVector::<f64, 7>::from_column_slice(&ArmId::Left.observation_q());
+        let hold_r = SVector::<f64, 7>::from_column_slice(&ArmId::Right.observation_q());
+        Self {
+            sim,
+            cfg,
+            snapshot,
+            controllers: [
+                OperationalSpaceController::for_arm(ArmId::Left),
+                OperationalSpaceController::for_arm(ArmId::Right),
+            ],
+            observers: [MomentumObserver::default(), MomentumObserver::default()],
+            arm_states: [ArmGraspState::default(), ArmGraspState::default()],
+            hold_q: [hold_l, hold_r],
+            table_z: 0.0,
+            realtime_pacing,
+            telemetry_log: None,
+            step_counter: 0,
+            last_snap_time: Instant::now(),
+            last_step_pace: Instant::now(),
+        }
+    }
+
+    pub fn dt(&self) -> f64 {
+        self.sim.lock().unwrap().dt()
+    }
+
+    pub fn steps_for_ms(&self, ms: f64) -> usize {
+        ((ms * 1e-3) / self.dt()).round().max(1.0) as usize
+    }
+
+    pub fn arm_state(&self, arm: ArmId) -> &ArmGraspState {
+        &self.arm_states[arm.index()]
+    }
+
+    pub fn arm_state_mut(&mut self, arm: ArmId) -> &mut ArmGraspState {
+        &mut self.arm_states[arm.index()]
+    }
+
+    pub fn is_holding_object(&self, arm: ArmId, finger_width_m: f64) -> bool {
+        if finger_width_m <= 0.003 {
+            return false;
+        }
+        if finger_width_m < 0.072 {
+            return true;
+        }
+        finger_width_m < 0.0788 && self.arm_states[arm.index()].held_grip_half_m < 0.0385
+    }
+
+    pub fn set_status(&self, msg: impl Into<String>) {
+        if let Ok(mut s) = self.snapshot.write() {
+            s.status_text = msg.into();
+        }
+    }
+
+    pub fn sync_hold_postures(&mut self) {
+        let dual = self.sim.lock().unwrap().get_dual_proprio();
+        self.hold_q[0] = dual.left.q;
+        self.hold_q[1] = dual.right.q;
+    }
+
+    pub fn publish_snapshot(&mut self, dual: Option<&DualArmProprio>) {
+        let dt_wall = self.last_snap_time.elapsed().as_secs_f64();
+        let (geoms, thermal_dt, sim_t) = {
+            let sim = self.sim.lock().unwrap();
+            let g = sim.snapshot_geoms();
+            let t = sim.dt() as f32 * 8.0;
+            let st_t = dual.map(|d| d.left.timestamp_s).unwrap_or(0.0);
+            (g, t, st_t)
+        };
+        if let Ok(mut snap) = self.snapshot.write() {
+            {
+                let sim = self.sim.lock().unwrap();
+                snap.thermal.update(&sim, &self.cfg, thermal_dt);
+            }
+            snap.geoms = geoms;
+            snap.sim_time_s = sim_t;
+            if let Some(d) = dual {
+                let viz = &mut snap.viz;
+                for (ep, trail) in [
+                    (d.left.ee_pos, &mut viz.left.executed_trail),
+                    (d.right.ee_pos, &mut viz.right.executed_trail),
+                ] {
+                    let p3 = Vec3::new(ep.x as f32, ep.y as f32, ep.z as f32);
+                    if trail.last().map(|last| (*last - p3).length() > 0.008).unwrap_or(true) {
+                        trail.push(p3);
+                        if trail.len() > 72 {
+                            trail.remove(0);
+                        }
+                    }
+                }
+            }
+            if dt_wall > 1e-4 {
+                snap.physics_hz = 8.0 / dt_wall;
+            }
+        }
+        self.last_snap_time = Instant::now();
+    }
+
+    /// Steps physics for ONE active arm while the sibling arm smoothly holds its locked posture & grip!
+    pub fn step_active_arm(
+        &mut self,
+        arm: ArmId,
+        tau_active: &SVector<f64, 7>,
+        grip_active: f64,
+    ) -> (ProprioState, ForceEstimate, DualArmProprio) {
+        let other = arm.other();
+        let dual_pre = self.sim.lock().unwrap().get_dual_proprio();
+        let tau_other = self.controllers[other.index()]
+            .compute_joint_hold(dual_pre.arm(other), &self.hold_q[other.index()]);
+        let grip_other = self.arm_states[other.index()].held_grip_half_m;
+
+        let (tau_l, g_l, tau_r, g_r) = match arm {
+            ArmId::Left => (*tau_active, grip_active, tau_other, grip_other),
+            ArmId::Right => (tau_other, grip_other, *tau_active, grip_active),
+        };
+
+        let (dt, dual_post) = {
+            let mut sim = self.sim.lock().unwrap();
+            sim.step_dual(&tau_l, g_l, &tau_r, g_r);
+            let dt = sim.dt();
+            let d = sim.get_dual_proprio();
+            (dt, d)
+        };
+
+        let est_l = self.observers[0].update(&dual_post.left, &tau_l, dt);
+        let est_r = self.observers[1].update(&dual_post.right, &tau_r, dt);
+        self.hold_q[arm.index()] = dual_post.arm(arm).q;
+        self.step_counter += 1;
+
+        if self.step_counter % 8 == 0 {
+            self.publish_snapshot(Some(&dual_post));
+            if self.realtime_pacing {
+                let target = Duration::from_secs_f64((8.0 * dt) / 1.25);
+                let elapsed = self.last_step_pace.elapsed();
+                if elapsed < target {
+                    std::thread::sleep(target - elapsed);
+                }
+                self.last_step_pace = Instant::now();
+            }
+        }
+        // Record compact VLA telemetry at 20 Hz (every 25 steps at 500 Hz physics) when enabled
+        if let Some(log) = &mut self.telemetry_log {
+            if self.step_counter % 25 == 0 {
+                let status = self
+                    .snapshot
+                    .read()
+                    .map(|s| s.status_text.clone())
+                    .unwrap_or_default();
+                log.push(StepTelemetry {
+                    step_idx: self.step_counter,
+                    sim_time_s: dual_post.left.timestamp_s,
+                    dual_proprio: dual_post.clone(),
+                    action_grip: [g_l, g_r],
+                    active_arm: arm,
+                    status,
+                });
+            }
+        }
+
+        let (st_a, est_a) = match arm {
+            ArmId::Left => (dual_post.left.clone(), est_l),
+            ArmId::Right => (dual_post.right.clone(), est_r),
+        };
+        (st_a, est_a, dual_post)
+    }
+
+    pub fn compliant_hold(
+        &mut self,
+        arm: ArmId,
+        ms: f64,
+        grip_half_m: f64,
+        f_comp: Vector3<f64>,
+    ) -> (ProprioState, ForceEstimate) {
+        let mut dual = self.sim.lock().unwrap().get_dual_proprio();
+        let mut st = dual.arm(arm).clone();
+        let p_hold = st.ee_pos;
+        let r_hold = st.ee_rot;
+        let mut est = ForceEstimate::zero();
+        for _ in 0..self.steps_for_ms(ms) {
+            let v_des = (4.0 * (p_hold - st.ee_pos)).map(|c| c.clamp(-0.04, 0.04));
+            let tau = self.controllers[arm.index()].compute_torque(
+                &st,
+                v_des,
+                Vector3::new(95.0, 95.0, 105.0),
+                &r_hold,
+                f_comp,
+                68.0,
+                None,
+            );
+            let res = self.step_active_arm(arm, &tau, grip_half_m);
+            st = res.0;
+            est = res.1;
+            dual = res.2;
+            let _ = &dual;
+        }
+        (st, est)
+    }
+
+    /// Collision-aware smooth Cartesian transit for `arm` with live 3D planned-path overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transit_to(
+        &mut self,
+        arm: ArmId,
+        goal_pos: Vector3<f64>,
+        r_des: &Matrix3<f64>,
+        grip_half_m: f64,
+        max_speed: f64,
+        pos_tol: f64,
+        max_ms: f64,
+        f_comp: Vector3<f64>,
+        kp_ori: f64,
+        contact_abort_n: Option<f64>,
+    ) -> (PrimitiveEvent, ProprioState, ForceEstimate, f64, usize) {
+        let mut dual = self.sim.lock().unwrap().get_dual_proprio();
+        let mut st = dual.arm(arm).clone();
+        let start = st.ee_pos;
+
+        if let Ok(mut snap) = self.snapshot.write() {
+            let av = match arm {
+                ArmId::Left => &mut snap.viz.left,
+                ArmId::Right => &mut snap.viz.right,
+            };
+            av.planned_path.clear();
+            for k in 0..=16 {
+                let a = (k as f64) / 16.0;
+                let p = start * (1.0 - a) + goal_pos * a;
+                av.planned_path.push(Vec3::new(p.x as f32, p.y as f32, p.z as f32));
+            }
+            av.target_pos = Some(Vec3::new(goal_pos.x as f32, goal_pos.y as f32, goal_pos.z as f32));
+        }
+
+        let n_max = self.steps_for_ms(max_ms);
+        let min_check = self.steps_for_ms(45.0);
+        let mut peak_f = 0.0f64;
+        let mut est = ForceEstimate::zero();
+        let mut steps = 0usize;
+
+        for step in 0..n_max {
+            let err = goal_pos - st.ee_pos;
+            let dist = err.norm();
+            if dist <= pos_tol {
+                return (PrimitiveEvent::Success, st, est, peak_f, steps);
+            }
+            let spd = (4.2 * dist).clamp(0.045, max_speed);
+            let v_des = (err / dist.max(1e-9)) * spd;
+            let other_sp = &dual.arm(arm.other()).link_spheres;
+            let tau = self.controllers[arm.index()].compute_torque(
+                &st,
+                v_des,
+                Vector3::new(145.0, 145.0, 155.0),
+                r_des,
+                f_comp,
+                kp_ori,
+                Some(other_sp),
+            );
+            let res = self.step_active_arm(arm, &tau, grip_half_m);
+            st = res.0;
+            est = res.1;
+            dual = res.2;
+            steps += 1;
+
+            if est.ready && step > min_check {
+                let f_net = (est.ee_force_sustained + f_comp).norm();
+                peak_f = peak_f.max(f_net);
+                if let Some(lim) = contact_abort_n {
+                    if f_net >= lim {
+                        return (PrimitiveEvent::UnexpectedContact, st, est, peak_f, steps);
+                    }
+                }
+            }
+        }
+        let final_dist = (goal_pos - st.ee_pos).norm();
+        let ev = if final_dist <= pos_tol * 2.2 {
+            PrimitiveEvent::Success
+        } else {
+            PrimitiveEvent::Timeout
+        };
+        (ev, st, est, peak_f, steps)
+    }
+
+    /// Open `arm` gripper and smoothly retract it to its camera-clear side observation posture.
+    pub fn release_and_clear(&mut self, arm: ArmId) -> ExecutionResult {
+        self.set_status(format!("[{}] Returning to observation posture", arm.as_str()));
+        self.arm_states[arm.index()] = ArmGraspState::default();
+
+        let (mut st, _) = self.compliant_hold(arm, 90.0, 0.04, Vector3::zeros());
+        let lift_pt = Vector3::new(
+            st.ee_pos.x,
+            st.ee_pos.y,
+            (st.ee_pos.z + 0.12).max(self.table_z + 0.30).min(self.table_z + 0.42),
+        );
+        let (_, st_l, _, _, mut total_steps) =
+            self.transit_to(arm, lift_pt, &st.ee_rot, 0.04, 0.28, 0.018, 900.0, Vector3::zeros(), 55.0, None);
+        st = st_l;
+
+        let q_clear = SVector::<f64, 7>::from_column_slice(&arm.observation_q());
+        for _ in 0..self.steps_for_ms(950.0) {
+            if (q_clear - st.q).norm() < 0.04 && st.qdot.norm() < 0.06 {
+                break;
+            }
+            let mut tau = st.h_bias + 78.0 * (q_clear - st.q) - 16.0 * st.qdot;
+            for i in 0..7 {
+                tau[i] = tau[i].clamp(-PANDA_TORQUE_LIMIT[i], PANDA_TORQUE_LIMIT[i]);
+            }
+            let (s_new, _, _) = self.step_active_arm(arm, &tau, 0.04);
+            st = s_new;
+            total_steps += 1;
+        }
+        self.hold_q[arm.index()] = st.q;
+
+        if let Ok(mut snap) = self.snapshot.write() {
+            let av = match arm {
+                ArmId::Left => &mut snap.viz.left,
+                ArmId::Right => &mut snap.viz.right,
+            };
+            av.planned_path.clear();
+            av.target_pos = None;
+        }
+
+        ExecutionResult {
+            arm,
+            primitive: "release_and_clear".into(),
+            event: PrimitiveEvent::Success,
+            success: true,
+            message: format!("[{}] Released gripper and cleared camera view.", arm.as_str()),
+            jaw_width_mm: st.finger_width_m * 1000.0,
+            payload_n: 0.0,
+            peak_force_n: 0.0,
+            steps_taken: total_steps,
+        }
+    }
+}
