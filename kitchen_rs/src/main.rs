@@ -36,11 +36,11 @@ use std::time::Instant;
     about = "Native Rust + Apple Metal PBR Dual-Arm Full-Kitchen Robotics Simulator"
 )]
 struct Cli {
-    /// VLM backend for open-ended natural-language tasks: auto|gemini|vertex|openai|anthropic
+    /// VLM backend for open-ended tasks: auto|gemini|vertex|openai|anthropic|claude-cli
     #[arg(long, default_value = "auto")]
     backend: String,
 
-    /// Optional VLM model override (e.g. gemini-3.8-flash, gemini-4-argon, gpt-4o, claude-sonnet-4-6)
+    /// Optional VLM model override (e.g. gemini-3.8-flash, gpt-4o, claude-sonnet-4-6, sonnet)
     #[arg(long)]
     model: Option<String>,
 
@@ -509,5 +509,14 @@ mod tests {
         assert_eq!(dec.target_id, Some(5));
         assert_eq!(ArmId::nearest_for_y(0.25), ArmId::Left);
         assert_eq!(ArmId::nearest_for_y(-0.25), ArmId::Right);
+
+        // Parallel dual-arm decision + Claude CLI stream-json extraction
+        let stream = "{\"type\":\"system\",\"subtype\":\"init\"}\n\
+                      {\"type\":\"result\",\"result\":\"{\\\"mode\\\":\\\"parallel\\\",\\\"reasoning\\\":\\\"Grasp tea bag and knob together\\\",\\\"left_action\\\":{\\\"primitive\\\":\\\"approach_and_grasp\\\",\\\"target_id\\\":2},\\\"right_action\\\":{\\\"primitive\\\":\\\"approach_and_grasp\\\",\\\"target_id\\\":6}}\"}\n";
+        let extracted = crate::agent::vlm::extract_claude_cli_stream_text(stream).expect("extract stream-json");
+        let pdec = parse_decision_json(&extracted).expect("parse parallel decision");
+        assert_eq!(pdec.mode.as_deref(), Some("parallel"));
+        assert_eq!(pdec.left_action.as_ref().unwrap().target_id, Some(2));
+        assert_eq!(pdec.right_action.as_ref().unwrap().target_id, Some(6));
     }
 }

@@ -1,4 +1,11 @@
-//! Native Rust Multi-Provider VLM Client (Google AI Studio Gemini, Vertex AI Gemini, OpenAI, Anthropic).
+//! Native Rust Multi-Provider VLM Client:
+//! Google AI Studio Gemini, Vertex AI Gemini, OpenAI, Anthropic Messages API, and
+//! Official Claude Code CLI (`--backend claude-cli`, supporting `CLAUDE_CODE_OAUTH_TOKEN` / `sk-ant-oat01-...`).
+//!
+//! Sends 3 calibrated live Metal camera views per decision:
+//! - Image 1: Overhead camera with `[0..1000]` grid + Set-of-Mark `[id]` badges
+//! - Image 2: 3/4 Perspective kitchen view (heights, burner glow, steam, fridge glass interior)
+//! - Image 3: Active wrist camera (`left_wrist_cam` / `right_wrist_cam` for inside-appliance inspection)
 
 use crate::perception::som::SoMDetection;
 use anyhow::{Result, bail};
@@ -6,50 +13,65 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
-pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop bimanual robotic physical reasoning controller operating TWO 7-DoF Franka Panda arms ("left" and "right") in a full realistic 1.48 m kitchen.
-- "left" arm (base at y=+0.34) owns the left side (y > 0): sliding tea drawer, hinged spice cabinet, mini-fridge, sink & working faucet tap, crimson tea bag, sugar cube, and shares the central terracotta tea mug & cutting board.
-- "right" arm (base at y=-0.34) owns the right side (y < 0): 2-burner induction stove + dual rotary knobs, boiling brushed-steel kettle, porcelain milk pitcher, microwave, and shares the central terracotta tea mug & cutting board.
-You NEVER output millimeter coordinates — choose "arm": "left"|"right"|"auto", a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000], plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF grasp poses.
+pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop bimanual robotic physical reasoning controller operating TWO 7-DoF Franka Panda arms ("left" and "right") in a full realistic 1.48 m sculpted 3D kitchen.
+- "left" arm (base at y=+0.34) owns the left zone (y > 0): sliding wooden tea drawer, hinged spice cabinet, glass-front mini-fridge (with visible chilled milk bottle inside), stainless sink & curved gooseneck faucet tap, sage ceramic bowl, crimson tea bag, white sugar cube, and shares the central terracotta porcelain mug & walnut cutting board (green apple + butter).
+- "right" arm (base at y=-0.34) owns the right zone (y < 0): 2-burner induction stove + dual rotary knobs, brushed-steel gooseneck kettle, cast-iron skillet on rear burner, glazed porcelain milk carafe, tea canister, glass-front countertop microwave, and shares the central terracotta mug & cutting board.
+You NEVER output millimeter coordinates — choose a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000], plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF poses.
 
-AVAILABLE PRIMITIVES:
+EXECUTION MODES:
+- "mode": "single"   -> Execute one primitive on "arm": "left"|"right"|"auto".
+- "mode": "parallel" -> Execute "left_action" AND "right_action" simultaneously (e.g. parallel dual-arm grasping or simultaneous clearing).
+- "mode": "bimanual" -> Execute a cooperative two-arm skill where both arms actively assist each other!
+
+SINGLE-ARM PRIMITIVES:
 1. "approach_and_grasp":
-   Grasp an object or handle cleanly with "arm" ("left"|"right"|"auto").
-   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]),
-             "affordance_type": "body_pinch"|"top_grasp"|"handle_pull"
+   Required: ("target_id" OR "box_yxyx"), "affordance_type": "body_pinch"|"top_grasp"|"handle_pull"
    Optional: "direction": "+x"|"-x"|"+y"|"-y"|"-z", "params": {"max_grip_force": 45.0}
 2. "guarded_transport_and_place":
-   Lift held object with "arm", transit collision-free, and place gently flat onto a surface or into a mug.
-   Set "params": {"invert": true} to flip a cup/object 180 degrees upside down in clear air before placing.
-   Set "params": {"use_free_slot": true} to place onto an onboard verified clear countertop spot.
-   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax] OR "params": {"use_free_slot": true}),
-             "affordance_type": "flat_surface"
+   Required: ("target_id" OR "box_yxyx" OR "params": {"use_free_slot": true}), "affordance_type": "flat_surface"
    Optional: "params": {"upright_lock": true, "touchdown_force": 2.0, "release_on_place": true, "invert": false, "use_free_slot": false}
-3. "constrained_slide":
-   Pull or push a grasped sliding drawer handle along a world axis ("+x"|"-x"|"+y"|"-y").
-   Required: "direction", "params": {"distance": 0.13, "max_force": 20.0, "release_at_end": true}
-4. "constrained_hinge":
-   Twist a grasped rotary stove knob or sink faucet valve ("radius_hint_m": 0.0, "hinge_axis": "+z", "sweep_angle_rad": 1.6 for ON or -1.6 for OFF)
-   OR swing a grasped hinged fridge/microwave/cabinet door ("radius_hint_m": 0.11, "hinge_axis": "-z", "direction": "-y", "sweep_angle_rad": 1.2).
-5. "pivot_and_pour":
-   Move held kettle or milk pitcher above the receiving mug and execute fixed-lip spout-pivot pouring!
-   Required: ("target_id": <int> OR "box_yxyx": [ymin, xmin, ymax, xmax]) (target mug!),
-             "params": {"angle_rad": 2.22}
-6. "release_and_clear": Open gripper on "arm" and retract it to clear overhead view.
-7. "DONE": Visually verified that EVERY part of the user's goal is complete in the CURRENT images.
-8. "FAIL": Physically impossible.
+3. "constrained_slide": Pull/push grasped sliding drawer handle along "direction" ("+x"|"-x"|"+y"|"-y"), "params": {"distance": 0.13, "max_force": 20.0, "release_at_end": true}.
+4. "constrained_hinge": Twist grasped stove knob/faucet valve ("radius_hint_m": 0.0, "hinge_axis": "+z", "sweep_angle_rad": 1.65) OR swing grasped fridge/microwave/cabinet door ("radius_hint_m": 0.13, "hinge_axis": "-z", "direction": "-x", "sweep_angle_rad": 1.35).
+5. "pivot_and_pour": Single-arm fixed-lip spout-pivot pour into mug ("target_id" OR "box_yxyx" of mug, "params": {"angle_rad": 2.22}).
+6. "release_and_clear": Open gripper on "arm" and retract clear of overhead camera.
+7. "release_and_clear_both": Open BOTH grippers and retract BOTH arms simultaneously.
+
+COOPERATIVE BIMANUAL SKILLS ("mode": "bimanual"):
+8. "bimanual_stabilize_and_pour":
+   One arm ("arm": pouring arm) executes spout-pivot pouring of kettle/milk carafe while the sibling arm simultaneously steadies the porcelain mug!
+   Required: ("target_id" OR "box_yxyx" of receiving mug), "params": {"angle_rad": 2.22}
+9. "bimanual_handoff":
+   Cross-counter handoff in the shared center zone (e.g., left arm hands chilled bottle or tea item to right arm).
+   Required: "params": {"from_arm": "left"|"right", "to_arm": "right"|"left"}
+10. "bimanual_open_and_retrieve":
+   One arm opens & holds a fridge/microwave/cabinet door open while the other arm reaches inside to grasp an item, then closes the door!
+   Required: "arm": door arm, ("target_id" OR "box_yxyx" of door handle),
+             "params": {"item_target_id": <int> or "item_box_yxyx": [...], "hinge_axis": "-z", "door_angle_rad": 1.35, "door_radius_m": 0.13}
+11. "bimanual_two_hand_carry":
+   Both arms grasp opposite sides/handles of a wide pan/skillet/board and carry it level to a target surface.
+   Required: ("target_id" OR "box_yxyx" of destination),
+             "params": {"left_box_yxyx": [...], "right_box_yxyx": [...]} (or "left_target_id", "right_target_id")
+
+TERMINAL STATES:
+- "DONE": Visually verified that EVERY part of the user's goal is complete in the CURRENT images.
+- "FAIL": Physically impossible.
 
 Respond with STRICT JSON ONLY (no markdown fences):
 {
   "reasoning": "<concise visual + physical reasoning>",
+  "mode": "single"|"parallel"|"bimanual",
   "arm": "left"|"right"|"auto",
   "primitive": "<primitive name>",
   "target_id": <int> or null,
   "box_yxyx": [ymin, xmin, ymax, xmax] or null,
   "affordance_type": "body_pinch"|"top_grasp"|"handle_pull"|"flat_surface"|null,
   "direction": "+x"|"-x"|"+y"|"-y"|"+z"|"-z"|null,
-  "params": {}
+  "params": {},
+  "left_action": null,
+  "right_action": null
 }"#;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,7 +79,10 @@ pub struct VlmDecision {
     #[serde(default)]
     pub reasoning: String,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
     pub arm: Option<String>,
+    #[serde(default)]
     pub primitive: String,
     #[serde(default)]
     pub target_id: Option<usize>,
@@ -69,6 +94,10 @@ pub struct VlmDecision {
     pub direction: Option<String>,
     #[serde(default)]
     pub params: HashMap<String, Value>,
+    #[serde(default)]
+    pub left_action: Option<Box<VlmDecision>>,
+    #[serde(default)]
+    pub right_action: Option<Box<VlmDecision>>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +106,7 @@ pub enum VlmProvider {
     Vertex { project: String, location: String, api_key: Option<String>, model: String },
     OpenAi { api_key: String, base_url: String, model: String },
     Anthropic { api_key: String, model: String },
+    ClaudeCli { bin_path: String, model: String, oauth_token: Option<String> },
 }
 
 impl VlmProvider {
@@ -86,6 +116,7 @@ impl VlmProvider {
             VlmProvider::Vertex { model, .. } => format!("vertex:{model}"),
             VlmProvider::OpenAi { model, .. } => format!("openai:{model}"),
             VlmProvider::Anthropic { model, .. } => format!("anthropic:{model}"),
+            VlmProvider::ClaudeCli { model, .. } => format!("claude-cli:{model}"),
         }
     }
 
@@ -139,8 +170,22 @@ impl VlmProvider {
                 .unwrap_or_else(|| "gpt-4o".into());
             Some(VlmProvider::OpenAi { api_key: key, base_url: base, model })
         };
-        let try_anthropic = || -> Option<Self> {
+        let try_claude_cli = || -> Option<Self> {
+            let bin_path = locate_claude_cli()?;
+            let oauth_token = env_opt(&["CLAUDE_CODE_OAUTH_TOKEN"]).or_else(|| {
+                env_opt(&["ANTHROPIC_API_KEY"]).filter(|k| k.starts_with("sk-ant-oat"))
+            });
+            let model = model_override
+                .clone()
+                .or_else(|| env_opt(&["CLAUDE_CLI_MODEL", "ANTHROPIC_MODEL"]))
+                .unwrap_or_else(|| "sonnet".into());
+            Some(VlmProvider::ClaudeCli { bin_path, model, oauth_token })
+        };
+        let try_anthropic_api = || -> Option<Self> {
             let key = env_opt(&["ANTHROPIC_API_KEY"])?;
+            if key.starts_with("sk-ant-oat") {
+                return None; // OAuth subscription tokens route cleanly via ClaudeCli!
+            }
             let model = model_override
                 .clone()
                 .or_else(|| env_opt(&["ANTHROPIC_MODEL"]))
@@ -152,22 +197,41 @@ impl VlmProvider {
             "gemini" => try_gemini().ok_or_else(|| anyhow::anyhow!("Set GEMINI_API_KEY in .env or environment for --backend gemini.")),
             "vertex" => try_vertex().ok_or_else(|| anyhow::anyhow!("Configure gcloud ADC + GOOGLE_CLOUD_PROJECT or VERTEX_API_KEY for --backend vertex.")),
             "openai" => try_openai().ok_or_else(|| anyhow::anyhow!("Set OPENAI_API_KEY for --backend openai.")),
-            "anthropic" => try_anthropic().ok_or_else(|| anyhow::anyhow!("Set ANTHROPIC_API_KEY for --backend anthropic.")),
+            "claude-cli" | "claude" => try_claude_cli().ok_or_else(|| anyhow::anyhow!("Claude Code CLI (`claude`) not found in PATH or /opt/homebrew/bin/claude.")),
+            "anthropic" => {
+                if let Some(p) = try_anthropic_api() {
+                    Ok(p)
+                } else if let Some(key) = env_opt(&["ANTHROPIC_API_KEY"]) {
+                    if key.starts_with("sk-ant-oat") {
+                        if let Some(cli) = try_claude_cli() {
+                            println!("[VLM] Detected Claude OAuth token (sk-ant-oat...); routing via official Claude Code CLI.");
+                            return Ok(cli);
+                        }
+                        bail!("ANTHROPIC_API_KEY starts with sk-ant-oat... (Claude subscription OAuth token). Install `claude` CLI and use --backend claude-cli, or supply an sk-ant-api03-... Console API key.");
+                    }
+                    bail!("Failed to initialize Anthropic backend.")
+                } else {
+                    bail!("Set ANTHROPIC_API_KEY for --backend anthropic (or use --backend claude-cli).")
+                }
+            }
             "auto" => {
                 try_gemini()
                     .or_else(try_vertex)
-                    .or_else(try_anthropic)
+                    .or_else(try_anthropic_api)
+                    .or_else(try_claude_cli)
                     .or_else(try_openai)
-                    .ok_or_else(|| anyhow::anyhow!("No VLM API key found. Add GEMINI_API_KEY (or OPENAI_API_KEY / ANTHROPIC_API_KEY) to .env, or run with --demo-tea!"))
+                    .ok_or_else(|| anyhow::anyhow!("No VLM backend found. Add GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY, log into `claude` CLI, or run with --demo-tea!"))
             }
-            other => bail!("Unknown VLM backend: {other}. Use auto|gemini|vertex|openai|anthropic."),
+            other => bail!("Unknown VLM backend: {other}. Use auto|gemini|vertex|openai|anthropic|claude-cli."),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn decide_next_action(
         &self,
         overhead_png: &[u8],
         front_png: &[u8],
+        wrist_png: Option<(&[u8], &str)>,
         task: &str,
         thermal_summary: &str,
         proprio_summary: &str,
@@ -176,12 +240,12 @@ impl VlmProvider {
     ) -> Result<VlmDecision> {
         let user_text = format!(
             "TASK: {task}\n\
-             IMAGE AXES: In Image 1 (overhead), +X is down-screen (toward backsplash), +Y is right-screen (toward cabinets/sink), -Y is left-screen (toward induction stove).\n\
+             IMAGE AXES: In Image 1 (overhead), +X is down-screen (toward backsplash), +Y is right-screen (toward cabinets/sink/fridge), -Y is left-screen (toward induction stove/microwave).\n\
              KITCHEN STATE: {thermal_summary}\n\
              ROBOT PROPRIOCEPTION: {proprio_summary}\n\
              SET-OF-MARK DETECTIONS (Image 1): {}\n\
              RECENT HISTORY:\n{}\n\
-             Output STRICT JSON for the single next action:",
+             Output STRICT JSON for the next action (single, parallel, or cooperative bimanual):",
             serde_json::to_string(som_dets)?,
             if history.is_empty() {
                 "  (none yet)".to_string()
@@ -192,23 +256,45 @@ impl VlmProvider {
 
         let b64_over = base64::engine::general_purpose::STANDARD.encode(overhead_png);
         let b64_front = base64::engine::general_purpose::STANDARD.encode(front_png);
+        let b64_wrist = wrist_png.map(|(bytes, label)| {
+            (base64::engine::general_purpose::STANDARD.encode(bytes), label)
+        });
 
         let raw = match self {
             VlmProvider::Gemini { api_key, model } => {
-                call_gemini_studio(api_key, model, &b64_over, &b64_front, &user_text)?
+                call_gemini_studio(api_key, model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::Vertex { project, location, api_key, model } => {
-                call_vertex_gemini(project, location, api_key.as_deref(), model, &b64_over, &b64_front, &user_text)?
+                call_vertex_gemini(project, location, api_key.as_deref(), model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::OpenAi { api_key, base_url, model } => {
-                call_openai(api_key, base_url, model, &b64_over, &b64_front, &user_text)?
+                call_openai(api_key, base_url, model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
             VlmProvider::Anthropic { api_key, model } => {
-                call_anthropic(api_key, model, &b64_over, &b64_front, &user_text)?
+                call_anthropic(api_key, model, &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+            }
+            VlmProvider::ClaudeCli { bin_path, model, oauth_token } => {
+                call_claude_cli(bin_path, model, oauth_token.as_deref(), &b64_over, &b64_front, b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
             }
         };
         parse_decision_json(&raw)
     }
+}
+
+fn locate_claude_cli() -> Option<String> {
+    for candidate in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+        if std::path::Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    let out = Command::new("which").arg("claude").output().ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
 }
 
 fn detect_gcloud_project() -> Option<String> {
@@ -257,7 +343,14 @@ fn extract_gemini_text(body: &Value) -> Result<String> {
     bail!("No text part in Gemini response")
 }
 
-fn call_gemini_studio(api_key: &str, primary_model: &str, b64_over: &str, b64_front: &str, user_text: &str) -> Result<String> {
+fn call_gemini_studio(
+    api_key: &str,
+    primary_model: &str,
+    b64_over: &str,
+    b64_front: &str,
+    wrist: Option<(&str, &str)>,
+    user_text: &str,
+) -> Result<String> {
     let fallbacks = ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"];
     let mut cands = vec![primary_model.to_string()];
     for f in fallbacks {
@@ -265,6 +358,18 @@ fn call_gemini_studio(api_key: &str, primary_model: &str, b64_over: &str, b64_fr
             cands.push(f.to_string());
         }
     }
+    let mut parts = vec![
+        json!({"text": "Image 1 (Calibrated Overhead Camera with [0..1000] grid & Set-of-Mark badges):"}),
+        json!({"inline_data": {"mime_type": "image/png", "data": b64_over}}),
+        json!({"text": "Image 2 (3/4 Perspective Kitchen View showing heights, stove glow, steam & glass fridge):"}),
+        json!({"inline_data": {"mime_type": "image/png", "data": b64_front}}),
+    ];
+    if let Some((b64_w, lbl)) = wrist {
+        parts.push(json!({"text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64_w}}));
+    }
+    parts.push(json!({"text": user_text}));
+
     let mut last_err = String::new();
     for m in cands {
         let url = format!(
@@ -272,16 +377,7 @@ fn call_gemini_studio(api_key: &str, primary_model: &str, b64_over: &str, b64_fr
         );
         let payload = json!({
             "system_instruction": {"parts": [{"text": KITCHEN_SYSTEM_PROMPT}]},
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    {"text": "Image 1 (Calibrated Overhead Camera with [0..1000] grid & Set-of-Mark badges):"},
-                    {"inline_data": {"mime_type": "image/png", "data": b64_over}},
-                    {"text": "Image 2 (3/4 Perspective Kitchen View showing heights, stove glow, steam & drawers):"},
-                    {"inline_data": {"mime_type": "image/png", "data": b64_front}},
-                    {"text": user_text}
-                ]
-            }],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "temperature": 0.1,
                 "maxOutputTokens": 4096,
@@ -306,6 +402,7 @@ fn call_gemini_studio(api_key: &str, primary_model: &str, b64_over: &str, b64_fr
     bail!("Gemini API failed ({last_err})")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_vertex_gemini(
     project: &str,
     location: &str,
@@ -313,21 +410,25 @@ fn call_vertex_gemini(
     primary_model: &str,
     b64_over: &str,
     b64_front: &str,
+    wrist: Option<(&str, &str)>,
     user_text: &str,
 ) -> Result<String> {
     let token = get_gcloud_token();
+    let mut parts = vec![
+        json!({"text": "Image 1 (Overhead with [0..1000] grid & Set-of-Mark badges):"}),
+        json!({"inlineData": {"mimeType": "image/png", "data": b64_over}}),
+        json!({"text": "Image 2 (3/4 Perspective Kitchen View):"}),
+        json!({"inlineData": {"mimeType": "image/png", "data": b64_front}}),
+    ];
+    if let Some((b64_w, lbl)) = wrist {
+        parts.push(json!({"text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        parts.push(json!({"inlineData": {"mimeType": "image/png", "data": b64_w}}));
+    }
+    parts.push(json!({"text": user_text}));
+
     let payload = json!({
         "systemInstruction": {"parts": [{"text": KITCHEN_SYSTEM_PROMPT}]},
-        "contents": [{
-            "role": "user",
-            "parts": [
-                {"text": "Image 1 (Overhead with [0..1000] grid & Set-of-Mark badges):"},
-                {"inlineData": {"mimeType": "image/png", "data": b64_over}},
-                {"text": "Image 2 (3/4 Perspective Kitchen View):"},
-                {"inlineData": {"mimeType": "image/png", "data": b64_front}},
-                {"text": user_text}
-            ]
-        }],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.1,
             "maxOutputTokens": 4096,
@@ -360,22 +461,36 @@ fn call_vertex_gemini(
     extract_gemini_text(&body)
 }
 
-fn call_openai(api_key: &str, base_url: &str, model: &str, b64_over: &str, b64_front: &str, user_text: &str) -> Result<String> {
+fn call_openai(
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    b64_over: &str,
+    b64_front: &str,
+    wrist: Option<(&str, &str)>,
+    user_text: &str,
+) -> Result<String> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut content = vec![
+        json!({"type": "text", "text": "Image 1 (Overhead):"}),
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_over}")}}),
+        json!({"type": "text", "text": "Image 2 (3/4 Kitchen View):"}),
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_front}")}}),
+    ];
+    if let Some((b64_w, lbl)) = wrist {
+        content.push(json!({"type": "text", "text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_w}")}}));
+    }
+    content.push(json!({"type": "text", "text": user_text}));
+
     let payload = json!({
         "model": model,
         "temperature": 0.1,
-        "max_tokens": 1200,
+        "max_tokens": 1400,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": KITCHEN_SYSTEM_PROMPT},
-            {"role": "user", "content": [
-                {"type": "text", "text": "Image 1 (Overhead):"},
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_over}")}},
-                {"type": "text", "text": "Image 2 (3/4 Kitchen View):"},
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_front}")}},
-                {"type": "text", "text": user_text}
-            ]}
+            {"role": "user", "content": content}
         ]
     });
     let mut resp = ureq::post(&url)
@@ -388,46 +503,179 @@ fn call_openai(api_key: &str, base_url: &str, model: &str, b64_over: &str, b64_f
         .ok_or_else(|| anyhow::anyhow!("OpenAI response missing content"))
 }
 
-fn call_anthropic(api_key: &str, model: &str, b64_over: &str, b64_front: &str, user_text: &str) -> Result<String> {
-    let payload = json!({
-        "model": model,
-        "max_tokens": 1200,
-        "temperature": 0.1,
-        "system": KITCHEN_SYSTEM_PROMPT,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Image 1 (Overhead):"},
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_over}},
-                {"type": "text", "text": "Image 2 (3/4 Kitchen View):"},
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_front}},
-                {"type": "text", "text": user_text}
-            ]
-        }]
-    });
-    let mut resp = ureq::post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .send_json(&payload)?;
-    let body: Value = resp.body_mut().read_json()?;
-    body["content"][0]["text"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow::anyhow!("Anthropic response missing text"))
+fn build_anthropic_content(
+    b64_over: &str,
+    b64_front: &str,
+    wrist: Option<(&str, &str)>,
+    user_text: &str,
+) -> Vec<Value> {
+    let mut content = vec![
+        json!({"type": "text", "text": "Image 1 (Overhead with [0..1000] grid & Set-of-Mark badges):"}),
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_over}}),
+        json!({"type": "text", "text": "Image 2 (3/4 Perspective Kitchen View):"}),
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_front}}),
+    ];
+    if let Some((b64_w, lbl)) = wrist {
+        content.push(json!({"type": "text", "text": format!("Image 3 (Active Wrist Camera: {lbl}):")}));
+        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_w}}));
+    }
+    content.push(json!({"type": "text", "text": user_text}));
+    content
 }
 
-pub fn parse_decision_json(raw: &str) -> Result<VlmDecision> {
-    let trimmed = raw.trim();
-    let start = trimmed
-        .find('{')
-        .ok_or_else(|| anyhow::anyhow!("VLM output missing JSON object: {}", &trimmed[..trimmed.len().min(200)]))?;
-    let end = trimmed
-        .rfind('}')
-        .ok_or_else(|| anyhow::anyhow!("VLM output missing closing brace"))?;
-    let slice = &trimmed[start..=end];
-    let val: Value = serde_json::from_str(slice)?;
-    let mut dec: VlmDecision = serde_json::from_value(val.clone())?;
-    // Hoist common top-level param aliases cleanly
+fn call_anthropic(
+    api_key: &str,
+    primary_model: &str,
+    b64_over: &str,
+    b64_front: &str,
+    wrist: Option<(&str, &str)>,
+    user_text: &str,
+) -> Result<String> {
+    let content = build_anthropic_content(b64_over, b64_front, wrist, user_text);
+    let fallbacks = ["claude-sonnet-4-6", "claude-3-7-sonnet-latest"];
+    let mut cands = vec![primary_model.to_string()];
+    for f in fallbacks {
+        if f != primary_model {
+            cands.push(f.to_string());
+        }
+    }
+    let mut last_err = String::new();
+    for m in cands {
+        let payload = json!({
+            "model": m,
+            "max_tokens": 1400,
+            "temperature": 0.1,
+            "system": KITCHEN_SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": content}]
+        });
+        match ureq::post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .send_json(&payload)
+        {
+            Ok(mut resp) => {
+                let body: Value = resp.body_mut().read_json()?;
+                return body["content"][0]["text"]
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| anyhow::anyhow!("Anthropic response missing text"));
+            }
+            Err(e) => {
+                last_err = format!("model={m}: {e}");
+                if e.to_string().contains("404") || e.to_string().contains("529") {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    bail!("Anthropic Messages API failed ({last_err})")
+}
+
+/// Official headless Claude Code CLI multimodal adapter (`--input-format stream-json --output-format stream-json`).
+fn call_claude_cli(
+    bin_path: &str,
+    model: &str,
+    oauth_token: Option<&str>,
+    b64_over: &str,
+    b64_front: &str,
+    wrist: Option<(&str, &str)>,
+    user_text: &str,
+) -> Result<String> {
+    let content = build_anthropic_content(b64_over, b64_front, wrist, user_text);
+    let stdin_line = serde_json::to_string(&json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content
+        }
+    }))?;
+
+    let mut cmd = Command::new(bin_path);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--system-prompt",
+        KITCHEN_SYSTEM_PROMPT,
+        "--model",
+        model,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    // Ensure OAuth subscription tokens use the documented CLAUDE_CODE_OAUTH_TOKEN env var
+    // instead of leaking into ANTHROPIC_API_KEY.
+    if let Some(tok) = oauth_token {
+        cmd.env_remove("ANTHROPIC_API_KEY");
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "claude CLI failed (code {:?}): {} {}",
+            output.status.code(),
+            stderr.trim(),
+            &stdout[..stdout.len().min(300)]
+        );
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    extract_claude_cli_stream_text(&stdout_str)
+}
+
+pub fn extract_claude_cli_stream_text(stream_jsonl: &str) -> Result<String> {
+    let mut final_result: Option<String> = None;
+    let mut assistant_chunks = String::new();
+    for line in stream_jsonl.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(l) {
+            if v.get("type").and_then(|t| t.as_str()) == Some("result") {
+                if let Some(r) = v.get("result").and_then(|s| s.as_str()) {
+                    if !r.trim().is_empty() {
+                        final_result = Some(r.to_string());
+                    }
+                }
+            } else if v.get("type").and_then(|t| t.as_str()) == Some("assistant") {
+                if let Some(arr) = v["message"]["content"].as_array() {
+                    for blk in arr {
+                        if let Some(txt) = blk.get("text").and_then(|s| s.as_str()) {
+                            assistant_chunks.push_str(txt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(res) = final_result {
+        return Ok(res);
+    }
+    if !assistant_chunks.trim().is_empty() {
+        return Ok(assistant_chunks);
+    }
+    Ok(stream_jsonl.to_string())
+}
+
+fn hoist_top_level_params(val: &Value, dec: &mut VlmDecision) {
     for key in [
         "invert",
         "flip",
@@ -444,6 +692,17 @@ pub fn parse_decision_json(raw: &str) -> Result<VlmDecision> {
         "sweep_angle_rad",
         "radius_hint_m",
         "angle_rad",
+        "from_arm",
+        "to_arm",
+        "handoff_xyz",
+        "item_target_id",
+        "item_box_yxyx",
+        "door_angle_rad",
+        "door_radius_m",
+        "left_target_id",
+        "right_target_id",
+        "left_box_yxyx",
+        "right_box_yxyx",
     ] {
         if let Some(v) = val.get(key) {
             if !v.is_null() && !dec.params.contains_key(key) {
@@ -456,5 +715,25 @@ pub fn parse_decision_json(raw: &str) -> Result<VlmDecision> {
     {
         dec.params.insert("invert".into(), Value::Bool(true));
     }
+    if let (Some(lv), Some(la)) = (val.get("left_action"), dec.left_action.as_mut()) {
+        hoist_top_level_params(lv, la);
+    }
+    if let (Some(rv), Some(ra)) = (val.get("right_action"), dec.right_action.as_mut()) {
+        hoist_top_level_params(rv, ra);
+    }
+}
+
+pub fn parse_decision_json(raw: &str) -> Result<VlmDecision> {
+    let trimmed = raw.trim();
+    let start = trimmed
+        .find('{')
+        .ok_or_else(|| anyhow::anyhow!("VLM output missing JSON object: {}", &trimmed[..trimmed.len().min(200)]))?;
+    let end = trimmed
+        .rfind('}')
+        .ok_or_else(|| anyhow::anyhow!("VLM output missing closing brace"))?;
+    let slice = &trimmed[start..=end];
+    let val: Value = serde_json::from_str(slice)?;
+    let mut dec: VlmDecision = serde_json::from_value(val.clone())?;
+    hoist_top_level_params(&val, &mut dec);
     Ok(dec)
 }

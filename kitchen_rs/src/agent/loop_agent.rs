@@ -1,8 +1,9 @@
-//! Closed-Loop Dual-Arm VLM Agent + Optional LeRobot VLA Episode Recorder Integration.
+//! Closed-Loop Dual-Arm VLM Agent (Single-Arm, Parallel Dual-Arm, & Cooperative Bimanual Skills)
+//! + Active Wrist Camera Inspection + Optional LeRobot VLA Episode Recorder Integration.
 
 use crate::agent::vlm::{VlmDecision, VlmProvider};
 use crate::control::motion::DualArmController;
-use crate::control::types::{ExecutionResult, PrimitiveEvent};
+use crate::control::types::{ExecutionResult, GraspPose6D, PrimitiveEvent};
 use crate::dataset::recorder::EpisodeRecorder;
 use crate::perception::affordance::{find_free_placement_slot, parse_direction_hint, synthesize_pose_from_box};
 use crate::perception::projection::estimate_table_z;
@@ -11,12 +12,14 @@ use crate::physics::types::{ArmId, DualArmProprio};
 use crate::render::engine::{KitchenRenderer, RgbdFrame};
 use anyhow::Result;
 use nalgebra::Vector3;
+use serde_json::Value;
 use std::time::Instant;
 
 pub struct ClosedLoopKitchenAgent {
     pub ctrl: DualArmController,
     pub offscreen_gpu: KitchenRenderer,
     pub recorder: Option<EpisodeRecorder>,
+    last_active_arm: ArmId,
 }
 
 impl ClosedLoopKitchenAgent {
@@ -29,6 +32,7 @@ impl ClosedLoopKitchenAgent {
             ctrl,
             offscreen_gpu,
             recorder,
+            last_active_arm: ArmId::Right,
         }
     }
 
@@ -75,16 +79,29 @@ impl ClosedLoopKitchenAgent {
             let all_spheres = dual.all_link_spheres();
             let rgbd_over = self.capture_camera_rgbd("overhead_cam")?;
             let rgbd_front = self.capture_camera_rgbd("front_cam")?;
+            let hold_l = self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m);
+            let hold_r = self.ctrl.is_holding_object(ArmId::Right, dual.right.finger_width_m);
+
+            // Pick active wrist camera (prefer holding arm or last active arm) for close-up inspection!
+            let wrist_arm = if hold_l && !hold_r {
+                ArmId::Left
+            } else if hold_r && !hold_l {
+                ArmId::Right
+            } else {
+                self.last_active_arm
+            };
+            let wrist_cam_name = wrist_arm.wrist_cam_name();
+            let rgbd_wrist = self.capture_camera_rgbd(wrist_cam_name)?;
+
             let table_z = estimate_table_z(&rgbd_over, &all_spheres);
             self.ctrl.table_z = table_z;
 
             let dets = extract_som_detections(&rgbd_over, &all_spheres, table_z);
             let over_png = encode_annotated_png(&rgbd_over.rgb, rgbd_over.width, rgbd_over.height, Some(&dets))?;
             let front_png = encode_annotated_png(&rgbd_front.rgb, rgbd_front.width, rgbd_front.height, None)?;
+            let wrist_png = encode_annotated_png(&rgbd_wrist.rgb, rgbd_wrist.width, rgbd_wrist.height, None)?;
 
             let thermal_str = self.ctrl.snapshot.read().unwrap().thermal.summary_line();
-            let hold_l = self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m);
-            let hold_r = self.ctrl.is_holding_object(ArmId::Right, dual.right.finger_width_m);
             let proprio_str = format!(
                 "LEFT: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | RIGHT: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={}",
                 dual.left.ee_pos.x, dual.left.ee_pos.y, dual.left.ee_pos.z, dual.left.finger_width_m * 1000.0, hold_l,
@@ -92,10 +109,15 @@ impl ClosedLoopKitchenAgent {
             );
 
             self.ctrl.set_status(format!("[T{turn}] Querying {}...", provider.display_name()));
-            println!("[T{turn}] THINKING  | {} ({} SoM objects)...", provider.display_name(), dets.len());
+            println!(
+                "[T{turn}] THINKING  | {} ({} SoM objects, wrist={wrist_cam_name})...",
+                provider.display_name(),
+                dets.len()
+            );
             let dec = provider.decide_next_action(
                 &over_png,
                 &front_png,
+                Some((&wrist_png, wrist_cam_name)),
                 task,
                 &thermal_str,
                 &proprio_str,
@@ -104,13 +126,13 @@ impl ClosedLoopKitchenAgent {
             )?;
 
             println!(
-                "[T{turn}] PLAN      | arm={} prim={} id={:?} aff={:?} dir={:?} params={:?}",
+                "[T{turn}] PLAN      | mode={} arm={} prim={} id={:?} aff={:?} dir={:?}",
+                dec.mode.as_deref().unwrap_or("single"),
                 dec.arm.as_deref().unwrap_or("auto"),
                 dec.primitive,
                 dec.target_id,
                 dec.affordance_type,
                 dec.direction,
-                dec.params
             );
             println!("     REASONING | {}", dec.reasoning);
 
@@ -128,6 +150,7 @@ impl ClosedLoopKitchenAgent {
             }
 
             let res = self.execute_decision(&dec, &rgbd_over, &dets, &dual, table_z);
+            self.last_active_arm = res.arm;
             println!(
                 "[T{turn}] RESULT    | [{}] {} -> {}: {}",
                 res.arm.as_str(),
@@ -138,7 +161,7 @@ impl ClosedLoopKitchenAgent {
             history.push(format!(
                 "T{turn}: [{}] {} id={:?} -> {} ({})",
                 res.arm.as_str(),
-                dec.primitive,
+                if dec.primitive.is_empty() { dec.mode.as_deref().unwrap_or("parallel") } else { &dec.primitive },
                 dec.target_id,
                 res.event.as_str(),
                 res.message
@@ -155,10 +178,13 @@ impl ClosedLoopKitchenAgent {
             Some("right") | Some("r") => return ArmId::Right,
             _ => {}
         }
-        // For primitives acting on a currently held object, pick the arm that is holding something!
         if matches!(
             dec.primitive.as_str(),
-            "guarded_transport_and_place" | "pivot_and_pour" | "constrained_slide" | "constrained_hinge"
+            "guarded_transport_and_place"
+                | "pivot_and_pour"
+                | "bimanual_stabilize_and_pour"
+                | "constrained_slide"
+                | "constrained_hinge"
         ) {
             let hl = self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m);
             let hr = self.ctrl.is_holding_object(ArmId::Right, dual.right.finger_width_m);
@@ -175,6 +201,31 @@ impl ClosedLoopKitchenAgent {
         ArmId::Right
     }
 
+    fn synthesize_grasp_for_decision(
+        &self,
+        dec: &VlmDecision,
+        arm: ArmId,
+        rgbd: &RgbdFrame,
+        dets: &[SoMDetection],
+        dual: &DualArmProprio,
+        table_z: f64,
+        fallback_aff: &str,
+    ) -> Result<GraspPose6D> {
+        let bx = resolve_box_from_ids(dec.target_id, dec.box_yxyx, dets)
+            .ok_or_else(|| anyhow::anyhow!("Requires target_id or box_yxyx"))?
+            .0;
+        let aff = dec.affordance_type.as_deref().unwrap_or(fallback_aff);
+        synthesize_pose_from_box(
+            rgbd,
+            bx,
+            aff,
+            &dual.all_link_spheres(),
+            table_z,
+            dec.direction.as_deref(),
+            Some(&dual.arm(arm).ee_rot),
+        )
+    }
+
     fn execute_decision(
         &mut self,
         dec: &VlmDecision,
@@ -183,16 +234,13 @@ impl ClosedLoopKitchenAgent {
         dual: &DualArmProprio,
         table_z: f64,
     ) -> ExecutionResult {
-        let all_spheres = dual.all_link_spheres();
-        let resolve_box = || -> Option<([f64; 4], Option<f64>)> {
-            if let Some(tid) = dec.target_id {
-                if let Some(d) = dets.iter().find(|x| x.id == tid) {
-                    return Some((d.box_yxyx, Some(d.center_xyz_m[1])));
-                }
-            }
-            dec.box_yxyx.map(|b| (b, None))
-        };
+        // 1. Check for Parallel Dual-Arm Execution ("mode": "parallel")
+        if dec.mode.as_deref() == Some("parallel") && (dec.left_action.is_some() || dec.right_action.is_some()) {
+            return self.execute_parallel_decision(dec, rgbd, dets, dual, table_z);
+        }
 
+        let all_spheres = dual.all_link_spheres();
+        let resolve_box = || resolve_box_from_ids(dec.target_id, dec.box_yxyx, dets);
         let p_f64 = |k: &str, default: f64| -> f64 {
             dec.params.get(k).and_then(|v| v.as_f64()).unwrap_or(default)
         };
@@ -205,6 +253,7 @@ impl ClosedLoopKitchenAgent {
                 let arm = self.resolve_arm(dec, None, dual);
                 self.ctrl.release_and_clear(arm)
             }
+            "release_and_clear_both" => self.ctrl.release_and_clear_both(),
             "approach_and_grasp" => {
                 let Some((bx, y_hint)) = resolve_box() else {
                     return invalid_res(ArmId::Right, "approach_and_grasp requires target_id or box_yxyx");
@@ -282,10 +331,10 @@ impl ClosedLoopKitchenAgent {
                     p_bool("release_at_end", true),
                 )
             }
-            "pivot_and_pour" => {
+            "pivot_and_pour" | "bimanual_stabilize_and_pour" => {
                 let arm = self.resolve_arm(dec, None, dual);
                 let Some((bx, _)) = resolve_box() else {
-                    return invalid_res(arm, "pivot_and_pour requires target_id or box_yxyx of receiving cup");
+                    return invalid_res(arm, "pour requires target_id or box_yxyx of receiving cup");
                 };
                 let cup_pose = match synthesize_pose_from_box(
                     rgbd,
@@ -300,11 +349,213 @@ impl ClosedLoopKitchenAgent {
                     Err(e) => return invalid_res(arm, &format!("Cup pose synthesis failed: {e}")),
                 };
                 let rim_pos = Vector3::new(cup_pose.position.x, cup_pose.position.y, table_z + 0.073);
-                self.ctrl.pivot_and_pour(arm, rim_pos, p_f64("angle_rad", 2.22))
+                let angle = p_f64("angle_rad", 2.22);
+                if dec.primitive == "bimanual_stabilize_and_pour" || dec.mode.as_deref() == Some("bimanual") {
+                    self.ctrl.bimanual_stabilize_and_pour(arm, arm.other(), rim_pos, angle)
+                } else {
+                    self.ctrl.pivot_and_pour(arm, rim_pos, angle)
+                }
+            }
+            "bimanual_handoff" => {
+                let from_arm = parse_arm_str(dec.params.get("from_arm").and_then(|v| v.as_str()))
+                    .unwrap_or_else(|| {
+                        if self.ctrl.is_holding_object(ArmId::Left, dual.left.finger_width_m) {
+                            ArmId::Left
+                        } else {
+                            ArmId::Right
+                        }
+                    });
+                let to_arm = parse_arm_str(dec.params.get("to_arm").and_then(|v| v.as_str()))
+                    .unwrap_or_else(|| from_arm.other());
+                let handoff_pos = parse_vec3_opt(dec.params.get("handoff_xyz"))
+                    .unwrap_or_else(|| Vector3::new(0.44, 0.0, table_z + 0.28));
+                self.ctrl.bimanual_handoff(from_arm, to_arm, handoff_pos)
+            }
+            "bimanual_open_and_retrieve" => {
+                let Some((door_bx, y_hint)) = resolve_box() else {
+                    return invalid_res(ArmId::Left, "bimanual_open_and_retrieve requires target_id/box_yxyx of door handle");
+                };
+                let door_arm = self.resolve_arm(dec, y_hint, dual);
+                let fetch_arm = door_arm.other();
+                let door_pose = match synthesize_pose_from_box(
+                    rgbd,
+                    door_bx,
+                    "handle_pull",
+                    &all_spheres,
+                    table_z,
+                    dec.direction.as_deref(),
+                    Some(&dual.arm(door_arm).ee_rot),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return invalid_res(door_arm, &format!("Door handle synthesis failed: {e}")),
+                };
+                let item_id = dec.params.get("item_target_id").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let item_box = parse_box4_opt(dec.params.get("item_box_yxyx"));
+                let Some((ibx, _)) = resolve_box_from_ids(item_id, item_box, dets) else {
+                    return invalid_res(fetch_arm, "bimanual_open_and_retrieve requires params.item_target_id or params.item_box_yxyx");
+                };
+                let item_pose = match synthesize_pose_from_box(
+                    rgbd,
+                    ibx,
+                    "body_pinch",
+                    &all_spheres,
+                    table_z,
+                    None,
+                    Some(&dual.arm(fetch_arm).ee_rot),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return invalid_res(fetch_arm, &format!("Interior item synthesis failed: {e}")),
+                };
+                let ax = parse_direction_hint(dec.params.get("hinge_axis").and_then(|v| v.as_str()))
+                    .unwrap_or(-Vector3::z());
+                self.ctrl.bimanual_open_and_retrieve(
+                    door_arm,
+                    fetch_arm,
+                    &door_pose,
+                    ax,
+                    p_f64("door_angle_rad", 1.35),
+                    p_f64("door_radius_m", 0.13),
+                    &item_pose,
+                )
+            }
+            "bimanual_two_hand_carry" => {
+                let l_id = dec.params.get("left_target_id").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let r_id = dec.params.get("right_target_id").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let l_bx = parse_box4_opt(dec.params.get("left_box_yxyx"));
+                let r_bx = parse_box4_opt(dec.params.get("right_box_yxyx"));
+                let (Some((lb, _)), Some((rb, _))) = (
+                    resolve_box_from_ids(l_id, l_bx, dets),
+                    resolve_box_from_ids(r_id, r_bx, dets),
+                ) else {
+                    return invalid_res(ArmId::Right, "bimanual_two_hand_carry requires left/right target_id or box_yxyx");
+                };
+                let Ok(l_pose) = synthesize_pose_from_box(rgbd, lb, "body_pinch", &all_spheres, table_z, None, Some(&dual.left.ee_rot)) else {
+                    return invalid_res(ArmId::Left, "Left grasp synthesis failed for two-hand carry");
+                };
+                let Ok(r_pose) = synthesize_pose_from_box(rgbd, rb, "body_pinch", &all_spheres, table_z, None, Some(&dual.right.ee_rot)) else {
+                    return invalid_res(ArmId::Right, "Right grasp synthesis failed for two-hand carry");
+                };
+                let target_center = if let Some((dst_bx, _)) = resolve_box() {
+                    synthesize_pose_from_box(rgbd, dst_bx, "flat_surface", &all_spheres, table_z, None, Some(&dual.right.ee_rot))
+                        .map(|p| p.position)
+                        .unwrap_or_else(|_| find_free_placement_slot(rgbd, &all_spheres, table_z))
+                } else {
+                    find_free_placement_slot(rgbd, &all_spheres, table_z)
+                };
+                self.ctrl.bimanual_two_hand_carry(&l_pose, &r_pose, target_center)
             }
             other => invalid_res(ArmId::Right, &format!("Unknown primitive: {other}")),
         }
     }
+
+    fn execute_parallel_decision(
+        &mut self,
+        dec: &VlmDecision,
+        rgbd: &RgbdFrame,
+        dets: &[SoMDetection],
+        dual: &DualArmProprio,
+        table_z: f64,
+    ) -> ExecutionResult {
+        match (dec.left_action.as_deref(), dec.right_action.as_deref()) {
+            (Some(la), Some(ra)) if la.primitive == "approach_and_grasp" && ra.primitive == "approach_and_grasp" => {
+                let lp = match self.synthesize_grasp_for_decision(la, ArmId::Left, rgbd, dets, dual, table_z, "body_pinch") {
+                    Ok(p) => p,
+                    Err(e) => return invalid_res(ArmId::Left, &format!("Parallel left grasp synthesis failed: {e}")),
+                };
+                let rp = match self.synthesize_grasp_for_decision(ra, ArmId::Right, rgbd, dets, dual, table_z, "body_pinch") {
+                    Ok(p) => p,
+                    Err(e) => return invalid_res(ArmId::Right, &format!("Parallel right grasp synthesis failed: {e}")),
+                };
+                let lf = la.params.get("max_grip_force").and_then(|v| v.as_f64()).unwrap_or(45.0);
+                let rf = ra.params.get("max_grip_force").and_then(|v| v.as_f64()).unwrap_or(45.0);
+                let (rl, rr) = self.ctrl.parallel_approach_and_grasp(&lp, lf, &rp, rf);
+                ExecutionResult {
+                    arm: ArmId::Right,
+                    primitive: "parallel_approach_and_grasp".into(),
+                    event: if rl.success && rr.success { PrimitiveEvent::Success } else { PrimitiveEvent::GraspMiss },
+                    success: rl.success && rr.success,
+                    message: format!("L: {} | R: {}", rl.message, rr.message),
+                    jaw_width_mm: 0.5 * (rl.jaw_width_mm + rr.jaw_width_mm),
+                    payload_n: 0.0,
+                    peak_force_n: rl.peak_force_n.max(rr.peak_force_n),
+                    steps_taken: rl.steps_taken,
+                }
+            }
+            (Some(la), Some(ra)) if la.primitive == "release_and_clear" && ra.primitive == "release_and_clear" => {
+                self.ctrl.release_and_clear_both()
+            }
+            (left_opt, right_opt) => {
+                let mut msgs = Vec::new();
+                let mut ok = true;
+                let mut steps = 0usize;
+                if let Some(la) = left_opt {
+                    let mut l_clone = la.clone();
+                    l_clone.arm = Some("left".into());
+                    let r = self.execute_decision(&l_clone, rgbd, dets, dual, table_z);
+                    ok &= r.success;
+                    steps += r.steps_taken;
+                    msgs.push(format!("L:{}", r.message));
+                }
+                if let Some(ra) = right_opt {
+                    let mut r_clone = ra.clone();
+                    r_clone.arm = Some("right".into());
+                    let dual_mid = self.ctrl.sim.lock().unwrap().get_dual_proprio();
+                    let r = self.execute_decision(&r_clone, rgbd, dets, &dual_mid, table_z);
+                    ok &= r.success;
+                    steps += r.steps_taken;
+                    msgs.push(format!("R:{}", r.message));
+                }
+                ExecutionResult {
+                    arm: ArmId::Right,
+                    primitive: "parallel_dual_actions".into(),
+                    event: if ok { PrimitiveEvent::Success } else { PrimitiveEvent::UnexpectedContact },
+                    success: ok,
+                    message: msgs.join(" | "),
+                    jaw_width_mm: 0.0,
+                    payload_n: 0.0,
+                    peak_force_n: 0.0,
+                    steps_taken: steps,
+                }
+            }
+        }
+    }
+}
+
+fn resolve_box_from_ids(
+    target_id: Option<usize>,
+    box_yxyx: Option<[f64; 4]>,
+    dets: &[SoMDetection],
+) -> Option<([f64; 4], Option<f64>)> {
+    if let Some(tid) = target_id {
+        if let Some(d) = dets.iter().find(|x| x.id == tid) {
+            return Some((d.box_yxyx, Some(d.center_xyz_m[1])));
+        }
+    }
+    box_yxyx.map(|b| (b, None))
+}
+
+fn parse_arm_str(s: Option<&str>) -> Option<ArmId> {
+    match s?.trim().to_lowercase().as_str() {
+        "left" | "l" => Some(ArmId::Left),
+        "right" | "r" => Some(ArmId::Right),
+        _ => None,
+    }
+}
+
+fn parse_vec3_opt(v: Option<&Value>) -> Option<Vector3<f64>> {
+    let arr = v?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some(Vector3::new(arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?))
+}
+
+fn parse_box4_opt(v: Option<&Value>) -> Option<[f64; 4]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?, arr[3].as_f64()?])
 }
 
 fn invalid_res(arm: ArmId, msg: &str) -> ExecutionResult {
