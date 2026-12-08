@@ -53,12 +53,12 @@ pub fn kitchen_architecture_xml() -> &'static str {
           rgba="0.28 0.56 0.34 1" contype="0" conaffinity="0" group="2"/>
     <geom name="decor_jar_3" type="cylinder" pos="0.83 0.16 0.542" size="0.025 0.046"
           rgba="0.84 0.66 0.22 1" contype="0" conaffinity="0" group="2"/>
-    <geom name="decor_plate_1" type="cylinder" pos="0.83 0.36 0.502" size="0.070 0.006"
-          rgba="0.95 0.94 0.91 1" contype="0" conaffinity="0" group="2"/>
-    <geom name="decor_plate_2" type="cylinder" pos="0.83 0.36 0.516" size="0.068 0.006"
-          rgba="0.93 0.92 0.89 1" contype="0" conaffinity="0" group="2"/>
-    <geom name="decor_plate_3" type="cylinder" pos="0.83 0.36 0.530" size="0.064 0.006"
-          rgba="0.95 0.94 0.91 1" contype="0" conaffinity="0" group="2"/>
+    <geom name="decor_plate_1" type="mesh" mesh="dinner_plate" pos="0.83 0.36 0.495"
+          rgba="0.96 0.95 0.92 1" contype="0" conaffinity="0" group="2"/>
+    <geom name="decor_plate_2" type="mesh" mesh="dinner_plate" pos="0.83 0.36 0.509"
+          rgba="0.94 0.93 0.90 1" contype="0" conaffinity="0" group="2"/>
+    <geom name="decor_plate_3" type="mesh" mesh="dinner_plate" pos="0.83 0.36 0.523"
+          rgba="0.96 0.95 0.92 1" contype="0" conaffinity="0" group="2"/>
 
     <!-- Brushed Stainless Steel Range Hood & Chimney (centered over 2-burner induction stove!) -->
     <geom name="kitchen_hood_canopy" type="box" pos="0.76 -0.38 0.66" size="0.16 0.24 0.055"

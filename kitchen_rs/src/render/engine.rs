@@ -100,6 +100,7 @@ impl KitchenRenderer {
 
     fn build_draw_list(
         &mut self,
+        cam_pos: Vec3,
         geoms: &[GeomSnapshot],
         thermal: &KitchenThermalState,
         viz: Option<&VizOverlay>,
@@ -136,6 +137,8 @@ impl KitchenRenderer {
             if !mat.visible {
                 continue;
             }
+            let is_glass = mat.style > 5.5 && mat.style < 6.5;
+            let is_transparent = is_glass || mat.color[3] < 0.96;
             let model = Mat4::from_translation(mat.pos) * Mat4::from_mat3(g.rot) * Mat4::from_scale(mat.scale);
             let normal_mat = Mat4::from_mat3(Mat3::from_mat4(model).inverse().transpose());
             items.push(DrawItem {
@@ -146,14 +149,28 @@ impl KitchenRenderer {
                     base_color: mat.color,
                     pbr_params: [mat.metallic, mat.roughness, mat.emissive, mat.style],
                 },
-                cast_shadow: g.geom_type != GeomType::Plane && g.name != "kitchen_floor",
-                include_in_depth: g.name != "kitchen_counter_slab",
+                world_pos: mat.pos.to_array(),
+                cast_shadow: !is_transparent && g.geom_type != GeomType::Plane && g.name != "kitchen_floor",
+                include_in_depth: !is_glass && g.name != "kitchen_counter_slab",
+                is_transparent,
             });
         }
 
         if include_fx {
             append_dynamic_effects(&mut items, thermal, viz, self.fx_time_s);
         }
+        // Order opaque items first, then transparent glass/steam/FX sorted back-to-front!
+        items.sort_by(|a, b| {
+            a.is_transparent.cmp(&b.is_transparent).then_with(|| {
+                if a.is_transparent {
+                    let da = (Vec3::from_array(a.world_pos) - cam_pos).length_squared();
+                    let db = (Vec3::from_array(b.world_pos) - cam_pos).length_squared();
+                    db.total_cmp(&da)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+        });
         items.truncate(MAX_DRAW_OBJECTS);
         items
     }
@@ -271,7 +288,10 @@ impl KitchenRenderer {
             });
             pass.set_pipeline(&self.pipes.main_pipeline);
             pass.set_bind_group(0, &self.pipes.scene_bg, &[]);
-            self.draw_items(&mut pass, items, |_| true);
+            self.draw_items(&mut pass, items, |it| !it.is_transparent);
+            pass.set_pipeline(&self.pipes.transparent_pipeline);
+            pass.set_bind_group(0, &self.pipes.scene_bg, &[]);
+            self.draw_items(&mut pass, items, |it| it.is_transparent);
         }
         // 3. Optional Metric Linear Depth Pass (RGB-D Perception)
         if let Some(ld_view) = linear_depth_view {
@@ -330,7 +350,7 @@ impl KitchenRenderer {
             let view = tex.create_view(&Default::default());
             self.window_depth_tex = Some((width, height, tex, view));
         }
-        let items = self.build_draw_list(geoms, thermal, viz, dt_vis, true);
+        let items = self.build_draw_list(cam_pos, geoms, thermal, viz, dt_vis, true);
         self.upload_uniforms(view_proj, cam_pos, cam_fwd, thermal, &items);
 
         let depth_view = &self.window_depth_tex.as_ref().unwrap().3;
@@ -382,7 +402,7 @@ impl KitchenRenderer {
         if !reuse {
             self.offscreen_cache = Some(OffscreenTargets::new(&self.device, self.surface_format, width, height));
         }
-        let items = self.build_draw_list(geoms, thermal, None, 0.0, include_fx);
+        let items = self.build_draw_list(cam_pos, geoms, thermal, None, 0.0, include_fx);
         self.upload_uniforms(view_proj, cam_pos, cam_fwd, thermal, &items);
 
         let targets = self.offscreen_cache.as_ref().unwrap();

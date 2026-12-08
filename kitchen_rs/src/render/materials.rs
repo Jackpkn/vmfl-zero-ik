@@ -45,12 +45,29 @@ pub fn resolve_geom_material(
         roughness = 0.55;
     } else if nm == "cutting_board"
         || nm == "kitchen_shelf_wood"
+        || nm == "knife_block_wood"
+        || nm == "tea_canister_lid_vis"
         || nm.starts_with("drawer_")
         || nm.starts_with("cab_")
     {
         style = 4.0; // Rich dark walnut grain
         roughness = 0.42;
-    } else if (nm.starts_with("kettle_") && !nm.contains("handle"))
+    } else if nm == "fridge_door_glass"
+        || nm == "fridge_shelf_glass"
+        || nm == "mw_door_glass"
+        || nm == "mw_turntable_glass"
+    {
+        style = 6.0; // Fresnel translucent glass
+        metallic = 0.04;
+        roughness = 0.06;
+    } else if nm == "fridge_interior_light" {
+        emissive = 1.85;
+        roughness = 0.20;
+    } else if nm.starts_with("skillet_") {
+        style = 8.0; // Seasoned cast-iron speckle
+        metallic = 0.62;
+        roughness = 0.36;
+    } else if (nm.starts_with("kettle_") && !nm.contains("handle") && !nm.contains("base"))
         || nm.starts_with("sink_")
         || nm.starts_with("faucet_")
         || nm.starts_with("kitchen_hood")
@@ -64,12 +81,18 @@ pub fn resolve_geom_material(
         } else if nm.contains("handle") {
             metallic = 0.85;
             roughness = 0.24;
+        } else if nm.contains("hot_lever") || nm.contains("cold_lever") || nm.contains("valve_lever") {
+            metallic = 0.35;
+            roughness = 0.24;
         } else {
             style = 5.0; // Brushed stainless steel
             metallic = 0.86;
             roughness = 0.22;
         }
-    } else if nm == "stove_glass_plate" || nm == "mw_door_glass" {
+    } else if nm == "kettle_handle_vis" || nm == "kettle_base_vis" || nm.starts_with("knife_handle_") {
+        metallic = 0.14;
+        roughness = 0.42;
+    } else if nm == "stove_glass_plate" {
         metallic = 0.14;
         roughness = 0.08;
     } else if nm == "stove_burner_coil" {
@@ -83,14 +106,22 @@ pub fn resolve_geom_material(
         emissive = 2.6 * p;
         roughness = 0.25;
     } else if nm == "mw_cavity_light" {
-        emissive = 1.6 * thermal.microwave_glow;
+        emissive = 1.6 * thermal.microwave_glow.max(0.35);
         roughness = 0.3;
     } else if nm == "mw_display_led" {
         emissive = 1.8;
         roughness = 0.2;
-    } else if nm.starts_with("tea_cup_") || nm.starts_with("milk_") || nm.starts_with("decor_plate") {
-        roughness = 0.14;
+    } else if nm.starts_with("tea_cup_")
+        || nm.starts_with("milk_")
+        || nm.starts_with("ceramic_bowl")
+        || nm.starts_with("decor_plate")
+        || nm == "tea_canister_body_vis"
+        || nm == "chilled_bottle_vis"
+    {
+        style = 7.0; // Artisan glazed ceramic / porcelain clearcoat
+        roughness = 0.16;
         if nm == "tea_cup_brew_surface" {
+            style = 0.0;
             if thermal.cup_liquid_level <= 0.01 {
                 visible = false;
             } else {
@@ -100,6 +131,9 @@ pub fn resolve_geom_material(
                 scale.z = 0.002 + thermal.cup_liquid_level * 0.012;
             }
         }
+    } else if nm == "green_apple_vis" {
+        style = 7.0; // Fresh waxy apple sheen
+        roughness = 0.22;
     } else if nm.starts_with("water_") {
         if thermal.brew_progress > 0.05
             && (g.pos - thermal.cup_vec3()).truncate().length() < 0.044
@@ -107,7 +141,7 @@ pub fn resolve_geom_material(
             color = thermal.cup_liquid_rgba;
         }
         roughness = 0.06;
-    } else if nm.contains("handle") && !nm.starts_with("kettle_") && !nm.starts_with("milk_") {
+    } else if nm.contains("handle") && !nm.starts_with("kettle_") && !nm.starts_with("milk_") && !nm.starts_with("skillet_") {
         metallic = 0.82;
         roughness = 0.24;
     } else if g.geom_type == GeomType::Mesh {

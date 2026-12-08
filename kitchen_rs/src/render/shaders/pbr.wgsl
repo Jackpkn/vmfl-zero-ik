@@ -138,6 +138,17 @@ fn apply_procedural_surface(albedo: vec3<f32>, wp: vec3<f32>, style: f32) -> vec
         let brush = sin(wp.z * 320.0 + wp.y * 120.0) * 0.5 + 0.5;
         return albedo * mix(0.95, 1.05, brush);
     }
+    // 7.0 = Artisan glazed ceramic / porcelain stoneware (subtle kiln variation)
+    if (style > 6.5 && style < 7.5) {
+        let speckle = fract(sin(dot(floor(wp * 260.0), vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+        let kiln_tone = 0.96 + 0.06 * smoothstep(0.0, 0.08, wp.z);
+        return albedo * kiln_tone * mix(0.96, 1.03, speckle);
+    }
+    // 8.0 = Seasoned cast-iron micro-pebble grain
+    if (style > 7.5 && style < 8.5) {
+        let grain = fract(sin(dot(floor(wp * 420.0), vec3<f32>(39.346, 11.135, 83.155))) * 24634.6345);
+        return albedo * mix(0.84, 1.18, grain);
+    }
     return albedo;
 }
 
@@ -167,7 +178,8 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.world_nrm);
     let v = normalize(scene.cam_pos.xyz - in.world_pos);
-    let albedo = apply_procedural_surface(obj.base_color.rgb, in.world_pos, obj.pbr_params.w);
+    let style = obj.pbr_params.w;
+    let albedo = apply_procedural_surface(obj.base_color.rgb, in.world_pos, style);
     let metallic = clamp(obj.pbr_params.x, 0.0, 1.0);
     let roughness = clamp(obj.pbr_params.y, 0.06, 0.98);
     let emissive_scale = obj.pbr_params.z;
@@ -179,10 +191,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var lo = eval_pbr_light(n, v, l_key, vec3<f32>(2.85, 2.72, 2.52) * mix(0.15, 1.0, shadow), albedo, metallic, roughness, f0);
 
     // 2. Cool Daylight Window Fill Light
-    lo = lo + eval_pbr_light(n, v, normalize(vec3<f32>(-0.55, 0.68, 0.48)), vec3<f32>(0.70, 0.80, 0.96), albedo, metallic, roughness, f0);
+    let l_fill = normalize(vec3<f32>(-0.55, 0.68, 0.48));
+    lo = lo + eval_pbr_light(n, v, l_fill, vec3<f32>(0.70, 0.80, 0.96), albedo, metallic, roughness, f0);
 
     // 3. Warm Under-Hood / Under-Cabinet Accent Light
-    lo = lo + eval_pbr_light(n, v, normalize(vec3<f32>(0.68, -0.25, 0.65)), vec3<f32>(0.58, 0.50, 0.40), albedo, metallic, roughness, f0);
+    let l_rim = normalize(vec3<f32>(0.68, -0.25, 0.65));
+    lo = lo + eval_pbr_light(n, v, l_rim, vec3<f32>(0.58, 0.50, 0.40), albedo, metallic, roughness, f0);
+
+    // Dual-lobe glossy clearcoat highlight for glazed ceramics & porcelain (style 7.0)
+    if (style > 6.5 && style < 7.5) {
+        let coat_h = normalize(v + l_key);
+        let coat_spec = distribution_ggx(n, coat_h, 0.065) * fresnel_schlick(max(dot(coat_h, v), 0.0), vec3<f32>(0.045));
+        lo = lo + coat_spec * vec3<f32>(0.42, 0.40, 0.38) * max(dot(n, l_key), 0.0) * mix(0.25, 1.0, shadow);
+    }
 
     // 4. Dynamic Glowing Induction Burner Point Light
     let b_power = scene.burner_pos_power.w;
@@ -198,9 +219,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let contact_ao = mix(0.72, 1.0, smoothstep(-0.01, 0.06, in.world_pos.z));
     let ambient = sky_amb * albedo * (1.0 - 0.55 * metallic) * contact_ao;
 
-    var color = aces_tonemap(ambient + lo + albedo * emissive_scale);
+    var out_alpha = obj.base_color.a;
+    var final_hdr = ambient + lo + albedo * emissive_scale;
+
+    // 6.0 = Fresnel Translucent Architectural / Appliance Glass (fridge & microwave windows, glass shelves)
+    if (style > 5.5 && style < 6.5) {
+        let ndotv = abs(dot(n, v));
+        let fres = 0.08 + 0.92 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 4.0);
+        let r_dir = reflect(-v, n);
+        let env_refl = mix(vec3<f32>(0.36, 0.42, 0.48), vec3<f32>(1.15, 1.22, 1.30), clamp(r_dir.z * 0.5 + 0.5, 0.0, 1.0));
+        final_hdr = mix(final_hdr * 0.55, env_refl + lo * 0.85, fres);
+        out_alpha = clamp(mix(obj.base_color.a, 0.86, fres), 0.14, 0.92);
+    }
+
+    var color = aces_tonemap(final_hdr);
     color = pow(color, vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(color, obj.base_color.a);
+    return vec4<f32>(color, out_alpha);
 }
 
 @fragment

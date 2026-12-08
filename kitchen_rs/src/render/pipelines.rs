@@ -4,7 +4,7 @@ use crate::render::mesh::Vertex;
 use bytemuck::{Pod, Zeroable};
 
 pub const SHADOW_MAP_SIZE: u32 = 2048;
-pub const MAX_DRAW_OBJECTS: usize = 640;
+pub const MAX_DRAW_OBJECTS: usize = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -38,8 +38,10 @@ pub enum MeshKey {
 pub struct DrawItem {
     pub mesh_key: MeshKey,
     pub uniforms: ObjectUniforms,
+    pub world_pos: [f32; 3],
     pub cast_shadow: bool,
     pub include_in_depth: bool,
+    pub is_transparent: bool,
 }
 
 pub struct OffscreenTargets {
@@ -143,6 +145,7 @@ pub struct KitchenPipelines {
     pub shadow_view: wgpu::TextureView,
     pub shadow_pipeline: wgpu::RenderPipeline,
     pub main_pipeline: wgpu::RenderPipeline,
+    pub transparent_pipeline: wgpu::RenderPipeline,
     pub depth_pipeline: wgpu::RenderPipeline,
 }
 
@@ -362,6 +365,42 @@ impl KitchenPipelines {
             cache: None,
         });
 
+        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("TransparentGlassPBRPipeline"),
+            layout: Some(&main_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(Vertex::desc())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("LinearDepthPipeline"),
             layout: Some(&main_layout),
@@ -409,6 +448,7 @@ impl KitchenPipelines {
             shadow_view,
             shadow_pipeline,
             main_pipeline,
+            transparent_pipeline,
             depth_pipeline,
         }
     }

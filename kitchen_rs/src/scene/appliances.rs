@@ -83,19 +83,36 @@ pub fn appliances_xml(cfg: &KitchenConfig) -> String {
             rgba="0.22 0.24 0.28 1.0" contype="1" conaffinity="1" group="1"/>
       <geom name="mw_cavity_light" type="box" pos="0.075 0.02 0.092" size="0.004 0.075 0.065"
             rgba="0.95 0.85 0.55 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="mw_turntable_glass" type="cylinder" pos="0.008 0.020 0.022" size="0.062 0.004"
+            rgba="0.72 0.88 0.94 0.42" contype="1" conaffinity="1" group="1"/>
       <geom name="mw_panel" type="box" pos="-0.098 -0.088 0.092" size="0.006 0.032 0.082"
             rgba="0.12 0.13 0.16 1.0" contype="0" conaffinity="0" group="2"/>
-      <geom name="mw_display_led" type="box" pos="-0.104 -0.088 0.132" size="0.002 0.020 0.012"
+      <geom name="mw_display_led" type="box" pos="-0.104 -0.088 0.138" size="0.002 0.022 0.012"
             rgba="0.18 0.92 0.48 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="mw_btn_row1" type="box" pos="-0.104 -0.088 0.106" size="0.002 0.020 0.007"
+            rgba="0.28 0.30 0.34 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="mw_btn_row2" type="box" pos="-0.104 -0.088 0.082" size="0.002 0.020 0.007"
+            rgba="0.28 0.30 0.34 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="mw_btn_start" type="box" pos="-0.104 -0.088 0.052" size="0.002 0.020 0.009"
+            rgba="0.24 0.68 0.44 1.0" contype="0" conaffinity="0" group="2"/>
       <body name="microwave_door" pos="-0.098 0.112 0.0">
         <joint name="microwave_door_joint" type="hinge" axis="0 0 -1" range="0.0 1.65"
                damping="0.6" frictionloss="0.12" armature="0.01"/>
         <inertial pos="0 -0.08 0.092" mass="0.26" diaginertia="0.0009 0.0009 0.0012"/>
-        <geom name="mw_door_frame" type="box" pos="0 -0.080 0.092" size="0.007 0.082 0.082"
-              rgba="0.26 0.29 0.33 1.0" contype="1" conaffinity="1" group="1"/>
-        <geom name="mw_door_glass" type="box" pos="-0.006 -0.080 0.092" size="0.003 0.064 0.056"
-              rgba="0.10 0.12 0.16 0.85" contype="0" conaffinity="0" group="2"/>
-        <geom name="mw_door_handle" type="box" pos="-0.024 -0.146 0.092" size="0.008 0.008 0.042"
+        <geom name="mw_door_col" type="box" pos="0 -0.080 0.092" size="0.007 0.082 0.082"
+              rgba="0.26 0.29 0.33 1.0" contype="1" conaffinity="1" group="3"/>
+        <!-- 4-rail stainless door frame + tinted Fresnel glass viewing window -->
+        <geom name="mw_door_rail_top" type="box" pos="0 -0.080 0.163" size="0.007 0.082 0.011"
+              rgba="0.26 0.29 0.33 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="mw_door_rail_bot" type="box" pos="0 -0.080 0.021" size="0.007 0.082 0.011"
+              rgba="0.26 0.29 0.33 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="mw_door_rail_l" type="box" pos="0 -0.010 0.092" size="0.007 0.012 0.062"
+              rgba="0.26 0.29 0.33 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="mw_door_rail_r" type="box" pos="0 -0.150 0.092" size="0.007 0.012 0.062"
+              rgba="0.26 0.29 0.33 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="mw_door_glass" type="box" pos="-0.002 -0.080 0.092" size="0.002 0.060 0.060"
+              rgba="0.14 0.19 0.24 0.42" contype="0" conaffinity="0" group="2"/>
+        <geom name="mw_door_handle" type="box" pos="-0.024 -0.148 0.092" size="0.008 0.008 0.044"
               friction="2.6 0.06 0.01" condim="4" rgba="0.82 0.85 0.88 1.0"
               contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
       </body>
@@ -166,10 +183,10 @@ pub fn appliances_xml(cfg: &KitchenConfig) -> String {
       </body>
     </body>
 
-    <!-- =================== ARTICULATED MINI-FRIDGE (FAR BACK-LEFT) =================== -->
+    <!-- =================== GLASS-FRONT ARTICULATED MINI-FRIDGE (FAR BACK-LEFT) =================== -->
     <body name="kitchen_fridge" pos="{frx:.4} {fry:.4} 0.0">
       <geom name="fridge_back" type="box" pos="0.088 0 0.150" size="0.008 0.095 0.150"
-            rgba="0.78 0.81 0.85 1.0" contype="1" conaffinity="1" group="1"/>
+            rgba="0.82 0.85 0.89 1.0" contype="1" conaffinity="1" group="1"/>
       <geom name="fridge_top" type="box" pos="0 0 0.295" size="0.095 0.095 0.008"
             rgba="0.80 0.83 0.87 1.0" contype="1" conaffinity="1" group="1"/>
       <geom name="fridge_bot" type="box" pos="0 0 0.008" size="0.095 0.095 0.008"
@@ -178,31 +195,61 @@ pub fn appliances_xml(cfg: &KitchenConfig) -> String {
             rgba="0.78 0.81 0.85 1.0" contype="1" conaffinity="1" group="1"/>
       <geom name="fridge_side_r" type="box" pos="0 -0.088 0.150" size="0.095 0.008 0.150"
             rgba="0.78 0.81 0.85 1.0" contype="1" conaffinity="1" group="1"/>
-      <geom name="fridge_shelf" type="box" pos="0.01 0 0.145" size="0.075 0.080 0.004"
-            rgba="0.88 0.94 0.98 0.80" contype="1" conaffinity="1" group="1"/>
+      <geom name="fridge_interior_light" type="box" pos="0.074 0 0.268" size="0.005 0.068 0.012"
+            rgba="0.86 0.96 1.00 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="fridge_shelf_glass" type="box" pos="0.005 0 0.145" size="0.075 0.080 0.004"
+            rgba="0.78 0.92 0.98 0.36" contype="1" conaffinity="1" group="1"/>
       <body name="fridge_door" pos="-0.092 0.086 0.0">
-        <joint name="fridge_door_joint" type="hinge" axis="0 0 1" range="0.0 1.75"
+        <!-- axis="0 0 -1" swings the glass door smoothly OUTWARD toward the robots! -->
+        <joint name="fridge_door_joint" type="hinge" axis="0 0 -1" range="0.0 1.75"
                damping="0.7" frictionloss="0.14" armature="0.01"/>
         <inertial pos="0 -0.086 0.150" mass="0.34" diaginertia="0.0014 0.0014 0.0016"/>
-        <geom name="fridge_door_leaf" type="box" pos="0 -0.086 0.150" size="0.009 0.088 0.142"
-              rgba="0.82 0.85 0.89 1.0" contype="1" conaffinity="1" group="1"/>
-        <geom name="fridge_door_handle" type="box" pos="-0.022 -0.150 0.160" size="0.008 0.008 0.055"
+        <geom name="fridge_door_col" type="box" pos="0 -0.086 0.150" size="0.008 0.088 0.142"
+              rgba="0.82 0.85 0.89 1.0" contype="1" conaffinity="1" group="3"/>
+        <!-- 4-rail stainless steel glass-door frame + clear Fresnel glass window -->
+        <geom name="fridge_door_rail_top" type="box" pos="0 -0.086 0.281" size="0.008 0.088 0.012"
+              rgba="0.82 0.85 0.89 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="fridge_door_rail_bot" type="box" pos="0 -0.086 0.019" size="0.008 0.088 0.012"
+              rgba="0.82 0.85 0.89 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="fridge_door_rail_l" type="box" pos="0 -0.010 0.150" size="0.008 0.012 0.122"
+              rgba="0.82 0.85 0.89 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="fridge_door_rail_r" type="box" pos="0 -0.162 0.150" size="0.008 0.012 0.122"
+              rgba="0.82 0.85 0.89 1.0" contype="0" conaffinity="0" group="2"/>
+        <geom name="fridge_door_glass" type="box" pos="-0.001 -0.086 0.150" size="0.002 0.064 0.119"
+              rgba="0.76 0.90 0.97 0.24" contype="0" conaffinity="0" group="2"/>
+        <geom name="fridge_door_handle" type="box" pos="-0.022 -0.156 0.160" size="0.008 0.008 0.056"
               friction="2.6 0.06 0.01" condim="4" rgba="0.88 0.72 0.28 1.0"
               contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
       </body>
     </body>
 
-    <!-- =================== STAINLESS SINK & WORKING GOOSENECK FAUCET =================== -->
+    <!-- =================== WALNUT KNIFE BLOCK WITH CHEF KNIVES =================== -->
+    <body name="knife_block" pos="{kbx:.4} {kby:.4} 0.0">
+      <geom name="knife_block_wood" type="box" pos="0 0 0.068" quat="0.98481 0 0.17365 0" size="0.042 0.032 0.072"
+            rgba="0.44 0.27 0.15 1.0" contype="1" conaffinity="1" group="1"/>
+      <geom name="knife_handle_1" type="box" pos="-0.024 -0.014 0.156" quat="0.98481 0 0.17365 0" size="0.008 0.006 0.028"
+            rgba="0.16 0.17 0.19 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="knife_handle_2" type="box" pos="-0.024 0.000 0.162" quat="0.98481 0 0.17365 0" size="0.008 0.006 0.032"
+            rgba="0.16 0.17 0.19 1.0" contype="0" conaffinity="0" group="2"/>
+      <geom name="knife_handle_3" type="box" pos="-0.024 0.014 0.152" quat="0.98481 0 0.17365 0" size="0.007 0.005 0.024"
+            rgba="0.16 0.17 0.19 1.0" contype="0" conaffinity="0" group="2"/>
+    </body>
+
+    <!-- =================== STAINLESS SINK & SCULPTED GOOSENECK FAUCET =================== -->
     <geom name="sink_rim" type="box" pos="{snkx:.4} {snky:.4} 0.004" size="0.115 0.150 0.004"
           rgba="0.80 0.83 0.86 1" contype="0" conaffinity="0" group="2"/>
     <geom name="sink_basin_dark" type="box" pos="{snkx:.4} {snky:.4} 0.006" size="0.094 0.126 0.003"
           rgba="0.26 0.30 0.35 1" contype="0" conaffinity="0" group="2"/>
     <geom name="sink_drain" type="cylinder" pos="{snkx:.4} {snky:.4} 0.0085" size="0.018 0.001"
           rgba="0.65 0.68 0.72 1" contype="0" conaffinity="0" group="2"/>
-    <geom name="faucet_stem" type="cylinder" pos="{fstemx:.4} {snky:.4} 0.095" size="0.011 0.095"
+    <geom name="faucet_goose_vis" type="mesh" mesh="faucet_goose" pos="{snkx:.4} {snky:.4} 0.0"
           rgba="0.86 0.88 0.91 1" contype="0" conaffinity="0" group="2"/>
-    <geom name="faucet_neck" type="capsule" fromto="{fstemx:.4} {snky:.4} 0.185 {snkx:.4} {snky:.4} 0.162" size="0.0085"
-          rgba="0.86 0.88 0.91 1" contype="0" conaffinity="0" group="2"/>
+    <geom name="faucet_base_esc" type="cylinder" pos="{fstemx:.4} {snky:.4} 0.008" size="0.020 0.008"
+          rgba="0.84 0.86 0.89 1" contype="0" conaffinity="0" group="2"/>
+    <geom name="faucet_hot_lever" type="cylinder" pos="{fstemx:.4} {fhoty:.4} 0.018" size="0.010 0.018"
+          rgba="0.86 0.30 0.24 1" contype="0" conaffinity="0" group="2"/>
+    <geom name="faucet_cold_lever" type="cylinder" pos="{fstemx:.4} {fcoldy:.4} 0.018" size="0.010 0.018"
+          rgba="0.24 0.56 0.88 1" contype="0" conaffinity="0" group="2"/>
     <!-- Working Rotary Faucet Valve Handle (twist to turn running sink water ON/OFF!) -->
     <body name="faucet_valve_base" pos="{fvalx:.4} {fvaly:.4} 0.0">
       <geom name="faucet_valve_post" type="cylinder" pos="0 0 0.016" size="0.016 0.016"
@@ -238,9 +285,13 @@ pub fn appliances_xml(cfg: &KitchenConfig) -> String {
         caby = cfg.cabinet_xy[1],
         frx = cfg.fridge_xy[0],
         fry = cfg.fridge_xy[1],
+        kbx = cfg.knife_block_xy[0],
+        kby = cfg.knife_block_xy[1],
         snkx = cfg.sink_xy[0],
         snky = cfg.sink_xy[1],
         fstemx = cfg.sink_xy[0] + 0.095,
+        fhoty = cfg.sink_xy[1] - 0.048,
+        fcoldy = cfg.sink_xy[1] + 0.048,
         fvalx = cfg.sink_xy[0] - 0.125,
         fvaly = cfg.sink_xy[1] + 0.075,
     )

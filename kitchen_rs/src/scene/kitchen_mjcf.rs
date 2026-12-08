@@ -9,6 +9,7 @@
 use crate::scene::appliances::{appliance_contacts_xml, appliances_xml};
 use crate::scene::architecture::kitchen_architecture_xml;
 use crate::scene::config::{KitchenConfig, LEFT_ARM_BASE, RIGHT_ARM_BASE};
+use crate::scene::mesh_gen::KitchenMeshAssets;
 use crate::scene::robot_builder::{
     panda_arm_actuators_xml, panda_arm_body_xml, panda_arm_contacts_xml, panda_arm_equality_xml,
     panda_arm_tendon_xml, panda_defaults_xml, panda_shared_assets_xml,
@@ -16,13 +17,18 @@ use crate::scene::robot_builder::{
 use crate::scene::vessels::vessels_and_ingredients_xml;
 use std::path::Path;
 
-pub fn generate_full_kitchen_xml(cfg: &KitchenConfig, panda_mesh_dir: &Path) -> String {
+pub fn generate_full_kitchen_xml(
+    cfg: &KitchenConfig,
+    panda_mesh_dir: &Path,
+    custom_meshes: &KitchenMeshAssets,
+) -> String {
     let meshdir = panda_mesh_dir.to_string_lossy();
     let left_arm = panda_arm_body_xml("left_", LEFT_ARM_BASE);
     let right_arm = panda_arm_body_xml("right_", RIGHT_ARM_BASE);
     let architecture = kitchen_architecture_xml();
     let appliances = appliances_xml(cfg);
     let vessels = vessels_and_ingredients_xml(cfg);
+    let sculpted_assets = custom_meshes.mujoco_assets_xml();
 
     format!(
         r#"<mujoco model="bimanual_rust_metal_kitchen">
@@ -35,6 +41,7 @@ pub fn generate_full_kitchen_xml(cfg: &KitchenConfig, panda_mesh_dir: &Path) -> 
 
   <asset>
 {panda_assets}
+{sculpted_assets}
   </asset>
 
   <worldbody>
@@ -75,6 +82,7 @@ pub fn generate_full_kitchen_xml(cfg: &KitchenConfig, panda_mesh_dir: &Path) -> 
         dt = cfg.timestep,
         panda_defaults = panda_defaults_xml(),
         panda_assets = panda_shared_assets_xml(),
+        sculpted_assets = sculpted_assets,
         architecture = architecture,
         left_arm = left_arm,
         right_arm = right_arm,

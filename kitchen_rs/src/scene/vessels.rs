@@ -36,7 +36,7 @@ fn hollow_staves_xml(spec: &VesselSpec<'_>) -> String {
              quat=\"{qw:.5} 0 0 {qz:.5}\" size=\"{:.5} {chord_half:.5} {hz:.5}\" \
              mass=\"0\" friction=\"{}\" condim=\"4\" \
              rgba=\"{:.3} {:.3} {:.3} {:.3}\" contype=\"1\" conaffinity=\"1\" \
-             solref=\"0.005 1.0\" solimp=\"0.95 0.99 0.001\" group=\"1\"/>\n",
+             solref=\"0.005 1.0\" solimp=\"0.95 0.99 0.001\" group=\"3\"/>\n",
             spec.wall_prefix,
             spec.wall_half_thick,
             spec.friction,
@@ -159,51 +159,106 @@ pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
     );
 
     format!(
-        r#"    <!-- =================== VESSELS & INGREDIENTS =================== -->
-    <!-- Brushed Stainless-Steel Gooseneck Kettle (16-stave round shell + weighted base) -->
+        r#"    <!-- =================== VESSELS, COOKWARE & INGREDIENTS =================== -->
+    <!-- Sculpted Brushed-Steel Gooseneck Pour-Over Kettle (group=2 smooth OBJ over group=3 16-stave collider) -->
     <body name="kettle" pos="{kx:.4} {ky:.4} {kz:.4}">
       <freejoint name="kettle_free"/>
       <inertial pos="0 0 0.026" mass="{kmass:.3}" diaginertia="0.00024 0.00024 0.00018"/>
-      <geom name="kettle_base" type="cylinder" pos="0 0 0.003" size="0.0278 0.003"
+      <geom name="kettle_base_col" type="cylinder" pos="0 0 0.003" size="0.0278 0.003"
             mass="0" friction="0.72 0.06 0.01" condim="4" rgba="0.72 0.75 0.80 1.0"
-            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
-      <geom name="kettle_handle_bar" type="box" pos="0 -0.036 0.048" size="0.005 0.004 0.024"
-            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.18 1.0" group="2"/>
-      <geom name="kettle_handle_top" type="box" pos="0 -0.030 0.070" size="0.005 0.007 0.004"
-            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.18 1.0" group="2"/>
-      <geom name="kettle_handle_bot" type="box" pos="0 -0.030 0.026" size="0.005 0.007 0.004"
-            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.18 1.0" group="2"/>
-      <geom name="kettle_spout" type="capsule" fromto="0 0.024 0.056 0 0.037 0.080" size="0.0048"
-            mass="0" contype="0" conaffinity="0" rgba="0.80 0.83 0.87 1.0" group="2"/>
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="3"/>
+      <geom name="kettle_body_vis" type="mesh" mesh="gooseneck_kettle_body"
+            mass="0" contype="0" conaffinity="0" rgba="0.82 0.85 0.89 1.0" group="2"/>
+      <geom name="kettle_base_vis" type="mesh" mesh="gooseneck_kettle_base"
+            mass="0" contype="0" conaffinity="0" rgba="0.16 0.17 0.20 1.0" group="2"/>
+      <geom name="kettle_spout_vis" type="mesh" mesh="gooseneck_kettle_spout"
+            mass="0" contype="0" conaffinity="0" rgba="0.83 0.86 0.90 1.0" group="2"/>
+      <geom name="kettle_handle_vis" type="mesh" mesh="gooseneck_kettle_handle"
+            mass="0" contype="0" conaffinity="0" rgba="0.13 0.14 0.16 1.0" group="2"/>
 {kettle_staves}    </body>
 {water_beads}
-    <!-- Glazed Porcelain Milk Pitcher (16-stave round shell + handle + pour lip) -->
+    <!-- Sculpted Glazed Porcelain Milk Carafe -->
     <body name="milk_pitcher" pos="{mx:.4} {my:.4} 0.0005">
       <freejoint name="milk_pitcher_free"/>
       <inertial pos="0 0 0.024" mass="{mmass:.3}" diaginertia="0.00019 0.00019 0.00014"/>
-      <geom name="milk_base" type="cylinder" pos="0 0 0.0025" size="0.0253 0.0025"
+      <geom name="milk_base_col" type="cylinder" pos="0 0 0.0025" size="0.0253 0.0025"
             mass="0" friction="0.72 0.06 0.01" condim="4" rgba="0.96 0.95 0.92 1.0"
-            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
-      <geom name="milk_handle_bar" type="box" pos="0 -0.032 0.042" size="0.004 0.0035 0.020"
-            mass="0" contype="0" conaffinity="0" rgba="0.94 0.93 0.89 1.0" group="2"/>
-      <geom name="milk_handle_top" type="box" pos="0 -0.027 0.060" size="0.004 0.006 0.0035"
-            mass="0" contype="0" conaffinity="0" rgba="0.94 0.93 0.89 1.0" group="2"/>
-      <geom name="milk_handle_bot" type="box" pos="0 -0.027 0.024" size="0.004 0.006 0.0035"
-            mass="0" contype="0" conaffinity="0" rgba="0.94 0.93 0.89 1.0" group="2"/>
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="3"/>
+      <geom name="milk_carafe_vis" type="mesh" mesh="milk_carafe_body"
+            mass="0" contype="0" conaffinity="0" rgba="0.97 0.96 0.93 1.0" group="2"/>
+      <geom name="milk_carafe_handle_vis" type="mesh" mesh="milk_carafe_handle"
+            mass="0" contype="0" conaffinity="0" rgba="0.96 0.95 0.92 1.0" group="2"/>
 {milk_staves}    </body>
 {milk_beads}
-    <!-- Heavy Glazed Terracotta Stoneware Tea Mug (66 mm wide cavity, dynamic brewed liquid meniscus) -->
+    <!-- Sculpted Artisan Terracotta Porcelain Tea Mug (glossy cream interior + rolled rim + C-handle) -->
     <body name="tea_cup" pos="{cx:.4} {cy:.4} 0.0005">
       <freejoint name="tea_cup_free"/>
       <inertial pos="0 0 0.024" mass="{cmass:.3}" diaginertia="0.00058 0.00058 0.00052"/>
-      <geom name="tea_cup_base" type="cylinder" pos="0 0 0.0025" size="0.040 0.0025"
+      <geom name="tea_cup_base_col" type="cylinder" pos="0 0 0.0025" size="0.040 0.0025"
             mass="0" friction="0.75 0.05 0.01" condim="4" rgba="0.90 0.42 0.24 1.0"
-            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
-      <geom name="tea_cup_mug_handle" type="box" pos="0.046 0 0.038" size="0.004 0.005 0.018"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="3"/>
+      <geom name="tea_cup_body_vis" type="mesh" mesh="porcelain_mug_body"
             mass="0" contype="0" conaffinity="0" rgba="0.88 0.40 0.22 1.0" group="2"/>
-      <geom name="tea_cup_brew_surface" type="cylinder" pos="0 0 0.008" size="0.032 0.001"
+      <geom name="tea_cup_inner_vis" type="mesh" mesh="porcelain_mug_inner"
+            mass="0" contype="0" conaffinity="0" rgba="0.96 0.94 0.89 1.0" group="2"/>
+      <geom name="tea_cup_handle_vis" type="mesh" mesh="porcelain_mug_handle"
+            mass="0" contype="0" conaffinity="0" rgba="0.87 0.39 0.21 1.0" group="2"/>
+      <geom name="tea_cup_brew_surface" type="cylinder" pos="0 0 0.008" size="0.0315 0.001"
             mass="0" contype="0" conaffinity="0" rgba="0.0 0.0 0.0 0.0" group="2"/>
 {cup_staves}    </body>
+
+    <!-- Seasoned Cast-Iron Skillet on Rear Simmer Burner (graspable handle!) -->
+    <body name="cast_iron_skillet" pos="{skx:.4} {sky:.4} 0.0085" quat="0.92388 0 0 0.38268">
+      <freejoint name="skillet_free"/>
+      <inertial pos="-0.014 0 0.010" mass="0.52" diaginertia="0.0009 0.0012 0.0016"/>
+      <geom name="skillet_base_col" type="cylinder" pos="0 0 0.006" size="0.051 0.006"
+            mass="0" friction="0.85 0.05 0.01" condim="4" rgba="0.14 0.15 0.16 1.0"
+            contype="1" conaffinity="1" group="3"/>
+      <geom name="skillet_handle_col" type="box" pos="-0.090 0 0.028" size="0.036 0.010 0.007"
+            mass="0" friction="1.40 0.06 0.01" condim="4" rgba="0.14 0.15 0.16 1.0"
+            contype="1" conaffinity="1" group="3"/>
+      <geom name="skillet_body_vis" type="mesh" mesh="cast_iron_skillet_body"
+            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.17 1.0" group="2"/>
+      <geom name="skillet_handle_vis" type="mesh" mesh="cast_iron_skillet_handle"
+            mass="0" contype="0" conaffinity="0" rgba="0.14 0.15 0.17 1.0" group="2"/>
+    </body>
+
+    <!-- Sculpted Sage-Green Ceramic Mixing Bowl -->
+    <body name="ceramic_bowl" pos="{bwx:.4} {bwy:.4} 0.0005">
+      <freejoint name="ceramic_bowl_free"/>
+      <inertial pos="0 0 0.018" mass="0.34" diaginertia="0.00042 0.00042 0.00054"/>
+      <geom name="ceramic_bowl_col" type="cylinder" pos="0 0 0.022" size="0.044 0.022"
+            mass="0" friction="0.78 0.05 0.01" condim="4" rgba="0.52 0.66 0.56 1.0"
+            contype="1" conaffinity="1" group="3"/>
+      <geom name="ceramic_bowl_vis" type="mesh" mesh="ceramic_bowl"
+            mass="0" contype="0" conaffinity="0" rgba="0.52 0.66 0.56 1.0" group="2"/>
+    </body>
+
+    <!-- Loose-Leaf Tea Canister + Turned Walnut Lid -->
+    <body name="tea_canister" pos="{cnx:.4} {cny:.4} 0.0005">
+      <freejoint name="tea_canister_free"/>
+      <inertial pos="0 0 0.044" mass="0.24" diaginertia="0.00022 0.00022 0.00014"/>
+      <geom name="tea_canister_col" type="cylinder" pos="0 0 0.045" size="0.030 0.045"
+            mass="0" friction="0.95 0.06 0.01" condim="4" rgba="0.22 0.36 0.34 1.0"
+            contype="1" conaffinity="1" group="3"/>
+      <geom name="tea_canister_body_vis" type="mesh" mesh="tea_canister_body"
+            mass="0" contype="0" conaffinity="0" rgba="0.20 0.36 0.34 1.0" group="2"/>
+      <geom name="tea_canister_lid_vis" type="mesh" mesh="tea_canister_lid"
+            mass="0" contype="0" conaffinity="0" rgba="0.52 0.34 0.19 1.0" group="2"/>
+    </body>
+
+    <!-- Chilled Milk Bottle on Interior Mini-Fridge Glass Shelf (visible through glass door!) -->
+    <body name="chilled_bottle" pos="{cbx_f:.4} {cby_f:.4} 0.151">
+      <freejoint name="chilled_bottle_free"/>
+      <inertial pos="0 0 0.046" mass="0.22" diaginertia="0.00024 0.00024 0.00010"/>
+      <geom name="chilled_bottle_col" type="cylinder" pos="0 0 0.052" size="0.022 0.052"
+            mass="0" friction="1.15 0.06 0.01" condim="4" rgba="0.95 0.96 0.92 1.0"
+            contype="1" conaffinity="1" group="3"/>
+      <geom name="chilled_bottle_vis" type="mesh" mesh="chilled_bottle"
+            mass="0" contype="0" conaffinity="0" rgba="0.95 0.96 0.92 1.0" group="2"/>
+      <geom name="chilled_bottle_cap" type="cylinder" pos="0 0 0.104" size="0.0135 0.006"
+            mass="0" contype="0" conaffinity="0" rgba="0.18 0.50 0.86 1.0" group="2"/>
+    </body>
 
     <!-- Crimson Tea Bag Pouch + Golden Tag -->
     <body name="tea_bag" pos="{tx:.4} {ty:.4} 0.010">
@@ -225,17 +280,19 @@ pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
             contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
     </body>
 
-    <!-- Walnut Cutting Board + Fresh Apple & Butter Block -->
+    <!-- Walnut Cutting Board + Sculpted Organic Apple & Butter Block -->
     <geom name="cutting_board" type="box" pos="{cbx:.4} {cby:.4} 0.005" size="0.075 0.060 0.005"
           friction="0.60 0.03 0.01" condim="4" rgba="0.46 0.28 0.15 1.0" contype="1" conaffinity="1" group="1"/>
 
     <body name="green_apple" pos="{ax:.4} {ay:.4} 0.032">
       <freejoint name="green_apple_free"/>
       <inertial pos="0 0 0" mass="0.15" diaginertia="0.000045 0.000045 0.000045"/>
-      <geom name="green_apple_geom" type="sphere" size="0.022"
+      <geom name="green_apple_col" type="sphere" size="0.022"
             friction="0.78 0.05 0.01" condim="4" rgba="0.22 0.76 0.22 1.0"
-            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="1"/>
-      <geom name="green_apple_stem" type="cylinder" pos="0 0 0.024" size="0.0022 0.006"
+            contype="1" conaffinity="1" solref="0.005 1.0" solimp="0.95 0.99 0.001" group="3"/>
+      <geom name="green_apple_vis" type="mesh" mesh="sculpted_apple"
+            mass="0" contype="0" conaffinity="0" rgba="0.30 0.74 0.24 1.0" group="2"/>
+      <geom name="green_apple_stem_vis" type="mesh" mesh="apple_stem"
             mass="0" contype="0" conaffinity="0" rgba="0.34 0.22 0.10 1.0" group="2"/>
     </body>
 
@@ -256,6 +313,14 @@ pub fn vessels_and_ingredients_xml(cfg: &KitchenConfig) -> String {
         cx = cup_spec.pos[0],
         cy = cup_spec.pos[1],
         cmass = cup_spec.mass,
+        skx = cfg.skillet_xy[0],
+        sky = cfg.skillet_xy[1],
+        bwx = cfg.bowl_xy[0],
+        bwy = cfg.bowl_xy[1],
+        cnx = cfg.canister_xy[0],
+        cny = cfg.canister_xy[1],
+        cbx_f = cfg.fridge_xy[0] - 0.010,
+        cby_f = cfg.fridge_xy[1] - 0.010,
         tx = cfg.tea_bag_xy[0],
         ty = cfg.tea_bag_xy[1],
         sgx = cfg.sugar_xy[0],

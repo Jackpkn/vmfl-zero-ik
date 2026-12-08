@@ -19,6 +19,7 @@ use crate::render::camera::OrbitCamera;
 use crate::render::engine::KitchenRenderer;
 use crate::scene::config::KitchenConfig;
 use crate::scene::kitchen_mjcf::generate_full_kitchen_xml;
+use crate::scene::mesh_gen::generate_kitchen_obj_assets;
 use crate::scene::thermodynamics::KitchenThermalState;
 use anyhow::Result;
 use clap::Parser;
@@ -99,10 +100,10 @@ fn locate_panda_mesh_dir() -> PathBuf {
 
 fn build_kitchen_sim(cfg: &KitchenConfig) -> Result<MujocoSim> {
     let mesh_dir = locate_panda_mesh_dir();
-    let xml = generate_full_kitchen_xml(cfg, &mesh_dir);
-    let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("generated_bimanual_kitchen.xml");
+    let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    let custom_meshes = generate_kitchen_obj_assets(&target_dir.join("generated_assets"))?;
+    let xml = generate_full_kitchen_xml(cfg, &mesh_dir, &custom_meshes);
+    let gen_path = target_dir.join("generated_bimanual_kitchen.xml");
     if let Some(parent) = gen_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

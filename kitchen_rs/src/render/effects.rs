@@ -48,8 +48,10 @@ fn push_steam_plume(
                 base_color: [0.96, 0.98, 1.0, alpha],
                 pbr_params: [0.0, 0.95, 0.32 * intensity, 0.0],
             },
+            world_pos: p.to_array(),
             cast_shadow: false,
             include_in_depth: false,
+            is_transparent: true,
         });
     }
 }
@@ -74,8 +76,10 @@ fn push_faucet_stream(items: &mut Vec<DrawItem>, thermal: &KitchenThermalState, 
                 base_color: [0.34, 0.78, 0.98, 0.78 * thermal.faucet_flow],
                 pbr_params: [0.05, 0.08, 0.18, 0.0],
             },
+            world_pos: p.to_array(),
             cast_shadow: false,
             include_in_depth: false,
+            is_transparent: true,
         });
     }
 }
@@ -96,8 +100,10 @@ fn push_arm_ribbon(
                 base_color: plan_rgba,
                 pbr_params: [0.0, 0.3, 0.85, 0.0],
             },
+            world_pos: pt.to_array(),
             cast_shadow: false,
             include_in_depth: false,
+            is_transparent: true,
         });
     }
     for pt in arm_viz.executed_trail.iter().rev().take(44) {
@@ -110,8 +116,10 @@ fn push_arm_ribbon(
                 base_color: trail_rgba,
                 pbr_params: [0.0, 0.3, 0.65, 0.0],
             },
+            world_pos: pt.to_array(),
             cast_shadow: false,
             include_in_depth: false,
+            is_transparent: true,
         });
     }
 }

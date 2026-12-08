@@ -58,11 +58,11 @@ pub struct OrbitCamera {
 impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
-            target: Vec3::new(0.44, 0.0, 0.22),
-            distance: 1.94,
-            yaw: -2.86, // Clean hero view framing BOTH Panda arms + unobstructed central mug, stove & appliances
-            pitch: 0.48,
-            fovy_deg: 46.0,
+            target: Vec3::new(0.45, -0.02, 0.18),
+            distance: 1.92,
+            yaw: -3.04, // Clean centered hero angle framing BOTH Panda arms + unobstructed vessels & appliances
+            pitch: 0.56,
+            fovy_deg: 45.0,
         }
     }
 }
