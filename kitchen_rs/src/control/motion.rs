@@ -3,6 +3,7 @@
 use crate::control::impedance::OperationalSpaceController;
 use crate::control::observer::{ForceEstimate, MomentumObserver};
 use crate::control::types::{ArmGraspState, ExecutionResult, PrimitiveEvent, SharedRenderSnapshot};
+use crate::control::valet::ValetRuntime;
 use crate::deformable::world::DeformableWorld;
 use crate::physics::mujoco::MujocoSim;
 use crate::physics::types::{ArmId, DualArmProprio, PANDA_TORQUE_LIMIT, ProprioState};
@@ -40,6 +41,7 @@ pub struct DualArmController {
     pub cfg: KitchenConfig,
     pub snapshot: Arc<RwLock<SharedRenderSnapshot>>,
     pub deformables: DeformableWorld,
+    pub valet: ValetRuntime,
     pub controllers: [OperationalSpaceController; 2],
     pub observers: [MomentumObserver; 2],
     pub arm_states: [ArmGraspState; 2],
@@ -68,6 +70,7 @@ impl DualArmController {
             cfg,
             snapshot,
             deformables,
+            valet: ValetRuntime::new(),
             controllers: [
                 OperationalSpaceController::for_arm(ArmId::Left),
                 OperationalSpaceController::for_arm(ArmId::Right),
@@ -138,6 +141,8 @@ impl DualArmController {
             }
             snap.geoms = geoms;
             snap.deformables = self.deformables.snapshot_render_meshes();
+            snap.viz.valet_path = self.valet.active_path_3d.clone();
+            snap.viz.valet_base_xy = [self.valet.cmd_base[0] as f32, self.valet.cmd_base[1] as f32];
             snap.sim_time_s = sim_t;
             if let Some(d) = dual {
                 let viz = &mut snap.viz;
@@ -161,8 +166,9 @@ impl DualArmController {
         self.last_snap_time = Instant::now();
     }
 
-    /// Steps physics for BOTH arms simultaneously in a single 500 Hz MuJoCo step,
-    /// updating both momentum observers, live Metal render snapshots, and VLA telemetry.
+    /// Steps physics for BOTH Chef kitchen arms AND Mobile Valet (4 arms + holonomic base)
+    /// concurrently in a single 500 Hz MuJoCo step, updating momentum observers, NeDO deformables,
+    /// live Metal render snapshots, and VLA telemetry!
     pub fn step_both_arms(
         &mut self,
         tau_left: &SVector<f64, 7>,
@@ -171,13 +177,33 @@ impl DualArmController {
         grip_right: f64,
         primary_arm: ArmId,
     ) -> (DualArmProprio, ForceEstimate, ForceEstimate) {
-        let (dt, dual_post) = {
+        let (dt, hh_pre) = {
             let mut sim = self.sim.lock().unwrap();
-            sim.step_dual(tau_left, grip_left, tau_right, grip_right);
             let dt = sim.dt();
-            let d = sim.get_dual_proprio();
-            (dt, d)
+            let hh = sim.get_household_proprio();
+            (dt, hh)
         };
+
+        // Tick Mobile Valet concurrently in the exact same 500 Hz loop!
+        let (tau_ml, g_ml, tau_mr, g_mr, base_cmd) =
+            self.valet.compute_step(&hh_pre, &mut self.deformables, dt);
+
+        let hh_post = {
+            let mut sim = self.sim.lock().unwrap();
+            sim.step_household(
+                tau_left,
+                grip_left,
+                tau_right,
+                grip_right,
+                &tau_ml,
+                g_ml,
+                &tau_mr,
+                g_mr,
+                base_cmd,
+            );
+            sim.get_household_proprio()
+        };
+        let dual_post = hh_post.chef.clone();
 
         let est_l = self.observers[0].update(&dual_post.left, tau_left, dt);
         let est_r = self.observers[1].update(&dual_post.right, tau_right, dt);
@@ -185,10 +211,9 @@ impl DualArmController {
         self.hold_q[1] = dual_post.right.q;
         self.step_counter += 1;
 
-        // Couple pretrained 113K NeDO deformable physics at 62.5 Hz (every 8th 500 Hz MuJoCo step,
-        // matching NeDO's 60 Hz franka.yaml & synced 1:1 with live Metal snapshot frames)
+        // Couple pretrained 113K NeDO deformable physics across BOTH Kitchen & Bedroom at 62.5 Hz!
         if self.step_counter % 8 == 0 {
-            self.deformables.step_with_robots(&dual_post, (8.0 * dt) as f32);
+            self.deformables.step_with_household(&hh_post, (8.0 * dt) as f32);
         }
 
         if self.step_counter % 8 == 0 {

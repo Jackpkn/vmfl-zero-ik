@@ -59,6 +59,10 @@ struct Cli {
     #[arg(long)]
     demo_fold: bool,
 
+    /// Run full-apartment concurrent multi-robot demo (Chef making tea || Valet folding bed clothes + bedside delivery)
+    #[arg(long)]
+    demo_household: bool,
+
     /// Run a single natural-language task via VLM
     #[arg(long)]
     task: Option<String>,
@@ -74,6 +78,10 @@ struct Cli {
     /// Optional PNG path saved right after --demo-fold finishes (close-up of folded cloth + dough!)
     #[arg(long)]
     post_fold_preview: Option<PathBuf>,
+
+    /// Optional PNG path saved right after --demo-household finishes (bedroom view: folded bed shirt + bedside hot tea!)
+    #[arg(long)]
+    post_household_preview: Option<PathBuf>,
 
     /// Record LeRobot-compatible 16-DoF multi-camera VLA episodes into this directory
     #[arg(long)]
@@ -110,16 +118,20 @@ fn locate_panda_mesh_dir() -> PathBuf {
 }
 
 fn build_kitchen_sim(cfg: &KitchenConfig) -> Result<MujocoSim> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
     let mesh_dir = locate_panda_mesh_dir();
     let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
     let custom_meshes = generate_kitchen_obj_assets(&target_dir.join("generated_assets"))?;
     let xml = generate_full_kitchen_xml(cfg, &mesh_dir, &custom_meshes);
-    let gen_path = target_dir.join("generated_bimanual_kitchen.xml");
+    let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let gen_path = target_dir.join(format!("generated_studio_{}_{}.xml", std::process::id(), seq));
     if let Some(parent) = gen_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&gen_path, xml)?;
     let mut sim = MujocoSim::load_xml(&gen_path)?;
+    let _ = std::fs::remove_file(&gen_path);
     sim.reset_dual(&PANDA_LEFT_OBS_Q, &PANDA_RIGHT_OBS_Q, 35);
     Ok(sim)
 }
@@ -261,7 +273,7 @@ fn main() -> Result<()> {
         thermal.water_temp_c = 98.0;
         thermal.steam_intensity = 0.95;
         thermal.faucet_flow = 0.85;
-        save_preview_png(&mut gpu, &sim, &def_meshes, &thermal, &OrbitCamera::preset_overview(), &out_png)?;
+        save_preview_png(&mut gpu, &sim, &def_meshes, &thermal, &OrbitCamera::preset_apartment_hero(), &out_png)?;
         return Ok(());
     }
 
@@ -317,6 +329,21 @@ fn main() -> Result<()> {
                     &post_png,
                 )?;
             }
+        } else if cli.demo_household {
+            agent.run_autonomous_household_demo()?;
+            if let Some(post_png) = cli.post_household_preview {
+                let thermal = snapshot.read().unwrap().thermal.clone();
+                let def_meshes = agent.ctrl.deformables.snapshot_render_meshes();
+                let sim_g = sim_arc.lock().unwrap();
+                save_preview_png(
+                    &mut agent.offscreen_gpu,
+                    &sim_g,
+                    &def_meshes,
+                    &thermal,
+                    &OrbitCamera::preset_bedroom_closeup(),
+                    &post_png,
+                )?;
+            }
         } else if let Some(task) = cli.task {
             let provider = VlmProvider::from_mode(&cli.backend, cli.model)?;
             agent.run_vlm_task(&provider, &task, cli.max_turns)?;
@@ -368,6 +395,11 @@ fn main() -> Result<()> {
                         eprintln!("[NeDO Fold Demo Error] {e}");
                     }
                 }
+                WorkerCommand::RunHouseholdDemo => {
+                    if let Err(e) = agent.run_autonomous_household_demo() {
+                        eprintln!("[Household Multi-Robot Demo Error] {e}");
+                    }
+                }
                 WorkerCommand::ResetScene(randomize) => {
                     cfg = if randomize {
                         rand_idx += 1;
@@ -379,6 +411,7 @@ fn main() -> Result<()> {
                         *worker_sim.lock().unwrap() = new_sim;
                         agent.ctrl.cfg = cfg.clone();
                         agent.ctrl.deformables.reset(&cfg);
+                        agent.ctrl.valet.reset();
                         agent.ctrl.observers[0].reset();
                         agent.ctrl.observers[1].reset();
                         agent.ctrl.arm_states = Default::default();
@@ -388,7 +421,7 @@ fn main() -> Result<()> {
                             snap.thermal = Default::default();
                         }
                         agent.ctrl.publish_snapshot(None);
-                        agent.ctrl.set_status("Dual-arm kitchen & NeDO deformables reset cleanly.");
+                        agent.ctrl.set_status("Full studio apartment, Valet & NeDO deformables reset cleanly.");
                     }
                 }
                 WorkerCommand::RunTask(task) => match &provider {
@@ -407,20 +440,22 @@ fn main() -> Result<()> {
         let _ = cmd_tx_boot.send(WorkerCommand::RunMakeTeaDemo);
     } else if cli.demo_fold {
         let _ = cmd_tx_boot.send(WorkerCommand::RunFoldClothDemo);
+    } else if cli.demo_household {
+        let _ = cmd_tx_boot.send(WorkerCommand::RunHouseholdDemo);
     } else if let Some(t) = cli.task {
         let _ = cmd_tx_boot.send(WorkerCommand::RunTask(t));
     }
 
     std::thread::spawn(move || {
         println!("==========================================================================");
-        println!(" Kitchen-RS Dual-Arm Apple Metal PBR + NeDO 113K Deformables Console");
-        println!(" Controls: Drag=Orbit | Right-Drag=Pan | Scroll=Zoom | 1-5=Cams | T=Tea | F=Fold | R=Reset");
-        println!(" Commands: /tea | /fold | /reset | /randomize | /quit | or type ANY kitchen task!");
+        println!(" Studio-RS Multi-Robot Apartment + NeDO 113K [Apple Metal PBR Console]");
+        println!(" Controls: Drag=Orbit | Right-Drag=Pan | Scroll=Zoom | 1-6=Cams | H=Household | T=Tea | F=Fold | R=Reset");
+        println!(" Commands: /household | /tea | /fold | /reset | /randomize | /quit | or type ANY room task!");
         println!("==========================================================================");
         let stdin = io::stdin();
         let mut stdout = io::stdout();
         loop {
-            print!("\nDualKitchen> ");
+            print!("\nStudioRobot> ");
             let _ = stdout.flush();
             let mut line = String::new();
             match stdin.lock().read_line(&mut line) {
@@ -435,6 +470,7 @@ fn main() -> Result<()> {
                             let _ = cmd_tx_stdin.send(WorkerCommand::Quit);
                             break;
                         }
+                        "/household" => { let _ = cmd_tx_stdin.send(WorkerCommand::RunHouseholdDemo); }
                         "/tea" => { let _ = cmd_tx_stdin.send(WorkerCommand::RunMakeTeaDemo); }
                         "/fold" => { let _ = cmd_tx_stdin.send(WorkerCommand::RunFoldClothDemo); }
                         "/reset" => { let _ = cmd_tx_stdin.send(WorkerCommand::ResetScene(false)); }
@@ -463,8 +499,8 @@ mod tests {
     #[test]
     fn test_dual_arm_kitchen_loads_and_both_arms_proprio_exact() {
         let cfg = KitchenConfig::default();
-        let mut sim = build_kitchen_sim(&cfg).expect("load bimanual kitchen MJCF");
-        assert_eq!(sim.num_arms(), 2);
+        let mut sim = build_kitchen_sim(&cfg).expect("load studio apartment MJCF");
+        assert_eq!(sim.num_arms(), 4);
 
         let dual = sim.get_dual_proprio();
         assert!(dual.left.ee_pos.y > 0.15, "left arm should sit on +Y side: {:?}", dual.left.ee_pos);
@@ -720,5 +756,137 @@ mod tests {
                 h_after
             );
         }
+    }
+
+    #[test]
+    fn test_studio_apartment_four_arms_and_valet_kinematics() {
+        let cfg = KitchenConfig::default();
+        let mut sim = build_kitchen_sim(&cfg).expect("load full studio apartment MJCF");
+        assert_eq!(sim.num_arms(), 4);
+        for cam in ["overhead_cam", "front_cam", "room_cam", "bedroom_cam", "valet_head_cam", "mob_left_wrist_cam", "mob_right_wrist_cam"] {
+            assert!(sim.get_camera(cam).is_some(), "missing camera {cam}");
+        }
+        let hh = sim.get_household_proprio();
+        assert!((hh.valet_base.x - (-0.95)).abs() < 0.05);
+        assert!((hh.valet_base.y - (-0.18)).abs() < 0.05);
+        for (idx, st) in hh.all_arms().iter().enumerate() {
+            let (p_fk, r_fk, _, _, _) = sim.compute_arm_idx_kinematics(idx, &st.q);
+            assert!((p_fk - st.ee_pos).norm() < 1e-4, "arm {idx} FK mismatch");
+            assert!(so3_log_error(&st.ee_rot, &r_fk).norm() < 1e-4, "arm {idx} rot FK mismatch");
+        }
+    }
+
+    #[test]
+    fn test_valet_astar_room_navigation_avoids_furniture() {
+        use crate::control::navigation::{RoomZone, is_point_free, plan_room_path};
+        let zones = [
+            RoomZone::CenterLounge,
+            RoomZone::BedFolding,
+            RoomZone::KitchenDock,
+            RoomZone::Nightstand,
+            RoomZone::CoffeeTable,
+        ];
+        for &z in &zones {
+            let p = z.dock_pose();
+            assert!(is_point_free(p[0], p[1]), "zone {:?} dock {:?} blocked!", z, p);
+        }
+        for &a in &zones {
+            for &b in &zones {
+                if a == b {
+                    continue;
+                }
+                let pa = [a.dock_pose()[0], a.dock_pose()[1]];
+                let pb = [b.dock_pose()[0], b.dock_pose()[1]];
+                let path = plan_room_path(pa, pb);
+                assert!(path.len() >= 2, "empty path {:?} -> {:?}", a, b);
+                for seg in path.windows(2) {
+                    for k in 0..=10 {
+                        let t = (k as f64) / 10.0;
+                        let x = seg[0][0] * (1.0 - t) + seg[1][0] * t;
+                        let y = seg[0][1] * (1.0 - t) + seg[1][1] * t;
+                        assert!(is_point_free(x, y), "path {:?}->{:?} collided at ({x:.2}, {y:.2})", a, b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_concurrent_valet_bed_cloth_fold_and_navigation() {
+        use crate::scene::apartment::{BED_TOP_Z, VALET_KITCHEN_DOCK_POSE};
+        let cfg = KitchenConfig::default();
+        let sim = build_kitchen_sim(&cfg).expect("load studio apartment");
+        let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
+        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
+
+        let span_before = {
+            let b = ctrl.deformables.body_by_name("bed_shirt").unwrap();
+            let (lo, hi, _) = b.aabb_and_center();
+            hi[1] - lo[1]
+        };
+
+        // Dispatch Valet CONCURRENTLY to Bed -> fold bed_shirt -> drive to Kitchen Dock
+        assert!(ctrl.valet_enqueue_fold_bed_and_dock("bed_shirt", true));
+
+        // While Valet is driving & folding on the bed, Chef moves BOTH kitchen arms simultaneously!
+        let d0 = ctrl.sim.lock().unwrap().get_dual_proprio();
+        let tl = crate::control::motion::ArmTransitTarget {
+            goal_pos: Vector3::new(0.42, 0.22, 0.28),
+            r_des: d0.left.ee_rot,
+            grip_half_m: 0.04,
+            max_speed: 0.26,
+            pos_tol: 0.018,
+            f_comp: Vector3::zeros(),
+            kp_ori: 70.0,
+        };
+        let tr = crate::control::motion::ArmTransitTarget {
+            goal_pos: Vector3::new(0.42, -0.22, 0.28),
+            r_des: d0.right.ee_rot,
+            grip_half_m: 0.04,
+            max_speed: 0.26,
+            pos_tol: 0.018,
+            f_comp: Vector3::zeros(),
+            kp_ori: 70.0,
+        };
+        let (ok_l, ok_r, _, _) = ctrl.transit_both_arms(&tl, &tr, 1800.0, true);
+        assert!(ok_l && ok_r);
+
+        // Let Valet finish its bed fold + return leg to Kitchen Dock
+        ctrl.valet_wait_until_idle(20000.0);
+        assert!(ctrl.valet.is_idle(), "Valet did not finish concurrent queue in time");
+
+        let b = ctrl.deformables.body_by_name("bed_shirt").unwrap();
+        let (lo, hi, _) = b.aabb_and_center();
+        let span_after = hi[1] - lo[1];
+        assert!(
+            span_after < span_before * 0.72,
+            "expected >=28% bed_shirt Y-span fold reduction: before={span_before:.4} after={span_after:.4} (L={} R={})",
+            ctrl.valet.last_bound_ok[0],
+            ctrl.valet.last_bound_ok[1],
+        );
+        for p in &b.pos {
+            assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+            assert!(p[2] >= (BED_TOP_Z as f32) - 0.005, "bed_shirt penetrated mattress: {:?}", p);
+        }
+
+        let hh = ctrl.sim.lock().unwrap().get_household_proprio();
+        let d_dock = ((hh.valet_base.x - VALET_KITCHEN_DOCK_POSE[0]).powi(2)
+            + (hh.valet_base.y - VALET_KITCHEN_DOCK_POSE[1]).powi(2))
+        .sqrt();
+        assert!(d_dock < 0.08, "Valet should arrive at Kitchen Dock, err={d_dock:.3} m");
+        assert!((hh.valet_base.lift - VALET_KITCHEN_DOCK_POSE[3]).abs() < 0.025);
+    }
+
+    #[test]
+    fn test_valet_kitchen_to_nightstand_mug_delivery() {
+        let cfg = KitchenConfig::default();
+        let sim = build_kitchen_sim(&cfg).expect("load studio apartment");
+        let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
+        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
+
+        let mv = ctrl.chef_move_mug_to_serve_coaster();
+        assert!(mv.success, "Chef serve coaster placement failed: {}", mv.message);
+        let dlv = ctrl.valet_deliver_tea_to_nightstand();
+        assert!(dlv.success, "Valet bedside delivery failed: {}", dlv.message);
     }
 }

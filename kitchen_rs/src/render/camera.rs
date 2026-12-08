@@ -57,27 +57,48 @@ pub struct OrbitCamera {
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        Self {
-            target: Vec3::new(0.45, -0.02, 0.18),
-            distance: 1.92,
-            yaw: -3.04, // Clean centered hero angle framing BOTH Panda arms + unobstructed vessels & appliances
-            pitch: 0.56,
-            fovy_deg: 45.0,
-        }
+        Self::preset_apartment_hero()
     }
 }
 
 impl OrbitCamera {
+    /// Full sunlit studio apartment hero view framing Kitchen + Chef, Bedroom + Bed + Valet, and Lounge!
+    pub fn preset_apartment_hero() -> Self {
+        Self {
+            target: Vec3::new(-0.76, 0.08, -0.22),
+            distance: 3.65,
+            yaw: -2.68,
+            pitch: 0.58,
+            fovy_deg: 46.0,
+        }
+    }
+
     pub fn preset_overview() -> Self {
-        Self::default()
+        Self {
+            target: Vec3::new(0.45, -0.02, 0.18),
+            distance: 1.92,
+            yaw: -3.04,
+            pitch: 0.56,
+            fovy_deg: 45.0,
+        }
+    }
+
+    pub fn preset_bedroom_closeup() -> Self {
+        Self {
+            target: Vec3::new(-1.62, 1.15, -0.22),
+            distance: 1.75,
+            yaw: -2.02,
+            pitch: 0.52,
+            fovy_deg: 46.0,
+        }
     }
 
     pub fn preset_overhead() -> Self {
         Self {
-            target: Vec3::new(0.48, 0.0, 0.06),
-            distance: 1.56,
+            target: Vec3::new(-0.85, 0.10, -0.45),
+            distance: 4.35,
             yaw: 0.0,
-            pitch: 1.46,
+            pitch: 1.48,
             fovy_deg: 48.0,
         }
     }
@@ -102,24 +123,14 @@ impl OrbitCamera {
         }
     }
 
+    #[allow(dead_code)]
     pub fn preset_left_station() -> Self {
-        Self {
-            target: Vec3::new(0.46, 0.34, 0.14),
-            distance: 1.10,
-            yaw: -2.55,
-            pitch: 0.46,
-            fovy_deg: 44.0,
-        }
+        Self::preset_bedroom_closeup()
     }
 
+    #[allow(dead_code)]
     pub fn preset_right_cooking() -> Self {
-        Self {
-            target: Vec3::new(0.46, -0.34, 0.14),
-            distance: 1.10,
-            yaw: -2.15,
-            pitch: 0.46,
-            fovy_deg: 44.0,
-        }
+        Self::preset_overview()
     }
 
     pub fn eye_pos(&self) -> Vec3 {
@@ -155,7 +166,7 @@ impl OrbitCamera {
     }
 
     pub fn zoom(&mut self, delta: f32) {
-        self.distance = (self.distance * (1.0 - delta * 0.10)).clamp(0.32, 3.8);
+        self.distance = (self.distance * (1.0 - delta * 0.10)).clamp(0.32, 6.8);
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::agent::vlm::{VlmDecision, VlmProvider};
 use crate::control::motion::DualArmController;
+use crate::control::navigation::RoomZone;
 use crate::control::types::{ExecutionResult, GraspPose6D, PrimitiveEvent};
 use crate::dataset::recorder::EpisodeRecorder;
 use crate::perception::affordance::{find_free_placement_slot, parse_direction_hint, synthesize_pose_from_box};
@@ -104,10 +105,12 @@ impl ClosedLoopKitchenAgent {
             let wrist_png = encode_annotated_png(&rgbd_wrist.rgb, rgbd_wrist.width, rgbd_wrist.height, None)?;
 
             let thermal_str = self.ctrl.snapshot.read().unwrap().thermal.summary_line();
+            let vb = self.ctrl.valet.cmd_base;
             let proprio_str = format!(
-                "LEFT: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | RIGHT: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={}",
+                "CHEF_L: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | CHEF_R: ee=[{:.3},{:.3},{:.3}] jaw={:.1}mm holding={} | VALET_MOBILE: pos=[{:.2},{:.2}] yaw={:.0}deg lift={:.2}m idle={} ({})",
                 dual.left.ee_pos.x, dual.left.ee_pos.y, dual.left.ee_pos.z, dual.left.finger_width_m * 1000.0, hold_l,
-                dual.right.ee_pos.x, dual.right.ee_pos.y, dual.right.ee_pos.z, dual.right.finger_width_m * 1000.0, hold_r
+                dual.right.ee_pos.x, dual.right.ee_pos.y, dual.right.ee_pos.z, dual.right.finger_width_m * 1000.0, hold_r,
+                vb[0], vb[1], vb[2].to_degrees(), vb[3], self.ctrl.valet.is_idle(), self.ctrl.valet.status
             );
 
             self.ctrl.set_status(format!("[T{turn}] Querying {}...", provider.display_name()));
@@ -479,6 +482,40 @@ impl ClosedLoopKitchenAgent {
                 };
                 let arm = self.resolve_arm(dec, Some(target_xy[1]), dual);
                 self.ctrl.knead_or_press_deformable(arm, target_xy, presses)
+            }
+            "valet_navigate" => {
+                let z_str = dec.params.get("zone").and_then(|v| v.as_str()).unwrap_or("center");
+                let zone = RoomZone::parse(z_str).unwrap_or(RoomZone::CenterLounge);
+                self.ctrl.valet_navigate_to_zone(zone)
+            }
+            "valet_fold_cloth" => {
+                let cname = dec
+                    .params
+                    .get("cloth_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("bed_shirt");
+                let concurrent = p_bool("concurrent", false);
+                let dock_after = p_bool("dock_after", false);
+                if concurrent {
+                    let ok = self.ctrl.valet_enqueue_fold_bed_and_dock(cname, dock_after);
+                    ExecutionResult {
+                        arm: ArmId::Right,
+                        primitive: "valet_fold_cloth".into(),
+                        event: if ok { PrimitiveEvent::Success } else { PrimitiveEvent::UnexpectedContact },
+                        success: ok,
+                        message: format!("[Valet] Dispatched concurrent bed fold of '{cname}' in background (Chef free to cook!)."),
+                        jaw_width_mm: 80.0,
+                        payload_n: 0.0,
+                        peak_force_n: 0.0,
+                        steps_taken: 0,
+                    }
+                } else {
+                    self.ctrl.valet_fold_bed_cloth(cname)
+                }
+            }
+            "valet_deliver_tea_to_nightstand" => {
+                let _ = self.ctrl.chef_move_mug_to_serve_coaster();
+                self.ctrl.valet_deliver_tea_to_nightstand()
             }
             other => invalid_res(ArmId::Right, &format!("Unknown primitive: {other}")),
         }

@@ -16,9 +16,17 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop bimanual robotic physical reasoning controller operating TWO 7-DoF Franka Panda arms ("left" and "right") in a full realistic 1.48 m sculpted 3D kitchen.
-- "left" arm (base at y=+0.34) owns the left zone (y > 0): sliding wooden tea drawer, hinged spice cabinet, glass-front mini-fridge (with visible chilled milk bottle inside), stainless sink & curved gooseneck faucet tap, squishable yellow dish sponge beside the sink, woven sage linen kitchen dish towel (front-left counter), sage ceramic bowl, crimson tea bag, white sugar cube, and shares the central terracotta porcelain mug & walnut cutting board (green apple + butter).
-- "right" arm (base at y=-0.34) owns the right zone (y < 0): 2-burner induction stove + dual rotary knobs, brushed-steel gooseneck kettle, cast-iron skillet on rear burner, kneadable soft pastry dough mound (front-right counter), glazed porcelain milk carafe, tea canister, glass-front countertop microwave, and shares the central terracotta mug & cutting board.
+pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop multi-robot household physical reasoning controller operating a TWO-ROBOT TEAM inside a full 4.4 m x 4.2 m sunlit studio apartment:
+- ROBOT 1 ("Chef", Kitchen Dual-Arm Cell): TWO 7-DoF Franka Panda arms ("left" and "right") at the full 1.48 m sculpted kitchen counter:
+  - "left" arm (base at y=+0.34) owns the left kitchen zone (y > 0): sliding wooden tea drawer, hinged spice cabinet, glass-front mini-fridge (with chilled milk bottle), stainless sink & faucet, yellow dish sponge, woven linen kitchen towel, sage ceramic bowl, crimson tea bag, white sugar cube, and shares the central terracotta porcelain mug & walnut cutting board (green apple + butter).
+  - "right" arm (base at y=-0.34) owns the right kitchen zone (y < 0): 2-burner induction stove + dual knobs, brushed-steel gooseneck kettle, cast-iron skillet, soft plastic pastry dough, glazed porcelain milk carafe, tea canister, glass-front microwave, and shares the central terracotta mug & cutting board.
+- ROBOT 2 ("Valet", Holonomic Mobile Bimanual Home Assistant): 4-DoF wheeled base + telescoping torso lift + TWO mobile 7-DoF Panda arms navigating the entire studio apartment across zones:
+  - "bed" (modern oak platform bed with NeDO deformable "bed_shirt" and "bed_blanket" to fold & tidy!)
+  - "nightstand" (oak bedside nightstand with glowing lamp and ceramic tea coaster for serving hot tea!)
+  - "kitchen" (dock right in front of the kitchen serving coaster to pick up hot tea or food from Chef!)
+  - "coffee_table" (living room lounge sofa & oak coffee table)
+  - "center" (open central corridor)
+You can run Valet CONCURRENTLY in the background while Chef works in the kitchen (just like two humans cooperating in a home)!
 You NEVER output millimeter coordinates — choose a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000], plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF poses.
 
 EXECUTION MODES:
@@ -61,6 +69,17 @@ COOPERATIVE BIMANUAL SKILLS ("mode": "bimanual"):
    Press/knead a soft or plastic deformable (pastry dough or yellow dish sponge) compliantly with closed fingers.
    Required: ("target_id" OR "box_yxyx" OR "params": {"target_name": "pastry_dough"|"dish_sponge"}),
    Optional: "params": {"presses": 2}
+
+MOBILE VALET HOME ASSISTANT SKILLS (Full Studio Apartment + Concurrent Multitasking!):
+14. "valet_navigate":
+   Drive Mobile Valet along an obstacle-free A* floor path to any apartment zone.
+   Required: "params": {"zone": "bed"|"kitchen"|"nightstand"|"coffee_table"|"center"}
+15. "valet_fold_cloth":
+   Valet navigates to the bed and folds a NeDO deformable garment ("bed_shirt" or "bed_blanket") in half with BOTH mobile arms!
+   Optional: "params": {"cloth_name": "bed_shirt", "concurrent": false, "dock_after": false}
+   (Set "concurrent": true to dispatch Valet in the background immediately so Chef can start making tea AT THE EXACT SAME TIME!)
+16. "valet_deliver_tea_to_nightstand":
+   Chef moves the brewed hot terracotta tea mug to the front kitchen serve coaster, then Valet picks it up, drives across the studio apartment, and serves it gently onto the bedside nightstand coaster!
 
 TERMINAL STATES:
 - "DONE": Visually verified that EVERY part of the user's goal is complete in the CURRENT images.
@@ -713,6 +732,9 @@ fn hoist_top_level_params(val: &Value, dec: &mut VlmDecision) {
         "cloth_name",
         "target_name",
         "presses",
+        "zone",
+        "concurrent",
+        "dock_after",
     ] {
         if let Some(v) = val.get(key) {
             if !v.is_null() && !dec.params.contains_key(key) {

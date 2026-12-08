@@ -195,4 +195,84 @@ impl ClosedLoopKitchenAgent {
         self.finish_episode_recording("fold the linen kitchen towel in half and knead the pastry dough");
         Ok(())
     }
+
+    /// Flagship Full-Apartment Concurrent Multi-Robot Household Demo ("Think Like Humans"!):
+    ///
+    /// - PHASE 1 (SIMULTANEOUS CONCURRENT EXECUTION IN THE SAME 500 HZ LOOP):
+    ///   * Robot 2 (Mobile Valet): Navigates via A* to the Bed -> bimanually folds `bed_shirt`
+    ///     in half using pretrained NeDO 113K + DAT cloth physics -> drives to Kitchen Delivery Dock!
+    ///   * Robot 1 (Kitchen Chef): AT THE EXACT SAME TIME turns stove ON, drops tea bag & sugar,
+    ///     boils kettle to 100 C, and executes cooperative `bimanual_stabilize_and_pour` of hot
+    ///     water (10/10) + creamy milk (8/8) into the terracotta mug!
+    /// - PHASE 2 (COOPERATIVE CROSS-ROOM HUMAN-STYLE HANDOFF & BEDSIDE TEA SERVICE):
+    ///   * Chef moves the freshly brewed hot terracotta mug to the front kitchen serving coaster.
+    ///   * Mobile Valet grasps the mug smoothly at counter height, navigates across the open
+    ///     studio corridor keeping it level, and serves hot tea onto the bedside nightstand!
+    pub fn run_autonomous_household_demo(&mut self) -> Result<()> {
+        println!("\n=== FULL STUDIO APARTMENT MULTI-ROBOT DEMO (Chef Brewing Tea || Mobile Valet Folding Bed Shirt + Delivery) ===");
+        let shirt_span_0 = self
+            .ctrl
+            .deformables
+            .body_by_name("bed_shirt")
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                hi[1] - lo[1]
+            })
+            .unwrap_or(0.0);
+
+        // 1. Dispatch Mobile Valet CONCURRENTLY to the bed ('bed_shirt') while Chef brews hot milk tea!
+        //    Valet stays in the bedroom zone while Chef pours so overhead RGB-D stays 100% unobstructed.
+        self.ctrl.valet_enqueue_fold_bed_and_dock("bed_shirt", false);
+        println!("  [CONCURRENT LAUNCH] Mobile Valet dispatched to bed ('bed_shirt') while Chef brews hot milk tea!");
+
+        // 2. Chef runs the ENTIRE cooperative tea brew AT THE EXACT SAME TIME Valet folds bed clothes!
+        self.run_autonomous_make_tea_demo()?;
+
+        // Wait cleanly if Valet is still finishing its bed cloth fold
+        self.ctrl.valet_wait_until_idle(12000.0);
+        let shirt_span_1 = self
+            .ctrl
+            .deformables
+            .body_by_name("bed_shirt")
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                hi[1] - lo[1]
+            })
+            .unwrap_or(shirt_span_0);
+        println!(
+            "  [VALET BED FOLD] 'bed_shirt' Y-span {:.1} mm -> {:.1} mm (-{:.0}%, L={} R={})",
+            shirt_span_0 * 1000.0,
+            shirt_span_1 * 1000.0,
+            ((1.0 - shirt_span_1 / shirt_span_0.max(1e-6)) * 100.0).clamp(0.0, 100.0),
+            self.ctrl.valet.last_bound_ok[0],
+            self.ctrl.valet.last_bound_ok[1],
+        );
+
+        // 3. Synchronized Cross-Robot Handoff: Valet drives to Kitchen Dock WHILE Chef places mug on serve coaster!
+        let v_start = [self.ctrl.valet.cmd_base[0], self.ctrl.valet.cmd_base[1]];
+        self.ctrl.valet.enqueue_drive_to_pose(
+            v_start,
+            crate::scene::apartment::VALET_KITCHEN_DOCK_POSE,
+            0.78,
+            "Valet: Driving from bed to kitchen serve dock for hot tea pickup",
+        );
+        let mv = self.ctrl.chef_move_mug_to_serve_coaster();
+        println!("  [CHEF SERVE] {} ({})", mv.event.as_str(), mv.message);
+
+        let dlv = self.ctrl.valet_deliver_tea_to_nightstand();
+        println!("  [VALET BEDSIDE DELIVERY] {} ({})", dlv.event.as_str(), dlv.message);
+
+        let thermal_line = self.ctrl.snapshot.read().unwrap().thermal.summary_line();
+        let msg = format!(
+            "HOUSEHOLD COMPLETE | Bed Shirt: {:.0}mm->{:.0}mm (-{:.0}%) | {} | {}",
+            shirt_span_0 * 1000.0,
+            shirt_span_1 * 1000.0,
+            ((1.0 - shirt_span_1 / shirt_span_0.max(1e-6)) * 100.0).clamp(0.0, 100.0),
+            dlv.message,
+            thermal_line
+        );
+        self.ctrl.set_status(&msg);
+        println!("=== {msg} ===");
+        Ok(())
+    }
 }

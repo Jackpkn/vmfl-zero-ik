@@ -16,6 +16,8 @@ pub struct ArmVizOverlay {
 pub struct VizOverlay {
     pub left: ArmVizOverlay,
     pub right: ArmVizOverlay,
+    pub valet_path: Vec<Vec3>,
+    pub valet_base_xy: [f32; 2],
 }
 
 fn push_steam_plume(
@@ -142,5 +144,28 @@ pub fn append_dynamic_effects(
         // Left Arm: cyan planned / mint executed; Right Arm: amber planned / gold executed
         push_arm_ribbon(items, &v.left, [0.08, 0.88, 1.0, 0.86], [0.22, 0.96, 0.56, 0.78]);
         push_arm_ribbon(items, &v.right, [1.0, 0.62, 0.12, 0.86], [1.0, 0.86, 0.24, 0.78]);
+        // Mobile Valet A* studio floor navigation ribbon
+        for seg in v.valet_path.windows(2) {
+            let a = seg[0];
+            let b = seg[1];
+            let steps = (((b - a).length() / 0.10).ceil() as usize).clamp(1, 20);
+            for k in 0..=steps {
+                let p = a.lerp(b, (k as f32) / (steps as f32));
+                let model = Mat4::from_translation(p) * Mat4::from_scale(Vec3::new(0.022, 0.022, 0.006));
+                items.push(DrawItem {
+                    mesh_key: MeshKey::Cylinder,
+                    uniforms: ObjectUniforms {
+                        model: model.to_cols_array_2d(),
+                        normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
+                        base_color: [0.10, 0.92, 0.84, 0.76],
+                        pbr_params: [0.0, 0.3, 1.15, 0.0],
+                    },
+                    world_pos: p.to_array(),
+                    cast_shadow: false,
+                    include_in_depth: false,
+                    is_transparent: true,
+                });
+            }
+        }
     }
 }

@@ -30,28 +30,61 @@ pub fn resolve_geom_material(
     let mut visible = true;
 
     let nm = g.name.as_str();
-    if nm == "table_top" || nm == "kitchen_counter_slab" {
-        style = 1.0; // Butcher-block oak grain
-        roughness = 0.44;
-        if nm == "table_top" {
-            pos = Vec3::new(0.39, 0.0, 0.0);
-            scale = Vec3::new(0.54, 0.76, 1.0);
-        }
+    if nm == "table_top" || nm == "kitchen_counter_slab" || nm == "apartment_wood_floor" {
+        style = 1.0; // Butcher-block oak grain / warm hardwood oak parquet
+        roughness = if nm == "apartment_wood_floor" { 0.42 } else { 0.44 };
     } else if nm == "kitchen_backsplash" {
         style = 2.0; // Warm glazed ceramic subway tiles
         roughness = 0.24;
     } else if nm == "kitchen_floor" {
         style = 3.0; // Ceramic floor tiles
         roughness = 0.55;
+    } else if nm == "apartment_floor_col" {
+        visible = false; // Physics-only floor plane (visualized by wood parquet & kitchen tile boxes)
     } else if nm == "cutting_board"
         || nm == "kitchen_shelf_wood"
         || nm == "knife_block_wood"
         || nm == "tea_canister_lid_vis"
+        || nm == "bed_frame_oak"
+        || nm.starts_with("bed_leg_")
+        || nm == "nightstand_body"
+        || nm == "nightstand_drawer_face"
+        || nm == "coffee_table_top"
+        || nm.starts_with("laundry_hamper")
+        || nm == "apt_window_sill"
         || nm.starts_with("drawer_")
         || nm.starts_with("cab_")
     {
-        style = 4.0; // Rich dark walnut grain
+        style = 4.0; // Rich dark walnut / warm oak furniture grain
         roughness = 0.42;
+    } else if nm == "bed_mattress"
+        || nm.starts_with("bed_pillow_")
+        || nm == "bed_headboard"
+        || nm.starts_with("sofa_")
+        || nm == "bedroom_rug"
+        || nm == "lounge_rug"
+    {
+        style = 9.0; // Woven upholstery / quilted linen fabric
+        roughness = 0.88;
+        metallic = 0.01;
+    } else if nm == "nightstand_lamp_shade" {
+        emissive = 1.65;
+        roughness = 0.55;
+    } else if nm == "apt_window_sky" {
+        emissive = 1.30;
+        roughness = 0.12;
+    } else if nm == "valet_led_ring" || nm == "valet_eye_led" {
+        emissive = 2.35;
+        roughness = 0.18;
+    } else if nm == "valet_visor" {
+        metallic = 0.24;
+        roughness = 0.06;
+    } else if nm.starts_with("valet_") {
+        metallic = if nm.contains("wheel") { 0.08 } else { 0.48 };
+        roughness = if nm.contains("wheel") { 0.78 } else { 0.28 };
+    } else if nm == "nightstand_coaster" || nm == "kitchen_serve_coaster" {
+        style = 7.0;
+        roughness = 0.22;
     } else if nm == "fridge_door_glass"
         || nm == "fridge_shelf_glass"
         || nm == "mw_door_glass"

@@ -20,6 +20,7 @@ pub enum WorkerCommand {
     RunTask(String),
     RunMakeTeaDemo,
     RunFoldClothDemo,
+    RunHouseholdDemo,
     ResetScene(bool),
     Quit,
 }
@@ -37,6 +38,7 @@ struct KitchenWindowApp {
     cmd_tx: Sender<WorkerCommand>,
     gpu: Option<WindowGpuState>,
     camera: OrbitCamera,
+    follow_valet: bool,
     dragging_left: bool,
     dragging_right: bool,
     last_cursor: Option<(f64, f64)>,
@@ -52,7 +54,7 @@ impl ApplicationHandler for KitchenWindowApp {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("Kitchen-RS Dual-Arm + NeDO [Apple Metal] (1-5: Cams | T: Tea | F: Fold Cloth | R: Reset)")
+            .with_title("Studio-RS Multi-Robot Apartment + NeDO [Apple Metal] (1-6: Cams | H: Household | T: Tea | F: Fold | R: Reset)")
             .with_inner_size(LogicalSize::new(1360.0, 840.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create macOS window"));
         let size = window.inner_size();
@@ -165,11 +167,34 @@ impl ApplicationHandler for KitchenWindowApp {
                 if event.state == ElementState::Pressed {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         match code {
-                            KeyCode::Digit1 => self.camera = OrbitCamera::preset_overview(),
-                            KeyCode::Digit2 => self.camera = OrbitCamera::preset_overhead(),
-                            KeyCode::Digit3 => self.camera = OrbitCamera::preset_tea_closeup(),
-                            KeyCode::Digit4 => self.camera = OrbitCamera::preset_left_station(),
-                            KeyCode::Digit5 => self.camera = OrbitCamera::preset_right_cooking(),
+                            KeyCode::Digit1 => {
+                                self.follow_valet = false;
+                                self.camera = OrbitCamera::preset_apartment_hero();
+                            }
+                            KeyCode::Digit2 => {
+                                self.follow_valet = false;
+                                self.camera = OrbitCamera::preset_overview();
+                            }
+                            KeyCode::Digit3 => {
+                                self.follow_valet = false;
+                                self.camera = OrbitCamera::preset_bedroom_closeup();
+                            }
+                            KeyCode::Digit4 => {
+                                self.follow_valet = false;
+                                self.camera = OrbitCamera::preset_overhead();
+                            }
+                            KeyCode::Digit5 => {
+                                self.follow_valet = false;
+                                self.camera = OrbitCamera::preset_tea_closeup();
+                            }
+                            KeyCode::Digit6 => {
+                                self.follow_valet = !self.follow_valet;
+                                println!("[UI] Follow-Valet camera: {}", if self.follow_valet { "ON" } else { "OFF" });
+                            }
+                            KeyCode::KeyH => {
+                                println!("[UI] Triggered Concurrent Multi-Robot Household Demo (Chef Tea || Valet Bed Cloth Fold + Delivery)!");
+                                let _ = self.cmd_tx.send(WorkerCommand::RunHouseholdDemo);
+                            }
                             KeyCode::KeyT => {
                                 println!("[UI] Triggered Bimanual Make-Tea demo!");
                                 let _ = self.cmd_tx.send(WorkerCommand::RunMakeTeaDemo);
@@ -179,7 +204,7 @@ impl ApplicationHandler for KitchenWindowApp {
                                 let _ = self.cmd_tx.send(WorkerCommand::RunFoldClothDemo);
                             }
                             KeyCode::KeyR => {
-                                println!("[UI] Resetting dual-arm kitchen scene...");
+                                println!("[UI] Resetting full studio apartment scene...");
                                 let _ = self.cmd_tx.send(WorkerCommand::ResetScene(false));
                             }
                             KeyCode::Escape => {
@@ -221,9 +246,18 @@ impl ApplicationHandler for KitchenWindowApp {
                     };
                     let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
                     let aspect = (gpu.config.width as f32) / (gpu.config.height.max(1) as f32);
-                    let (vp, eye, fwd) = self.camera.view_proj(aspect);
 
                     if let Ok(snap) = self.snapshot.read() {
+                        if self.follow_valet {
+                            let target = glam::Vec3::new(
+                                snap.viz.valet_base_xy[0],
+                                snap.viz.valet_base_xy[1],
+                                -0.22,
+                            );
+                            self.camera.target = self.camera.target.lerp(target, (dt * 6.0).min(1.0));
+                            self.camera.distance = self.camera.distance.clamp(1.1, 2.3);
+                        }
+                        let (vp, eye, fwd) = self.camera.view_proj(aspect);
                         gpu.renderer.render_to_view(
                             &view,
                             gpu.config.width,
@@ -264,7 +298,8 @@ pub fn run_interactive_metal_window(
         snapshot,
         cmd_tx,
         gpu: None,
-        camera: OrbitCamera::preset_overview(),
+        camera: OrbitCamera::preset_apartment_hero(),
+        follow_valet: false,
         dragging_left: false,
         dragging_right: false,
         last_cursor: None,

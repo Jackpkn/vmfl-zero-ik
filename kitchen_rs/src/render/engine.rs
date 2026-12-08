@@ -163,7 +163,11 @@ impl KitchenRenderer {
                     pbr_params: [mat.metallic, mat.roughness, mat.emissive, mat.style],
                 },
                 world_pos: mat.pos.to_array(),
-                cast_shadow: !is_transparent && g.geom_type != GeomType::Plane && g.name != "kitchen_floor",
+                cast_shadow: !is_transparent
+                    && g.geom_type != GeomType::Plane
+                    && g.name != "kitchen_floor"
+                    && g.name != "apartment_wood_floor"
+                    && !g.name.ends_with("_rug"),
                 include_in_depth: !is_glass && g.name != "kitchen_counter_slab",
                 is_transparent,
             });
@@ -212,10 +216,10 @@ impl KitchenRenderer {
         thermal: &KitchenThermalState,
         items: &[DrawItem],
     ) {
-        let light_pos = Vec3::new(0.14, -0.62, 1.85);
-        let light_target = Vec3::new(0.46, 0.0, 0.06);
+        let light_pos = Vec3::new(-0.78, -0.95, 3.25);
+        let light_target = Vec3::new(-0.88, 0.16, -0.35);
         let light_dir = (light_pos - light_target).normalize();
-        let light_vp = orthographic_rh(-1.45, 1.45, -1.45, 1.45, 0.20, 4.2)
+        let light_vp = orthographic_rh(-3.15, 3.15, -3.15, 3.15, 0.40, 7.8)
             * look_at_rh(light_pos, light_target, Vec3::Z);
 
         let b1 = thermal.burner1_pos;
