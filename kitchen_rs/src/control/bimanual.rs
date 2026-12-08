@@ -672,4 +672,251 @@ impl DualArmController {
             steps_taken: total_steps,
         }
     }
+
+    /// Cooperative Skill 5: `bimanual_fold_cloth` (Powered by Pretrained 113K NeDO + DAT Contact)!
+    ///
+    /// Both Panda arms simultaneously approach and pinch opposite corners of a deformable cloth
+    /// (`kitchen_towel`), lift it along a smooth high fold arc while NeDO solves real cloth
+    /// draping & DAT guarantees penetration-free two-layer contact, lay the top half cleanly onto
+    /// the bottom half, release, and let it settle flat on the oak countertop.
+    pub fn bimanual_fold_cloth(&mut self, cloth_name: &str) -> ExecutionResult {
+        let Some((c_fr, c_fl, c_br, c_bl, initial_span_x)) = self.deformables.body_by_name(cloth_name).and_then(|b| {
+            let [i_fr, i_fl, i_br, i_bl] = b.cloth_corner_indices()?;
+            let (lo, hi, _) = b.aabb_and_center();
+            Some((
+                Vector3::new(b.pos[i_fr][0] as f64, b.pos[i_fr][1] as f64, b.pos[i_fr][2] as f64),
+                Vector3::new(b.pos[i_fl][0] as f64, b.pos[i_fl][1] as f64, b.pos[i_fl][2] as f64),
+                Vector3::new(b.pos[i_br][0] as f64, b.pos[i_br][1] as f64, b.pos[i_br][2] as f64),
+                Vector3::new(b.pos[i_bl][0] as f64, b.pos[i_bl][1] as f64, b.pos[i_bl][2] as f64),
+                (hi[0] - lo[0]) as f64,
+            ))
+        }) else {
+            return ExecutionResult {
+                arm: ArmId::Right,
+                primitive: "bimanual_fold_cloth".into(),
+                event: PrimitiveEvent::UnexpectedContact,
+                success: false,
+                message: format!("[Bimanual] Cloth '{cloth_name}' not found in NeDO deformable world."),
+                jaw_width_mm: 80.0,
+                payload_n: 0.0,
+                peak_force_n: 0.0,
+                steps_taken: 0,
+            };
+        };
+
+        self.set_status(format!("[NeDO Bimanual] Folding '{cloth_name}' cleanly in half..."));
+        self.deformables.set_press_mode(ArmId::Left, false);
+        self.deformables.set_press_mode(ArmId::Right, false);
+        let mut total_steps = 0usize;
+
+        // Top-down neutral pinch frames so fingers align cleanly with the towel edge
+        let r_down = Matrix3::from_columns(&[Vector3::x(), -Vector3::y(), -Vector3::z()]);
+
+        // Inset 8 mm from the back corners (well inside comfortable reach for BOTH Left & Right arms!)
+        let grasp_l = Vector3::new(c_bl.x - 0.008, c_bl.y - 0.010, self.table_z + 0.014);
+        let grasp_r = Vector3::new(c_br.x - 0.008, c_br.y + 0.010, self.table_z + 0.014);
+        let place_l = Vector3::new(c_fl.x + 0.016, c_fl.y - 0.010, self.table_z + 0.028);
+        let place_r = Vector3::new(c_fr.x + 0.016, c_fr.y + 0.010, self.table_z + 0.028);
+        let mid_x = 0.5 * (grasp_l.x + place_l.x);
+
+        // 1. PARALLEL hover above back-left & back-right towel corners (19 cm Y-separation, clear of obstacles)
+        let tl_hov = ArmTransitTarget {
+            goal_pos: Vector3::new(grasp_l.x, grasp_l.y, self.table_z + 0.14),
+            r_des: r_down,
+            grip_half_m: 0.035,
+            max_speed: 0.28,
+            pos_tol: 0.014,
+            f_comp: Vector3::zeros(),
+            kp_ori: 76.0,
+        };
+        let tr_hov = ArmTransitTarget {
+            goal_pos: Vector3::new(grasp_r.x, grasp_r.y, self.table_z + 0.14),
+            r_des: r_down,
+            grip_half_m: 0.035,
+            max_speed: 0.28,
+            pos_tol: 0.014,
+            f_comp: Vector3::zeros(),
+            kp_ori: 76.0,
+        };
+        let (_, _, _, ns1) = self.transit_both_arms(&tl_hov, &tr_hov, 2400.0, false);
+        total_steps += ns1;
+
+        // 2. PARALLEL descend onto back corners
+        let tl_desc = ArmTransitTarget {
+            goal_pos: grasp_l,
+            r_des: r_down,
+            grip_half_m: 0.030,
+            max_speed: 0.15,
+            pos_tol: 0.010,
+            f_comp: Vector3::zeros(),
+            kp_ori: 82.0,
+        };
+        let tr_desc = ArmTransitTarget {
+            goal_pos: grasp_r,
+            r_des: r_down,
+            grip_half_m: 0.030,
+            max_speed: 0.15,
+            pos_tol: 0.010,
+            f_comp: Vector3::zeros(),
+            kp_ori: 82.0,
+        };
+        let (_, _, mut dual, ns2) = self.transit_both_arms(&tl_desc, &tr_desc, 1800.0, false);
+        total_steps += ns2;
+
+        // 3. Close both grippers & explicitly bind both towel corners in NeDO
+        let bound_l = self.deformables.bind_arm(ArmId::Left, dual.left.ee_pos, dual.left.ee_rot, 0.040, Some(cloth_name));
+        let bound_r = self.deformables.bind_arm(ArmId::Right, dual.right.ee_pos, dual.right.ee_rot, 0.040, Some(cloth_name));
+        for _ in 0..self.steps_for_ms(220.0) {
+            let vl = (4.0 * (grasp_l - dual.left.ee_pos)).map(|c| c.clamp(-0.03, 0.03));
+            let vr = (4.0 * (grasp_r - dual.right.ee_pos)).map(|c| c.clamp(-0.03, 0.03));
+            let tau_l = self.controllers[0].compute_torque(&dual.left, vl, Vector3::new(130.0, 130.0, 140.0), &r_down, Vector3::zeros(), 82.0, None);
+            let tau_r = self.controllers[1].compute_torque(&dual.right, vr, Vector3::new(130.0, 130.0, 140.0), &r_down, Vector3::zeros(), 82.0, None);
+            let (d_post, _, _) = self.step_both_arms(&tau_l, 0.0, &tau_r, 0.0, ArmId::Right);
+            dual = d_post;
+            total_steps += 1;
+        }
+
+        // 4. Smooth 3-stage semicircular fold arc (NeDO + DAT solves live cloth draping & self-contact!)
+        let arc_waypoints = [
+            (Vector3::new(grasp_l.x - 0.012, grasp_l.y, self.table_z + 0.105), Vector3::new(grasp_r.x - 0.012, grasp_r.y, self.table_z + 0.105), 0.15, 1300.0),
+            (Vector3::new(mid_x, grasp_l.y, self.table_z + 0.120), Vector3::new(mid_x, grasp_r.y, self.table_z + 0.120), 0.15, 1300.0),
+            (place_l, place_r, 0.13, 1600.0),
+        ];
+        for (wl, wr, spd, ms) in arc_waypoints {
+            let tl = ArmTransitTarget { goal_pos: wl, r_des: r_down, grip_half_m: 0.0, max_speed: spd, pos_tol: 0.012, f_comp: Vector3::zeros(), kp_ori: 82.0 };
+            let tr = ArmTransitTarget { goal_pos: wr, r_des: r_down, grip_half_m: 0.0, max_speed: spd, pos_tol: 0.012, f_comp: Vector3::zeros(), kp_ori: 82.0 };
+            let (_, _, d_wp, ns) = self.transit_both_arms(&tl, &tr, ms, false);
+            dual = d_wp;
+            total_steps += ns;
+        }
+
+        // 5. Release both towel corners & lift straight up while NeDO settles the folded 2-layer cloth!
+        self.deformables.release_arm(ArmId::Left);
+        self.deformables.release_arm(ArmId::Right);
+        let tl_rel = ArmTransitTarget {
+            goal_pos: Vector3::new(place_l.x, place_l.y, self.table_z + 0.125),
+            r_des: r_down,
+            grip_half_m: 0.04,
+            max_speed: 0.22,
+            pos_tol: 0.016,
+            f_comp: Vector3::zeros(),
+            kp_ori: 70.0,
+        };
+        let tr_rel = ArmTransitTarget {
+            goal_pos: Vector3::new(place_r.x, place_r.y, self.table_z + 0.125),
+            r_des: r_down,
+            grip_half_m: 0.04,
+            max_speed: 0.22,
+            pos_tol: 0.016,
+            f_comp: Vector3::zeros(),
+            kp_ori: 70.0,
+        };
+        let (_, _, _, ns_rel) = self.transit_both_arms(&tl_rel, &tr_rel, 950.0, false);
+        total_steps += ns_rel;
+
+        // Let folded cloth settle smoothly under gravity & DAT contact
+        let (_, _) = self.compliant_hold(ArmId::Right, 420.0, 0.04, Vector3::zeros());
+        let clr = self.release_and_clear_both();
+        total_steps += clr.steps_taken;
+        let _ = dual;
+
+        let final_span_x = self
+            .deformables
+            .body_by_name(cloth_name)
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                (hi[0] - lo[0]) as f64
+            })
+            .unwrap_or(initial_span_x);
+        let pct = ((1.0 - final_span_x / initial_span_x.max(1e-6)) * 100.0).clamp(0.0, 100.0);
+
+        ExecutionResult {
+            arm: ArmId::Right,
+            primitive: "bimanual_fold_cloth".into(),
+            event: PrimitiveEvent::Success,
+            success: bound_l && bound_r && final_span_x < initial_span_x * 0.80,
+            message: format!(
+                "[NeDO Bimanual] Folded '{cloth_name}' (X-span {:.1} mm -> {:.1} mm, -{:.0}%, L={bound_l} R={bound_r}).",
+                initial_span_x * 1000.0,
+                final_span_x * 1000.0,
+                pct
+            ),
+            jaw_width_mm: 80.0,
+            payload_n: 0.0,
+            peak_force_n: 0.0,
+            steps_taken: total_steps,
+        }
+    }
+
+    /// Soft/Plastic Manipulation Skill: `knead_or_press_deformable`!
+    ///
+    /// Uses `arm` with closed fingers in NeDO press mode to compliantly compress an elastic sponge
+    /// (`dish_sponge`) or plastically knead & flatten pastry dough (`pastry_dough`, Von Mises yield).
+    pub fn knead_or_press_deformable(
+        &mut self,
+        arm: ArmId,
+        target_xy: [f64; 2],
+        presses: usize,
+    ) -> ExecutionResult {
+        let presses = presses.clamp(1, 5);
+        self.set_status(format!(
+            "[NeDO] {} pressing/kneading deformable at [{:.2}, {:.2}] ({presses}x)...",
+            arm.as_str(),
+            target_xy[0],
+            target_xy[1]
+        ));
+        self.deformables.set_press_mode(arm, true);
+        let r_down = Matrix3::from_columns(&[Vector3::x(), -Vector3::y(), -Vector3::z()]);
+        let mut total_steps = 0usize;
+
+        let hover = Vector3::new(target_xy[0], target_xy[1], self.table_z + 0.13);
+        let (_, _, _, _, ns0) =
+            self.transit_to(arm, hover, &r_down, 0.0, 0.26, 0.014, 2000.0, Vector3::zeros(), 78.0, None);
+        total_steps += ns0;
+
+        for p_idx in 0..presses {
+            let offset_x = if presses == 1 {
+                0.0
+            } else {
+                let s = if p_idx % 2 == 0 { -1.0 } else { 1.0 };
+                s * 0.008
+            };
+            let press_pt = Vector3::new(target_xy[0] + offset_x, target_xy[1], self.table_z + 0.022);
+            let (_, _, _, _, ns_d) =
+                self.transit_to(arm, press_pt, &r_down, 0.0, 0.11, 0.008, 1500.0, Vector3::zeros(), 86.0, None);
+            total_steps += ns_d;
+
+            // Dwell under compression so NeDO + Von Mises plastic relaxation settles cleanly
+            self.compliant_hold(arm, 340.0, 0.0, Vector3::zeros());
+            total_steps += self.steps_for_ms(340.0);
+
+            let lift_pt = Vector3::new(target_xy[0] + offset_x, target_xy[1], self.table_z + 0.105);
+            let (_, _, _, _, ns_u) =
+                self.transit_to(arm, lift_pt, &r_down, 0.0, 0.20, 0.014, 1100.0, Vector3::zeros(), 74.0, None);
+            total_steps += ns_u;
+        }
+
+        // Release press mode, let elastic rebound / plastic rest settle, and retract arm clear
+        self.deformables.set_press_mode(arm, false);
+        self.compliant_hold(arm, 260.0, 0.04, Vector3::zeros());
+        let clr = self.release_and_clear(arm);
+        total_steps += clr.steps_taken;
+
+        ExecutionResult {
+            arm,
+            primitive: "knead_or_press".into(),
+            event: PrimitiveEvent::Success,
+            success: true,
+            message: format!(
+                "[NeDO] {} pressed/kneaded deformable at [{:.2}, {:.2}] ({presses}x).",
+                arm.as_str(),
+                target_xy[0],
+                target_xy[1]
+            ),
+            jaw_width_mm: 80.0,
+            payload_n: 0.0,
+            peak_force_n: 0.0,
+            steps_taken: total_steps,
+        }
+    }
 }

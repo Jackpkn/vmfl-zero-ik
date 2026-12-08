@@ -19,6 +19,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 pub enum WorkerCommand {
     RunTask(String),
     RunMakeTeaDemo,
+    RunFoldClothDemo,
     ResetScene(bool),
     Quit,
 }
@@ -51,7 +52,7 @@ impl ApplicationHandler for KitchenWindowApp {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("Kitchen-RS Dual-Arm [Apple Metal] (1-5: Cams | T: Tea Demo | R: Reset)")
+            .with_title("Kitchen-RS Dual-Arm + NeDO [Apple Metal] (1-5: Cams | T: Tea | F: Fold Cloth | R: Reset)")
             .with_inner_size(LogicalSize::new(1360.0, 840.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create macOS window"));
         let size = window.inner_size();
@@ -173,6 +174,10 @@ impl ApplicationHandler for KitchenWindowApp {
                                 println!("[UI] Triggered Bimanual Make-Tea demo!");
                                 let _ = self.cmd_tx.send(WorkerCommand::RunMakeTeaDemo);
                             }
+                            KeyCode::KeyF => {
+                                println!("[UI] Triggered Bimanual NeDO Cloth Fold & Dough Knead demo!");
+                                let _ = self.cmd_tx.send(WorkerCommand::RunFoldClothDemo);
+                            }
                             KeyCode::KeyR => {
                                 println!("[UI] Resetting dual-arm kitchen scene...");
                                 let _ = self.cmd_tx.send(WorkerCommand::ResetScene(false));
@@ -227,6 +232,7 @@ impl ApplicationHandler for KitchenWindowApp {
                             eye,
                             fwd,
                             &snap.geoms,
+                            &snap.deformables,
                             &snap.thermal,
                             Some(&snap.viz),
                             dt,

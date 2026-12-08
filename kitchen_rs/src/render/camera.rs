@@ -92,6 +92,16 @@ impl OrbitCamera {
         }
     }
 
+    pub fn preset_cloth_closeup() -> Self {
+        Self {
+            target: Vec3::new(0.25, 0.02, 0.03),
+            distance: 0.72,
+            yaw: -3.02,
+            pitch: 0.62,
+            fovy_deg: 44.0,
+        }
+    }
+
     pub fn preset_left_station() -> Self {
         Self {
             target: Vec3::new(0.46, 0.34, 0.14),

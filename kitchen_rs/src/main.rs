@@ -2,6 +2,7 @@ mod agent;
 mod app;
 mod control;
 mod dataset;
+mod deformable;
 mod perception;
 mod physics;
 mod render;
@@ -13,8 +14,10 @@ use crate::app::{WorkerCommand, run_interactive_metal_window};
 use crate::control::motion::DualArmController;
 use crate::control::types::SharedRenderSnapshot;
 use crate::dataset::recorder::EpisodeRecorder;
+use crate::deformable::mesh::DeformableRenderMesh;
+use crate::deformable::world::DeformableWorld;
 use crate::physics::mujoco::MujocoSim;
-use crate::physics::types::{PANDA_LEFT_OBS_Q, PANDA_RIGHT_OBS_Q};
+use crate::physics::types::{ArmId, PANDA_LEFT_OBS_Q, PANDA_RIGHT_OBS_Q};
 use crate::render::camera::OrbitCamera;
 use crate::render::engine::KitchenRenderer;
 use crate::scene::config::KitchenConfig;
@@ -52,6 +55,10 @@ struct Cli {
     #[arg(long)]
     demo_tea: bool,
 
+    /// Run NeDO 113K neural deformable demo (bimanual cloth folding + plastic dough kneading)
+    #[arg(long)]
+    demo_fold: bool,
+
     /// Run a single natural-language task via VLM
     #[arg(long)]
     task: Option<String>,
@@ -63,6 +70,10 @@ struct Cli {
     /// Optional PNG path saved right after --demo-tea finishes (for visual post-brew inspection!)
     #[arg(long)]
     post_tea_preview: Option<PathBuf>,
+
+    /// Optional PNG path saved right after --demo-fold finishes (close-up of folded cloth + dough!)
+    #[arg(long)]
+    post_fold_preview: Option<PathBuf>,
 
     /// Record LeRobot-compatible 16-DoF multi-camera VLA episodes into this directory
     #[arg(long)]
@@ -116,13 +127,14 @@ fn build_kitchen_sim(cfg: &KitchenConfig) -> Result<MujocoSim> {
 fn save_preview_png(
     gpu: &mut KitchenRenderer,
     sim: &MujocoSim,
+    deformables: &[DeformableRenderMesh],
     thermal: &KitchenThermalState,
     cam: &OrbitCamera,
     out_png: &Path,
 ) -> Result<()> {
     let geoms = sim.snapshot_geoms();
     let (vp, eye, fwd) = cam.view_proj(1280.0 / 820.0);
-    let rgb = gpu.capture_rgb_from_view(vp, eye, fwd, 1280, 820, &geoms, thermal)?;
+    let rgb = gpu.capture_rgb_from_view(vp, eye, fwd, 1280, 820, &geoms, deformables, thermal)?;
     let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
         ImageBuffer::from_raw(1280, 820, rgb).expect("valid rgb buffer");
     img.save(out_png)?;
@@ -132,7 +144,7 @@ fn save_preview_png(
 
 fn run_m4_benchmark(sim: &mut MujocoSim, cfg: &KitchenConfig) -> Result<()> {
     println!("==========================================================================");
-    println!(" Apple Silicon M4 Benchmark — Dual-Arm Rust MuJoCo FFI + Metal PBR RGB-D");
+    println!(" Apple Silicon M4 Benchmark — Dual-Arm MuJoCo + NeDO 113K + Metal PBR");
     println!("==========================================================================");
 
     let dual0 = sim.get_dual_proprio();
@@ -152,6 +164,24 @@ fn run_m4_benchmark(sim: &mut MujocoSim, cfg: &KitchenConfig) -> Result<()> {
         2000.0 / dt_ctrl
     );
 
+    let mut def_world = DeformableWorld::new(cfg)?;
+    let dual_bench = sim.get_dual_proprio();
+    // Bind a cloth corner so NeDO runs full 5-iter neural + DAT steps across cloth, sponge & dough
+    def_world.bind_arm(ArmId::Left, nalgebra::Vector3::new(0.255, 0.19, 0.02), nalgebra::Matrix3::identity(), 0.06, Some("kitchen_towel"));
+    let t_nedo = Instant::now();
+    let n_nedo = 100usize;
+    for _ in 0..n_nedo {
+        def_world.step_with_robots(&dual_bench, 0.01);
+    }
+    let ms_nedo = (t_nedo.elapsed().as_secs_f64() / n_nedo as f64) * 1000.0;
+    println!(
+        "  100x NeDO 113K 5-Iter Cloth+DAT + Soft/Plastic Tet Step : {:6.2} ms/step ({:5.0} Hz)",
+        ms_nedo,
+        1000.0 / ms_nedo
+    );
+    def_world.reset(cfg);
+    let def_meshes = def_world.snapshot_render_meshes();
+
     let raw_meshes = sim.extract_all_meshes();
     let mut gpu = KitchenRenderer::new_headless(&raw_meshes)?;
     let cam = sim.get_camera("overhead_cam").expect("overhead_cam");
@@ -160,16 +190,16 @@ fn run_m4_benchmark(sim: &mut MujocoSim, cfg: &KitchenConfig) -> Result<()> {
     thermal.update(sim, cfg, 0.016);
 
     for _ in 0..3 {
-        let _ = gpu.capture_rgbd(&cam, 640, 480, &geoms, &thermal, false)?;
+        let _ = gpu.capture_rgbd(&cam, 640, 480, &geoms, &def_meshes, &thermal, false)?;
     }
     let n_frames = 30usize;
     let t1 = Instant::now();
     for _ in 0..n_frames {
-        let _ = gpu.capture_rgbd(&cam, 640, 480, &geoms, &thermal, false)?;
+        let _ = gpu.capture_rgbd(&cam, 640, 480, &geoms, &def_meshes, &thermal, false)?;
     }
     let ms_rgbd = (t1.elapsed().as_secs_f64() / n_frames as f64) * 1000.0;
     println!(
-        "  640x480 Metal PBR + 2048 Shadow + Depth + 3D Unproject  : {:6.2} ms/frame ({:5.1} FPS)",
+        "  640x480 Metal PBR + Deformables + Depth + 3D Unproject  : {:6.2} ms/frame ({:5.1} FPS)",
         ms_rgbd,
         1000.0 / ms_rgbd
     );
@@ -191,12 +221,12 @@ fn run_m4_benchmark(sim: &mut MujocoSim, cfg: &KitchenConfig) -> Result<()> {
     let t2 = Instant::now();
     let n_hd = 120usize;
     for _ in 0..n_hd {
-        gpu.render_to_view(&hd_view, 1280, 820, vp, eye, fwd, &geoms, &thermal, None, 0.016);
+        gpu.render_to_view(&hd_view, 1280, 820, vp, eye, fwd, &geoms, &def_meshes, &thermal, None, 0.016);
     }
     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
     let ms_hd = (t2.elapsed().as_secs_f64() / n_hd as f64) * 1000.0;
     println!(
-        "  1280x820 Live Dual-Arm Metal PBR + 2048 Soft Shadows    : {:6.2} ms/frame ({:5.0} FPS)",
+        "  1280x820 Live Dual-Arm Metal PBR + NeDO Soft Meshes     : {:6.2} ms/frame ({:5.0} FPS)",
         ms_hd,
         1000.0 / ms_hd
     );
@@ -224,23 +254,26 @@ fn main() -> Result<()> {
     if let Some(out_png) = cli.render_preview {
         let raw_meshes = sim.extract_all_meshes();
         let mut gpu = KitchenRenderer::new_headless(&raw_meshes)?;
+        let def_meshes = DeformableWorld::new(&cfg)?.snapshot_render_meshes();
         let mut thermal = KitchenThermalState::default();
         thermal.update(&sim, &cfg, 0.016);
         thermal.burner_power = 0.90;
         thermal.water_temp_c = 98.0;
         thermal.steam_intensity = 0.95;
         thermal.faucet_flow = 0.85;
-        save_preview_png(&mut gpu, &sim, &thermal, &OrbitCamera::preset_overview(), &out_png)?;
+        save_preview_png(&mut gpu, &sim, &def_meshes, &thermal, &OrbitCamera::preset_overview(), &out_png)?;
         return Ok(());
     }
 
     let raw_meshes = sim.extract_all_meshes();
     let initial_geoms = sim.snapshot_geoms();
+    let initial_deformables = DeformableWorld::new(&cfg)?.snapshot_render_meshes();
     let mut initial_thermal = KitchenThermalState::default();
     initial_thermal.update(&sim, &cfg, 0.016);
 
     let snapshot = Arc::new(RwLock::new(SharedRenderSnapshot {
         geoms: initial_geoms,
+        deformables: initial_deformables,
         thermal: initial_thermal,
         ..Default::default()
     }));
@@ -258,12 +291,29 @@ fn main() -> Result<()> {
             agent.run_autonomous_make_tea_demo()?;
             if let Some(post_png) = cli.post_tea_preview {
                 let thermal = snapshot.read().unwrap().thermal.clone();
+                let def_meshes = agent.ctrl.deformables.snapshot_render_meshes();
                 let sim_g = sim_arc.lock().unwrap();
                 save_preview_png(
                     &mut agent.offscreen_gpu,
                     &sim_g,
+                    &def_meshes,
                     &thermal,
                     &OrbitCamera::preset_tea_closeup(),
+                    &post_png,
+                )?;
+            }
+        } else if cli.demo_fold {
+            agent.run_autonomous_fold_and_knead_demo()?;
+            if let Some(post_png) = cli.post_fold_preview {
+                let thermal = snapshot.read().unwrap().thermal.clone();
+                let def_meshes = agent.ctrl.deformables.snapshot_render_meshes();
+                let sim_g = sim_arc.lock().unwrap();
+                save_preview_png(
+                    &mut agent.offscreen_gpu,
+                    &sim_g,
+                    &def_meshes,
+                    &thermal,
+                    &OrbitCamera::preset_cloth_closeup(),
                     &post_png,
                 )?;
             }
@@ -313,6 +363,11 @@ fn main() -> Result<()> {
                         eprintln!("[Tea Demo Error] {e}");
                     }
                 }
+                WorkerCommand::RunFoldClothDemo => {
+                    if let Err(e) = agent.run_autonomous_fold_and_knead_demo() {
+                        eprintln!("[NeDO Fold Demo Error] {e}");
+                    }
+                }
                 WorkerCommand::ResetScene(randomize) => {
                     cfg = if randomize {
                         rand_idx += 1;
@@ -323,6 +378,7 @@ fn main() -> Result<()> {
                     if let Ok(new_sim) = build_kitchen_sim(&cfg) {
                         *worker_sim.lock().unwrap() = new_sim;
                         agent.ctrl.cfg = cfg.clone();
+                        agent.ctrl.deformables.reset(&cfg);
                         agent.ctrl.observers[0].reset();
                         agent.ctrl.observers[1].reset();
                         agent.ctrl.arm_states = Default::default();
@@ -332,7 +388,7 @@ fn main() -> Result<()> {
                             snap.thermal = Default::default();
                         }
                         agent.ctrl.publish_snapshot(None);
-                        agent.ctrl.set_status("Dual-arm kitchen reset cleanly.");
+                        agent.ctrl.set_status("Dual-arm kitchen & NeDO deformables reset cleanly.");
                     }
                 }
                 WorkerCommand::RunTask(task) => match &provider {
@@ -349,15 +405,17 @@ fn main() -> Result<()> {
 
     if cli.demo_tea {
         let _ = cmd_tx_boot.send(WorkerCommand::RunMakeTeaDemo);
+    } else if cli.demo_fold {
+        let _ = cmd_tx_boot.send(WorkerCommand::RunFoldClothDemo);
     } else if let Some(t) = cli.task {
         let _ = cmd_tx_boot.send(WorkerCommand::RunTask(t));
     }
 
     std::thread::spawn(move || {
         println!("==========================================================================");
-        println!(" Kitchen-RS Dual-Arm Apple Metal PBR Console");
-        println!(" Controls: Drag=Orbit | Right-Drag=Pan | Scroll=Zoom | 1-5=Cams | T=Tea | R=Reset");
-        println!(" Commands: /tea | /reset | /randomize | /quit | or type ANY kitchen task!");
+        println!(" Kitchen-RS Dual-Arm Apple Metal PBR + NeDO 113K Deformables Console");
+        println!(" Controls: Drag=Orbit | Right-Drag=Pan | Scroll=Zoom | 1-5=Cams | T=Tea | F=Fold | R=Reset");
+        println!(" Commands: /tea | /fold | /reset | /randomize | /quit | or type ANY kitchen task!");
         println!("==========================================================================");
         let stdin = io::stdin();
         let mut stdout = io::stdout();
@@ -378,6 +436,7 @@ fn main() -> Result<()> {
                             break;
                         }
                         "/tea" => { let _ = cmd_tx_stdin.send(WorkerCommand::RunMakeTeaDemo); }
+                        "/fold" => { let _ = cmd_tx_stdin.send(WorkerCommand::RunFoldClothDemo); }
                         "/reset" => { let _ = cmd_tx_stdin.send(WorkerCommand::ResetScene(false)); }
                         "/randomize" => { let _ = cmd_tx_stdin.send(WorkerCommand::ResetScene(true)); }
                         _ => { let _ = cmd_tx_stdin.send(WorkerCommand::RunTask(s.to_string())); }
@@ -555,5 +614,111 @@ mod tests {
         assert_eq!(pdec.mode.as_deref(), Some("parallel"));
         assert_eq!(pdec.left_action.as_ref().unwrap().target_id, Some(2));
         assert_eq!(pdec.right_action.as_ref().unwrap().target_id, Some(6));
+    }
+
+    #[test]
+    fn test_nedo_network_exact_checkpoint_parity() {
+        use crate::deformable::network::{MeshGraphCsr, NedoNetwork, NedoScratch, OptimizerHistory};
+
+        let net = NedoNetwork::load_embedded().expect("load embedded NeDO 2026-12-05 weights");
+        let graph = MeshGraphCsr::from_undirected_edges(4, &[[0, 1], [1, 2], [2, 3], [3, 0]]);
+        let g = [
+            [0.1f32, -0.2, 0.3],
+            [-0.4, 0.5, -0.6],
+            [0.2, 0.1, -0.3],
+            [-0.1, -0.2, 0.4],
+        ];
+        let mut hist = OptimizerHistory::zeros(4, net.initial_scale);
+        hist.last_gradient = vec![
+            [0.05, -0.1, 0.1],
+            [-0.2, 0.2, -0.3],
+            [0.1, 0.0, -0.1],
+            [0.0, -0.1, 0.2],
+        ];
+        hist.last_update = vec![
+            [0.0, 0.0, 0.0],
+            [1e-4, -2e-4, 1e-4],
+            [-1e-4, 1e-4, 2e-4],
+            [2e-4, -1e-4, -1e-4],
+        ];
+        let pinned = [true, false, false, false];
+        let mut scratch = NedoScratch::default();
+
+        let (upd, new_ls, _raw_g) = net.forward(&g, &hist, &pinned, &graph, &mut scratch);
+
+        let golden_ls = [-8.21034051f32, -8.2103409, -8.21034051];
+        let golden_upd = [
+            [7.1187e-5f32, -7.9478e-5, 2.3789e-5],
+            [2.67965e-4, -2.71515e-4, 2.71422e-4],
+            [-1.80137e-4, 4.372e-6, 2.71238e-4],
+            [2.31031e-4, 7.1732e-5, -2.56252e-4],
+        ];
+        for c in 0..3 {
+            assert!(
+                (new_ls[c] - golden_ls[c]).abs() < 1e-5,
+                "log_scale[{c}] mismatch: rust={} golden={}",
+                new_ls[c],
+                golden_ls[c]
+            );
+        }
+        for i in 0..4 {
+            for c in 0..3 {
+                assert!(
+                    (upd[i][c] - golden_upd[i][c]).abs() < 1e-5,
+                    "update[{i}][{c}] mismatch: rust={} golden={}",
+                    upd[i][c],
+                    golden_upd[i][c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_nedo_bimanual_cloth_fold_and_dough_plasticity() {
+        let cfg = KitchenConfig::default();
+        let sim = build_kitchen_sim(&cfg).expect("load kitchen for NeDO test");
+        let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
+        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
+
+        let span_before = {
+            let b = ctrl.deformables.body_by_name("kitchen_towel").unwrap();
+            let (lo, hi, _) = b.aabb_and_center();
+            hi[0] - lo[0]
+        };
+        let dough_before = {
+            let b = ctrl.deformables.body_by_name("pastry_dough").unwrap();
+            let (lo, hi, c) = b.aabb_and_center();
+            (hi[2] - lo[2], [c[0] as f64, c[1] as f64])
+        };
+
+        let fold = ctrl.bimanual_fold_cloth("kitchen_towel");
+        assert!(fold.success, "bimanual cloth fold failed: {}", fold.message);
+        {
+            let b = ctrl.deformables.body_by_name("kitchen_towel").unwrap();
+            let (lo, hi, _) = b.aabb_and_center();
+            let span_after = hi[0] - lo[0];
+            assert!(
+                span_after < span_before * 0.72,
+                "expected >=28% X-span fold reduction: before={span_before:.4} after={span_after:.4}"
+            );
+            for p in &b.pos {
+                assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+                assert!(p[2] >= -0.001, "cloth vertex penetrated floor: {:?}", p);
+            }
+        }
+
+        let knead = ctrl.knead_or_press_deformable(ArmId::Right, dough_before.1, 2);
+        assert!(knead.success, "dough knead failed: {}", knead.message);
+        {
+            let b = ctrl.deformables.body_by_name("pastry_dough").unwrap();
+            let (lo, hi, _) = b.aabb_and_center();
+            let h_after = hi[2] - lo[2];
+            assert!(
+                h_after < dough_before.0 * 0.85,
+                "expected >=15% permanent plastic flattening: before={:.4} after={:.4}",
+                dough_before.0,
+                h_after
+            );
+        }
     }
 }

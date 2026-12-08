@@ -149,6 +149,21 @@ fn apply_procedural_surface(albedo: vec3<f32>, wp: vec3<f32>, style: f32) -> vec
         let grain = fract(sin(dot(floor(wp * 420.0), vec3<f32>(39.346, 11.135, 83.155))) * 24634.6345);
         return albedo * mix(0.84, 1.18, grain);
     }
+    // 9.0 = Woven linen kitchen towel fabric (crisp warp/weft weave + subtle double stripe)
+    if (style > 8.5 && style < 9.5) {
+        let warp = sin(wp.x * 380.0) * 0.5 + 0.5;
+        let weft = sin(wp.y * 380.0) * 0.5 + 0.5;
+        let weave = mix(0.88, 1.07, 0.5 * (warp + weft));
+        let stripe = smoothstep(0.004, 0.001, abs(fract(wp.y * 14.0) - 0.5));
+        let tinted = mix(albedo, vec3<f32>(0.68, 0.34, 0.24), stripe * 0.38);
+        return tinted * weave;
+    }
+    // 10.0 = Porous kitchen sponge / soft floured pastry dough
+    if (style > 9.5 && style < 10.5) {
+        let pore = fract(sin(dot(floor(wp * 310.0), vec3<f32>(19.19, 47.73, 91.37))) * 43758.5453);
+        let speck = smoothstep(0.18, 0.85, pore);
+        return albedo * mix(0.84, 1.08, speck);
+    }
     return albedo;
 }
 
@@ -175,8 +190,9 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.world_nrm);
+fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let raw_n = normalize(in.world_nrm);
+    let n = select(-raw_n, raw_n, is_front);
     let v = normalize(scene.cam_pos.xyz - in.world_pos);
     let style = obj.pbr_params.w;
     let albedo = apply_procedural_surface(obj.base_color.rgb, in.world_pos, style);

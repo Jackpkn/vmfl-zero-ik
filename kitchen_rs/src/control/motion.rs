@@ -3,6 +3,7 @@
 use crate::control::impedance::OperationalSpaceController;
 use crate::control::observer::{ForceEstimate, MomentumObserver};
 use crate::control::types::{ArmGraspState, ExecutionResult, PrimitiveEvent, SharedRenderSnapshot};
+use crate::deformable::world::DeformableWorld;
 use crate::physics::mujoco::MujocoSim;
 use crate::physics::types::{ArmId, DualArmProprio, PANDA_TORQUE_LIMIT, ProprioState};
 use crate::scene::config::KitchenConfig;
@@ -38,6 +39,7 @@ pub struct DualArmController {
     pub sim: Arc<Mutex<MujocoSim>>,
     pub cfg: KitchenConfig,
     pub snapshot: Arc<RwLock<SharedRenderSnapshot>>,
+    pub deformables: DeformableWorld,
     pub controllers: [OperationalSpaceController; 2],
     pub observers: [MomentumObserver; 2],
     pub arm_states: [ArmGraspState; 2],
@@ -60,10 +62,12 @@ impl DualArmController {
     ) -> Self {
         let hold_l = SVector::<f64, 7>::from_column_slice(&ArmId::Left.observation_q());
         let hold_r = SVector::<f64, 7>::from_column_slice(&ArmId::Right.observation_q());
+        let deformables = DeformableWorld::new(&cfg).expect("load embedded NeDO deformable weights");
         Self {
             sim,
             cfg,
             snapshot,
+            deformables,
             controllers: [
                 OperationalSpaceController::for_arm(ArmId::Left),
                 OperationalSpaceController::for_arm(ArmId::Right),
@@ -133,6 +137,7 @@ impl DualArmController {
                 snap.thermal.update(&sim, &self.cfg, thermal_dt);
             }
             snap.geoms = geoms;
+            snap.deformables = self.deformables.snapshot_render_meshes();
             snap.sim_time_s = sim_t;
             if let Some(d) = dual {
                 let viz = &mut snap.viz;
@@ -179,6 +184,12 @@ impl DualArmController {
         self.hold_q[0] = dual_post.left.q;
         self.hold_q[1] = dual_post.right.q;
         self.step_counter += 1;
+
+        // Couple pretrained 113K NeDO deformable physics at 62.5 Hz (every 8th 500 Hz MuJoCo step,
+        // matching NeDO's 60 Hz franka.yaml & synced 1:1 with live Metal snapshot frames)
+        if self.step_counter % 8 == 0 {
+            self.deformables.step_with_robots(&dual_post, (8.0 * dt) as f32);
+        }
 
         if self.step_counter % 8 == 0 {
             self.publish_snapshot(Some(&dual_post));

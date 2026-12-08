@@ -45,7 +45,8 @@ impl ClosedLoopKitchenAgent {
             (c, sim.snapshot_geoms())
         };
         let thermal = self.ctrl.snapshot.read().unwrap().thermal.clone();
-        self.offscreen_gpu.capture_rgbd(&cam, 640, 480, &geoms, &thermal, false)
+        let deformables = self.ctrl.deformables.snapshot_render_meshes();
+        self.offscreen_gpu.capture_rgbd(&cam, 640, 480, &geoms, &deformables, &thermal, false)
     }
 
     pub fn begin_episode_recording(&mut self) {
@@ -57,8 +58,9 @@ impl ClosedLoopKitchenAgent {
     pub fn finish_episode_recording(&mut self, task: &str) {
         if let (Some(rec), Some(steps)) = (&mut self.recorder, self.ctrl.telemetry_log.take()) {
             let thermal = self.ctrl.snapshot.read().unwrap().thermal.clone();
+            let deformables = self.ctrl.deformables.snapshot_render_meshes();
             let sim = self.ctrl.sim.lock().unwrap();
-            match rec.save_episode(task, &steps, &sim, &mut self.offscreen_gpu, &thermal) {
+            match rec.save_episode(task, &steps, &sim, &mut self.offscreen_gpu, &deformables, &thermal) {
                 Ok(dir) => println!("  [RECORDER] Saved LeRobot VLA episode ({} steps) -> {}", steps.len(), dir.display()),
                 Err(e) => eprintln!("  [RECORDER] Failed to save episode: {e}"),
             }
@@ -443,6 +445,40 @@ impl ClosedLoopKitchenAgent {
                     find_free_placement_slot(rgbd, &all_spheres, table_z)
                 };
                 self.ctrl.bimanual_two_hand_carry(&l_pose, &r_pose, target_center)
+            }
+            "bimanual_fold_cloth" => {
+                let name = dec
+                    .params
+                    .get("cloth_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("kitchen_towel");
+                self.ctrl.bimanual_fold_cloth(name)
+            }
+            "knead_or_press" => {
+                let presses = dec
+                    .params
+                    .get("presses")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2) as usize;
+                let target_xy = if let Some(tname) = dec.params.get("target_name").and_then(|v| v.as_str()) {
+                    self.ctrl
+                        .deformables
+                        .body_by_name(tname)
+                        .map(|b| {
+                            let (_, _, c) = b.aabb_and_center();
+                            [c[0] as f64, c[1] as f64]
+                        })
+                        .unwrap_or([0.25, -0.17])
+                } else if let Some((bx, _)) = resolve_box() {
+                    match synthesize_pose_from_box(rgbd, bx, "flat_surface", &all_spheres, table_z, None, None) {
+                        Ok(p) => [p.position.x, p.position.y],
+                        Err(_) => [0.25, -0.17],
+                    }
+                } else {
+                    [0.25, -0.17]
+                };
+                let arm = self.resolve_arm(dec, Some(target_xy[1]), dual);
+                self.ctrl.knead_or_press_deformable(arm, target_xy, presses)
             }
             other => invalid_res(ArmId::Right, &format!("Unknown primitive: {other}")),
         }

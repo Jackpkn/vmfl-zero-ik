@@ -1,5 +1,6 @@
 //! Slim Apple Metal PBR + 2048x2048 Soft Shadow + Linear Depth RGB-D Renderer Orchestrator.
 
+use crate::deformable::mesh::DeformableRenderMesh;
 use crate::physics::types::{CameraPose, GeomSnapshot, GeomType, RawMeshData};
 use crate::render::camera::{look_at_rh, mujoco_camera_view_proj, orthographic_rh};
 use crate::render::effects::{VizOverlay, append_dynamic_effects};
@@ -38,6 +39,7 @@ pub struct KitchenRenderer {
     sph_mesh: GpuMesh,
     plane_mesh: GpuMesh,
     compiled_meshes: Vec<GpuMesh>,
+    dynamic_meshes: Vec<GpuMesh>,
 
     window_depth_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     offscreen_cache: Option<OffscreenTargets>,
@@ -92,6 +94,7 @@ impl KitchenRenderer {
             sph_mesh,
             plane_mesh,
             compiled_meshes,
+            dynamic_meshes: Vec::new(),
             window_depth_tex: None,
             offscreen_cache: None,
             fx_time_s: 0.0,
@@ -102,13 +105,23 @@ impl KitchenRenderer {
         &mut self,
         cam_pos: Vec3,
         geoms: &[GeomSnapshot],
+        deformables: &[DeformableRenderMesh],
         thermal: &KitchenThermalState,
         viz: Option<&VizOverlay>,
         dt_vis: f32,
         include_fx: bool,
     ) -> Vec<DrawItem> {
         self.fx_time_s += dt_vis;
-        let mut items = Vec::with_capacity(geoms.len() + 96);
+        self.dynamic_meshes.clear();
+        for (idx, dm) in deformables.iter().enumerate() {
+            self.dynamic_meshes.push(GpuMesh::from_raw_p3_n3(
+                &self.device,
+                &format!("Deformable_{idx}"),
+                &dm.vertices_p3_n3,
+            ));
+        }
+
+        let mut items = Vec::with_capacity(geoms.len() + deformables.len() + 96);
 
         for g in geoms {
             if g.group == 3 {
@@ -153,6 +166,22 @@ impl KitchenRenderer {
                 cast_shadow: !is_transparent && g.geom_type != GeomType::Plane && g.name != "kitchen_floor",
                 include_in_depth: !is_glass && g.name != "kitchen_counter_slab",
                 is_transparent,
+            });
+        }
+
+        for (idx, dm) in deformables.iter().enumerate() {
+            items.push(DrawItem {
+                mesh_key: MeshKey::Dynamic(idx),
+                uniforms: ObjectUniforms {
+                    model: Mat4::IDENTITY.to_cols_array_2d(),
+                    normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
+                    base_color: dm.base_color,
+                    pbr_params: [dm.metallic, dm.roughness, 0.0, dm.style],
+                },
+                world_pos: [0.0, 0.0, 0.0],
+                cast_shadow: true,
+                include_in_depth: true,
+                is_transparent: false,
             });
         }
 
@@ -219,6 +248,7 @@ impl KitchenRenderer {
             MeshKey::Sphere => &self.sph_mesh,
             MeshKey::Plane => &self.plane_mesh,
             MeshKey::Compiled(id) => &self.compiled_meshes[id],
+            MeshKey::Dynamic(id) => &self.dynamic_meshes[id],
         }
     }
 
@@ -321,6 +351,7 @@ impl KitchenRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_view(
         &mut self,
         target_view: &wgpu::TextureView,
@@ -330,6 +361,7 @@ impl KitchenRenderer {
         cam_pos: Vec3,
         cam_fwd: Vec3,
         geoms: &[GeomSnapshot],
+        deformables: &[DeformableRenderMesh],
         thermal: &KitchenThermalState,
         viz: Option<&VizOverlay>,
         dt_vis: f32,
@@ -350,7 +382,7 @@ impl KitchenRenderer {
             let view = tex.create_view(&Default::default());
             self.window_depth_tex = Some((width, height, tex, view));
         }
-        let items = self.build_draw_list(cam_pos, geoms, thermal, viz, dt_vis, true);
+        let items = self.build_draw_list(cam_pos, geoms, deformables, thermal, viz, dt_vis, true);
         self.upload_uniforms(view_proj, cam_pos, cam_fwd, thermal, &items);
 
         let depth_view = &self.window_depth_tex.as_ref().unwrap().3;
@@ -359,19 +391,22 @@ impl KitchenRenderer {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_rgbd(
         &mut self,
         cam: &CameraPose,
         width: u32,
         height: u32,
         geoms: &[GeomSnapshot],
+        deformables: &[DeformableRenderMesh],
         thermal: &KitchenThermalState,
         include_fx: bool,
     ) -> Result<RgbdFrame> {
         let (vp, eye, fwd) = mujoco_camera_view_proj(cam, width as f32 / height.max(1) as f32);
-        self.capture_rgbd_raw(vp, eye, fwd, cam.clone(), width, height, geoms, thermal, include_fx)
+        self.capture_rgbd_raw(vp, eye, fwd, cam.clone(), width, height, geoms, deformables, thermal, include_fx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_rgb_from_view(
         &mut self,
         view_proj: Mat4,
@@ -380,12 +415,14 @@ impl KitchenRenderer {
         width: u32,
         height: u32,
         geoms: &[GeomSnapshot],
+        deformables: &[DeformableRenderMesh],
         thermal: &KitchenThermalState,
     ) -> Result<Vec<u8>> {
         let dummy = CameraPose { pos: cam_pos, rot: Mat3::IDENTITY, fovy_deg: 46.0 };
-        Ok(self.capture_rgbd_raw(view_proj, cam_pos, cam_fwd, dummy, width, height, geoms, thermal, true)?.rgb)
+        Ok(self.capture_rgbd_raw(view_proj, cam_pos, cam_fwd, dummy, width, height, geoms, deformables, thermal, true)?.rgb)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_rgbd_raw(
         &mut self,
         view_proj: Mat4,
@@ -395,6 +432,7 @@ impl KitchenRenderer {
         width: u32,
         height: u32,
         geoms: &[GeomSnapshot],
+        deformables: &[DeformableRenderMesh],
         thermal: &KitchenThermalState,
         include_fx: bool,
     ) -> Result<RgbdFrame> {
@@ -402,7 +440,7 @@ impl KitchenRenderer {
         if !reuse {
             self.offscreen_cache = Some(OffscreenTargets::new(&self.device, self.surface_format, width, height));
         }
-        let items = self.build_draw_list(cam_pos, geoms, thermal, None, 0.0, include_fx);
+        let items = self.build_draw_list(cam_pos, geoms, deformables, thermal, None, 0.0, include_fx);
         self.upload_uniforms(view_proj, cam_pos, cam_fwd, thermal, &items);
 
         let targets = self.offscreen_cache.as_ref().unwrap();

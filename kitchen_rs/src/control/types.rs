@@ -1,5 +1,6 @@
 //! Shared Dual-Arm Control & Primitive Result Types.
 
+use crate::deformable::mesh::DeformableRenderMesh;
 use crate::physics::types::{ArmId, GeomSnapshot};
 use crate::render::effects::VizOverlay;
 use crate::scene::thermodynamics::KitchenThermalState;
@@ -81,6 +82,7 @@ impl Default for ArmGraspState {
 #[allow(dead_code)]
 pub struct SharedRenderSnapshot {
     pub geoms: Vec<GeomSnapshot>,
+    pub deformables: Vec<DeformableRenderMesh>,
     pub thermal: KitchenThermalState,
     pub viz: VizOverlay,
     pub status_text: String,
@@ -92,9 +94,10 @@ impl Default for SharedRenderSnapshot {
     fn default() -> Self {
         Self {
             geoms: Vec::new(),
+            deformables: Vec::new(),
             thermal: KitchenThermalState::default(),
             viz: VizOverlay::default(),
-            status_text: "Ready — Dual-Arm Kitchen (Press T for Bimanual Tea Demo or type any task!)".into(),
+            status_text: "Ready — Dual-Arm NeDO Kitchen (T: Tea | F: Fold Cloth & Dough | R: Reset)".into(),
             sim_time_s: 0.0,
             physics_hz: 0.0,
         }

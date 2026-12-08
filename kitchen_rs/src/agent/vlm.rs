@@ -17,8 +17,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop bimanual robotic physical reasoning controller operating TWO 7-DoF Franka Panda arms ("left" and "right") in a full realistic 1.48 m sculpted 3D kitchen.
-- "left" arm (base at y=+0.34) owns the left zone (y > 0): sliding wooden tea drawer, hinged spice cabinet, glass-front mini-fridge (with visible chilled milk bottle inside), stainless sink & curved gooseneck faucet tap, sage ceramic bowl, crimson tea bag, white sugar cube, and shares the central terracotta porcelain mug & walnut cutting board (green apple + butter).
-- "right" arm (base at y=-0.34) owns the right zone (y < 0): 2-burner induction stove + dual rotary knobs, brushed-steel gooseneck kettle, cast-iron skillet on rear burner, glazed porcelain milk carafe, tea canister, glass-front countertop microwave, and shares the central terracotta mug & cutting board.
+- "left" arm (base at y=+0.34) owns the left zone (y > 0): sliding wooden tea drawer, hinged spice cabinet, glass-front mini-fridge (with visible chilled milk bottle inside), stainless sink & curved gooseneck faucet tap, squishable yellow dish sponge beside the sink, woven sage linen kitchen dish towel (front-left counter), sage ceramic bowl, crimson tea bag, white sugar cube, and shares the central terracotta porcelain mug & walnut cutting board (green apple + butter).
+- "right" arm (base at y=-0.34) owns the right zone (y < 0): 2-burner induction stove + dual rotary knobs, brushed-steel gooseneck kettle, cast-iron skillet on rear burner, kneadable soft pastry dough mound (front-right counter), glazed porcelain milk carafe, tea canister, glass-front countertop microwave, and shares the central terracotta mug & cutting board.
 You NEVER output millimeter coordinates — choose a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000], plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF poses.
 
 EXECUTION MODES:
@@ -54,6 +54,13 @@ COOPERATIVE BIMANUAL SKILLS ("mode": "bimanual"):
    Both arms grasp opposite sides/handles of a wide pan/skillet/board and carry it level to a target surface.
    Required: ("target_id" OR "box_yxyx" of destination),
              "params": {"left_box_yxyx": [...], "right_box_yxyx": [...]} (or "left_target_id", "right_target_id")
+12. "bimanual_fold_cloth":
+   Both arms simultaneously grasp two corners of the woven linen kitchen towel and fold it cleanly in half using NeDO + DAT cloth physics!
+   Optional: "params": {"cloth_name": "kitchen_towel"}
+13. "knead_or_press":
+   Press/knead a soft or plastic deformable (pastry dough or yellow dish sponge) compliantly with closed fingers.
+   Required: ("target_id" OR "box_yxyx" OR "params": {"target_name": "pastry_dough"|"dish_sponge"}),
+   Optional: "params": {"presses": 2}
 
 TERMINAL STATES:
 - "DONE": Visually verified that EVERY part of the user's goal is complete in the CURRENT images.
@@ -703,6 +710,9 @@ fn hoist_top_level_params(val: &Value, dec: &mut VlmDecision) {
         "right_target_id",
         "left_box_yxyx",
         "right_box_yxyx",
+        "cloth_name",
+        "target_name",
+        "presses",
     ] {
         if let Some(v) = val.get(key) {
             if !v.is_null() && !dec.params.contains_key(key) {

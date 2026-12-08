@@ -33,6 +33,7 @@ pub enum MeshKey {
     Sphere,
     Plane,
     Compiled(usize),
+    Dynamic(usize),
 }
 
 pub struct DrawItem {

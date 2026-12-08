@@ -115,4 +115,84 @@ impl ClosedLoopKitchenAgent {
         self.finish_episode_recording("make hot milk tea with sugar using cooperative dual arms");
         Ok(())
     }
+
+    /// Autonomous NeDO Deformable Demo:
+    /// 1. Cooperative Bimanual Cloth Folding (`bimanual_fold_cloth`): Both 7-DoF Panda arms pinch
+    ///    the woven linen kitchen towel corners simultaneously and fold it cleanly in half using
+    ///    the pretrained 113K NeDO neural solver + Divide-and-Truncate (DAT) self-contact.
+    /// 2. Soft Plastic Dough Kneading (`knead_or_press_deformable`): Right arm compliantly presses
+    ///    and permanently flattens the Von Mises plastic pastry dough mound!
+    pub fn run_autonomous_fold_and_knead_demo(&mut self) -> Result<()> {
+        println!("\n=== NeDO 113K Neural Deformable Demo — Bimanual Cloth Folding + Plastic Dough Kneading ===");
+        self.begin_episode_recording();
+
+        let towel_span_0 = self
+            .ctrl
+            .deformables
+            .body_by_name("kitchen_towel")
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                hi[0] - lo[0]
+            })
+            .unwrap_or(0.0);
+        let dough_h_0 = self
+            .ctrl
+            .deformables
+            .body_by_name("pastry_dough")
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                hi[2] - lo[2]
+            })
+            .unwrap_or(0.0);
+        let dough_xy = self
+            .ctrl
+            .deformables
+            .body_by_name("pastry_dough")
+            .map(|b| {
+                let (_, _, c) = b.aabb_and_center();
+                [c[0] as f64, c[1] as f64]
+            })
+            .unwrap_or([0.25, -0.17]);
+
+        // 1. Both Panda arms fold the woven linen kitchen towel in half (NeDO + DAT)!
+        let fold_res = self.ctrl.bimanual_fold_cloth("kitchen_towel");
+        println!("  [FOLD CLOTH] {} ({})", fold_res.event.as_str(), fold_res.message);
+
+        // 2. Right Panda arm kneads & permanently flattens the pastry dough (Stable Neo-Hookean + Von Mises)!
+        let knead_res = self.ctrl.knead_or_press_deformable(ArmId::Right, dough_xy, 2);
+        println!("  [KNEAD DOUGH] {} ({})", knead_res.event.as_str(), knead_res.message);
+
+        let towel_span_1 = self
+            .ctrl
+            .deformables
+            .body_by_name("kitchen_towel")
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                hi[0] - lo[0]
+            })
+            .unwrap_or(0.0);
+        let dough_h_1 = self
+            .ctrl
+            .deformables
+            .body_by_name("pastry_dough")
+            .map(|b| {
+                let (lo, hi, _) = b.aabb_and_center();
+                hi[2] - lo[2]
+            })
+            .unwrap_or(0.0);
+
+        let msg = format!(
+            "NeDO COMPLETE | Towel X-span: {:.1}mm -> {:.1}mm (-{:.0}%) | Pastry Dough height: {:.1}mm -> {:.1}mm (-{:.0}%)",
+            towel_span_0 * 1000.0,
+            towel_span_1 * 1000.0,
+            ((1.0 - towel_span_1 / towel_span_0.max(1e-6)) * 100.0).clamp(0.0, 100.0),
+            dough_h_0 * 1000.0,
+            dough_h_1 * 1000.0,
+            ((1.0 - dough_h_1 / dough_h_0.max(1e-6)) * 100.0).clamp(0.0, 100.0),
+        );
+        self.ctrl.set_status(&msg);
+        println!("=== {msg} ===");
+        self.finish_episode_recording("fold the linen kitchen towel in half and knead the pastry dough");
+        Ok(())
+    }
 }

@@ -5,6 +5,7 @@
 //! directly ready for fine-tuning real VLAs (`pi0`, `SmolVLA`, `ACT`, `Diffusion Policy`).
 
 use crate::control::motion::StepTelemetry;
+use crate::deformable::mesh::DeformableRenderMesh;
 use crate::physics::mujoco::MujocoSim;
 use crate::render::engine::KitchenRenderer;
 use crate::scene::thermodynamics::KitchenThermalState;
@@ -82,6 +83,7 @@ impl EpisodeRecorder {
         steps: &[StepTelemetry],
         sim: &MujocoSim,
         gpu: &mut KitchenRenderer,
+        deformables: &[DeformableRenderMesh],
         thermal: &KitchenThermalState,
     ) -> Result<PathBuf> {
         let ep_id = self.next_episode;
@@ -96,7 +98,7 @@ impl EpisodeRecorder {
         let short_names = ["overhead", "front", "left_wrist", "right_wrist"];
         for (cname, sname) in cam_names.iter().zip(short_names.iter()) {
             if let Some(cam) = sim.get_camera(cname) {
-                let frame = gpu.capture_rgbd(&cam, 320, 240, &geoms, thermal, true)?;
+                let frame = gpu.capture_rgbd(&cam, 320, 240, &geoms, deformables, thermal, true)?;
                 save_rgb_png(&frames_dir.join(format!("final_{sname}.png")), &frame.rgb, 320, 240)?;
             }
         }
