@@ -71,6 +71,10 @@ struct Cli {
     #[arg(long)]
     render_preview: Option<PathBuf>,
 
+    /// Render & save all 5 calibrated RGB-D studio cameras + SoM bounding boxes into this directory and exit
+    #[arg(long)]
+    render_cameras: Option<PathBuf>,
+
     /// Optional PNG path saved right after --demo-tea finishes (for visual post-brew inspection!)
     #[arg(long)]
     post_tea_preview: Option<PathBuf>,
@@ -274,6 +278,25 @@ fn main() -> Result<()> {
         thermal.steam_intensity = 0.95;
         thermal.faucet_flow = 0.85;
         save_preview_png(&mut gpu, &sim, &def_meshes, &thermal, &OrbitCamera::preset_apartment_hero(), &out_png)?;
+        return Ok(());
+    }
+
+    if let Some(cam_dir) = cli.render_cameras {
+        let raw_meshes = sim.extract_all_meshes();
+        let initial_geoms = sim.snapshot_geoms();
+        let initial_deformables = DeformableWorld::new(&cfg)?.snapshot_render_meshes();
+        let mut initial_thermal = KitchenThermalState::default();
+        initial_thermal.update(&sim, &cfg, 0.016);
+        let snapshot = Arc::new(RwLock::new(SharedRenderSnapshot {
+            geoms: initial_geoms,
+            deformables: initial_deformables,
+            thermal: initial_thermal,
+            ..Default::default()
+        }));
+        let offscreen = KitchenRenderer::new_headless(&raw_meshes)?;
+        let ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snapshot, false);
+        let mut agent = ClosedLoopKitchenAgent::new(ctrl, offscreen, None);
+        agent.save_debug_camera_views(&cam_dir)?;
         return Ok(());
     }
 
@@ -711,15 +734,33 @@ mod tests {
 
     #[test]
     fn test_nedo_bimanual_cloth_fold_and_dough_plasticity() {
+        use crate::perception::cloth_vision::{ClothFoldAxis, DetectedCloth3D};
+
         let cfg = KitchenConfig::default();
         let sim = build_kitchen_sim(&cfg).expect("load kitchen for NeDO test");
         let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
         let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
 
-        let span_before = {
+        let (span_before, cloth_det) = {
             let b = ctrl.deformables.body_by_name("kitchen_towel").unwrap();
-            let (lo, hi, _) = b.aabb_and_center();
-            hi[0] - lo[0]
+            let (lo, hi, c) = b.aabb_and_center();
+            let span_x = (hi[0] - lo[0]) as f64;
+            let span_y = (hi[1] - lo[1]) as f64;
+            let det = DetectedCloth3D {
+                axis: ClothFoldAxis::FoldAlongX,
+                min_xy: [lo[0] as f64, lo[1] as f64],
+                max_xy: [hi[0] as f64, hi[1] as f64],
+                center: Vector3::new(c[0] as f64, c[1] as f64, 0.0),
+                surface_z: 0.0,
+                span_x,
+                span_y,
+                grasp_left: Vector3::new(hi[0] as f64 - 0.008, hi[1] as f64 - 0.010, 0.014),
+                grasp_right: Vector3::new(hi[0] as f64 - 0.008, lo[1] as f64 + 0.010, 0.014),
+                place_left: Vector3::new(lo[0] as f64 + 0.016, hi[1] as f64 - 0.010, 0.028),
+                place_right: Vector3::new(lo[0] as f64 + 0.016, lo[1] as f64 + 0.010, 0.028),
+                mask_pixels: 400,
+            };
+            (hi[0] - lo[0], det)
         };
         let dough_before = {
             let b = ctrl.deformables.body_by_name("pastry_dough").unwrap();
@@ -727,7 +768,7 @@ mod tests {
             (hi[2] - lo[2], [c[0] as f64, c[1] as f64])
         };
 
-        let fold = ctrl.bimanual_fold_cloth("kitchen_towel");
+        let fold = ctrl.bimanual_fold_cloth_from_vision(&cloth_det);
         assert!(fold.success, "bimanual cloth fold failed: {}", fold.message);
         {
             let b = ctrl.deformables.body_by_name("kitchen_towel").unwrap();
@@ -763,12 +804,24 @@ mod tests {
         let cfg = KitchenConfig::default();
         let mut sim = build_kitchen_sim(&cfg).expect("load full studio apartment MJCF");
         assert_eq!(sim.num_arms(), 4);
-        for cam in ["overhead_cam", "front_cam", "room_cam", "bedroom_cam", "valet_head_cam", "mob_left_wrist_cam", "mob_right_wrist_cam"] {
+        for cam in [
+            "overhead_cam",
+            "front_cam",
+            "room_cam",
+            "bedroom_cam",
+            "bedroom_overhead_cam",
+            "floor_cam_corridor",
+            "floor_cam_kitchen",
+            "valet_head_cam",
+            "mob_left_wrist_cam",
+            "mob_right_wrist_cam",
+        ] {
             assert!(sim.get_camera(cam).is_some(), "missing camera {cam}");
         }
         let hh = sim.get_household_proprio();
         assert!((hh.valet_base.x - (-0.95)).abs() < 0.05);
         assert!((hh.valet_base.y - (-0.18)).abs() < 0.05);
+        assert!(hh.all_robot_link_spheres().len() >= 48);
         for (idx, st) in hh.all_arms().iter().enumerate() {
             let (p_fk, r_fk, _, _, _) = sim.compute_arm_idx_kinematics(idx, &st.q);
             assert!((p_fk - st.ee_pos).norm() < 1e-4, "arm {idx} FK mismatch");
@@ -813,20 +866,35 @@ mod tests {
 
     #[test]
     fn test_concurrent_valet_bed_cloth_fold_and_navigation() {
+        use crate::perception::cloth_vision::{ClothFoldAxis, DetectedCloth3D};
         use crate::scene::apartment::{BED_TOP_Z, VALET_KITCHEN_DOCK_POSE};
         let cfg = KitchenConfig::default();
         let sim = build_kitchen_sim(&cfg).expect("load studio apartment");
         let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
         let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
 
-        let span_before = {
+        let (span_before, shirt_det) = {
             let b = ctrl.deformables.body_by_name("bed_shirt").unwrap();
-            let (lo, hi, _) = b.aabb_and_center();
-            hi[1] - lo[1]
+            let (lo, hi, c) = b.aabb_and_center();
+            let det = DetectedCloth3D {
+                axis: ClothFoldAxis::FoldAlongY,
+                min_xy: [lo[0] as f64, lo[1] as f64],
+                max_xy: [hi[0] as f64, hi[1] as f64],
+                center: Vector3::new(c[0] as f64, c[1] as f64, BED_TOP_Z),
+                surface_z: BED_TOP_Z,
+                span_x: (hi[0] - lo[0]) as f64,
+                span_y: (hi[1] - lo[1]) as f64,
+                grasp_left: Vector3::new(lo[0] as f64 + 0.012, hi[1] as f64 - 0.008, BED_TOP_Z + 0.0185),
+                grasp_right: Vector3::new(hi[0] as f64 - 0.012, hi[1] as f64 - 0.008, BED_TOP_Z + 0.0185),
+                place_left: Vector3::new(lo[0] as f64 + 0.012, lo[1] as f64 + 0.014, BED_TOP_Z + 0.028),
+                place_right: Vector3::new(hi[0] as f64 - 0.012, lo[1] as f64 + 0.014, BED_TOP_Z + 0.028),
+                mask_pixels: 500,
+            };
+            (hi[1] - lo[1], det)
         };
 
-        // Dispatch Valet CONCURRENTLY to Bed -> fold bed_shirt -> drive to Kitchen Dock
-        assert!(ctrl.valet_enqueue_fold_bed_and_dock("bed_shirt", true));
+        // Dispatch Valet CONCURRENTLY to Bed (from vision geometry) -> fold -> drive to Kitchen Dock
+        assert!(ctrl.valet_enqueue_fold_from_vision(&shirt_det, Some(VALET_KITCHEN_DOCK_POSE)));
 
         // While Valet is driving & folding on the bed, Chef moves BOTH kitchen arms simultaneously!
         let d0 = ctrl.sim.lock().unwrap().get_dual_proprio();
@@ -879,14 +947,168 @@ mod tests {
 
     #[test]
     fn test_valet_kitchen_to_nightstand_mug_delivery() {
+        use crate::scene::apartment::{KITCHEN_SERVE_XY, NIGHTSTAND_COASTER_XYZ, NIGHTSTAND_TOP_Z};
         let cfg = KitchenConfig::default();
         let sim = build_kitchen_sim(&cfg).expect("load studio apartment");
         let snap = Arc::new(RwLock::new(SharedRenderSnapshot::default()));
-        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg, snap, false);
+        let mut ctrl = DualArmController::new(Arc::new(Mutex::new(sim)), cfg.clone(), snap, false);
 
-        let mv = ctrl.chef_move_mug_to_serve_coaster();
+        let mug_start = Vector3::new(cfg.cup_xy[0], cfg.cup_xy[1], 0.0);
+        let serve_pt = Vector3::new(KITCHEN_SERVE_XY[0], KITCHEN_SERVE_XY[1], 0.0);
+        let ns_pt = Vector3::new(NIGHTSTAND_COASTER_XYZ[0], NIGHTSTAND_COASTER_XYZ[1], NIGHTSTAND_TOP_Z);
+
+        let mv = ctrl.chef_move_object_to_target(mug_start, serve_pt);
         assert!(mv.success, "Chef serve coaster placement failed: {}", mv.message);
-        let dlv = ctrl.valet_deliver_tea_to_nightstand();
+        let dlv = ctrl.valet_pick_and_deliver_object(serve_pt, ns_pt, 0.0, NIGHTSTAND_TOP_Z);
         assert!(dlv.success, "Valet bedside delivery failed: {}", dlv.message);
+
+        // Ground-truth test audit ONLY inside #[cfg(test)]
+        let (cup_end, _) = ctrl.sim.lock().unwrap().get_body_pose("tea_cup").unwrap();
+        let dist = ((cup_end.x - ns_pt.x).powi(2) + (cup_end.y - ns_pt.y).powi(2)).sqrt();
+        assert!(dist < 0.14 && cup_end.z > NIGHTSTAND_TOP_Z - 0.03, "Mug missed nightstand: {:?} (err={dist:.3}m)", cup_end);
+    }
+
+    #[test]
+    fn test_pure_rgbd_cloth_vision_and_shadow_invariance() {
+        use crate::perception::cloth_vision::{
+            ClothFoldAxis, detect_cloth_from_rgbd_box, detect_flat_surface_som,
+            shadow_invariant_color_dist,
+        };
+        use crate::physics::types::CameraPose;
+        use crate::render::engine::RgbdFrame;
+        use glam::Mat3;
+
+        // Verify shadow-invariance: dark oak shadow has near-zero distance, sage linen pops strongly!
+        let oak = [184.0, 143.0, 100.0];
+        let oak_shadow = [101.0, 79.0, 55.0];
+        let sage_towel = [194.0, 214.0, 199.0];
+        assert!(shadow_invariant_color_dist(oak_shadow, oak) < 12.0);
+        assert!(shadow_invariant_color_dist(sage_towel, oak) > 65.0);
+
+        // Build a synthetic top-down calibrated 320x240 RGB-D frame with oak counter, cast shadow,
+        // and a shifted sage linen cloth at [0.31, -0.04] (size 12 cm x 20 cm)
+        let w = 320u32;
+        let h = 240u32;
+        let cam = CameraPose {
+            pos: Vec3::new(0.35, 0.0, 1.20),
+            rot: Mat3::IDENTITY, // +X right, +Y up, -Z straight down
+            fovy_deg: 50.0,
+        };
+        let half_h = (0.5 * cam.fovy_deg.to_radians()).tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let mut depth_m = vec![1.20f32; (w * h) as usize];
+        let mut points_world = vec![[0.0f64; 3]; (w * h) as usize];
+        let mut valid_mask = vec![true; (w * h) as usize];
+
+        for vy in 0..h as usize {
+            for ux in 0..w as usize {
+                let u = (ux as f32 + 0.5) / w as f32;
+                let v = (vy as f32 + 0.5) / h as f32;
+                let wx = (cam.pos.x + (u - 0.5) * 2.0 * half_w * 1.20) as f64;
+                let wy = (cam.pos.y + (0.5 - v) * 2.0 * half_h * 1.20) as f64;
+                let mut wz = 0.0;
+                let mut col = [184u8, 143, 100]; // Warm oak butcher block
+
+                // Cast dark shadow patch at [0.48, 0.22] (must NOT trigger a false cloth detection!)
+                if (wx - 0.48).abs() < 0.07 && (wy - 0.22).abs() < 0.07 {
+                    col = [101, 79, 55];
+                }
+                // Shifted sage linen towel at [0.31, -0.04], 12cm x 20cm, height 3mm
+                if (wx - 0.31).abs() <= 0.06 && (wy - (-0.04)).abs() <= 0.10 {
+                    col = [194, 214, 199];
+                    wz = 0.003;
+                }
+                let idx = vy * w as usize + ux;
+                points_world[idx] = [wx, wy, wz];
+                depth_m[idx] = (1.20 - wz) as f32;
+                rgb[idx * 3..idx * 3 + 3].copy_from_slice(&col);
+                if wx < 0.05 || wx > 0.78 || wy < -0.68 || wy > 0.68 {
+                    valid_mask[idx] = false;
+                }
+            }
+        }
+        let frame = RgbdFrame { width: w, height: h, rgb, depth_m, points_world, valid_mask, cam };
+
+        let flat = detect_flat_surface_som(&frame, &[], 0.0, [0.06, -0.65], [0.76, 0.65], &[], 26.0, 0.34);
+        assert_eq!(flat.len(), 1, "expected ONLY the sage towel (shadow ignored!), got {:?}", flat);
+        let cloth = detect_cloth_from_rgbd_box(&frame, flat[0].box_yxyx, &[], 0.0, ClothFoldAxis::FoldAlongX)
+            .expect("detect cloth corners purely from RGB-D");
+        assert!((cloth.center.x - 0.31).abs() < 0.008, "center.x={}", cloth.center.x);
+        assert!((cloth.center.y - (-0.04)).abs() < 0.008, "center.y={}", cloth.center.y);
+        assert!((cloth.span_x - 0.12).abs() < 0.012, "span_x={}", cloth.span_x);
+        assert!((cloth.span_y - 0.20).abs() < 0.012, "span_y={}", cloth.span_y);
+    }
+
+    #[test]
+    fn test_floor_cameras_dynamic_obstacle_detection_and_astar_avoidance() {
+        use crate::control::navigation::{is_point_free_with_obstacles, plan_room_path_with_obstacles};
+        use crate::perception::floor_vision::scan_floor_from_cameras;
+        use crate::physics::types::CameraPose;
+        use crate::render::engine::RgbdFrame;
+        use crate::scene::apartment::FLOOR_Z;
+        use glam::Mat3;
+
+        // Build a synthetic top-down floor scan frame containing:
+        // 1) A dropped parcel on the open central lounge floor at [-1.00, -0.35] (16cm x 16cm, height 14cm)
+        // 2) An overhead bed slab + leg underneath at [-2.00, 1.00] (must be excluded by overhead geometry!)
+        let w = 240u32;
+        let h = 240u32;
+        let cam = CameraPose {
+            pos: Vec3::new(-1.50, 0.0, 2.60),
+            rot: Mat3::IDENTITY,
+            fovy_deg: 68.0,
+        };
+        let mut points_world = Vec::with_capacity((w * h) as usize);
+        let valid_mask = vec![true; (w * h) as usize];
+        for vy in 0..h as usize {
+            for ux in 0..w as usize {
+                let wx = -2.95 + (ux as f64 / w as f64) * 2.65;
+                let wy = -1.60 + (vy as f64 / h as f64) * 3.40;
+                let mut wz = FLOOR_Z;
+                // Open-air floor object right along the central corridor
+                if (wx - (-1.00)).abs() < 0.08 && (wy - (-0.35)).abs() < 0.08 {
+                    wz = FLOOR_Z + 0.14;
+                }
+                // Tall furniture (bed slab at +0.52m) with an interior low-leg patch -> must be excluded!
+                if (wx - (-2.00)).abs() < 0.35 && (wy - 1.00).abs() < 0.35 {
+                    wz = if (wx - (-1.95)).abs() < 0.03 && (wy - 0.95).abs() < 0.03 {
+                        FLOOR_Z + 0.12
+                    } else {
+                        FLOOR_Z + 0.52
+                    };
+                }
+                points_world.push([wx, wy, wz]);
+            }
+        }
+        let frame = RgbdFrame {
+            width: w,
+            height: h,
+            rgb: vec![120u8; (w * h * 3) as usize],
+            depth_m: vec![2.5f32; (w * h) as usize],
+            points_world,
+            valid_mask,
+            cam,
+        };
+
+        let scan = scan_floor_from_cameras(&[&frame], &[], FLOOR_Z);
+        assert_eq!(scan.dynamic_obstacles_xy_r.len(), 1, "expected only open-air corridor object: {:?}", scan.dynamic_obstacles_xy_r);
+        let (obs_xy, obs_r) = scan.dynamic_obstacles_xy_r[0];
+        assert!((obs_xy[0] - (-1.00)).abs() < 0.04 && (obs_xy[1] - (-0.35)).abs() < 0.04);
+
+        // Plan A* route straight across the dropped corridor object -> MUST dynamically detour cleanly!
+        let path = plan_room_path_with_obstacles([-1.00, -0.95], [-1.00, 0.25], &scan.dynamic_obstacles_xy_r);
+        assert!(path.len() >= 3, "expected detour around live floor obstacle, got {:?}", path);
+        for seg in path.windows(2) {
+            for k in 0..=10 {
+                let t = k as f64 / 10.0;
+                let px = seg[0][0] * (1.0 - t) + seg[1][0] * t;
+                let py = seg[0][1] * (1.0 - t) + seg[1][1] * t;
+                assert!(
+                    is_point_free_with_obstacles(px, py, &scan.dynamic_obstacles_xy_r),
+                    "detour clipped floor obstacle ({obs_xy:?}, r={obs_r:.2}) at ({px:.2}, {py:.2})"
+                );
+            }
+        }
     }
 }

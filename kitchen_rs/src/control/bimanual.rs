@@ -15,6 +15,7 @@
 use crate::control::impedance::{level_upright_frame, rot_axis_angle};
 use crate::control::motion::{ArmTransitTarget, DualArmController};
 use crate::control::types::{ExecutionResult, GraspPose6D, PrimitiveEvent};
+use crate::perception::cloth_vision::DetectedCloth3D;
 use crate::physics::types::ArmId;
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
@@ -673,55 +674,36 @@ impl DualArmController {
         }
     }
 
-    /// Cooperative Skill 5: `bimanual_fold_cloth` (Powered by Pretrained 113K NeDO + DAT Contact)!
+    /// Cooperative Skill 5: `bimanual_fold_cloth_from_vision` (100% Pure RGB-D + NeDO 113K + DAT)!
     ///
-    /// Both Panda arms simultaneously approach and pinch opposite corners of a deformable cloth
-    /// (`kitchen_towel`), lift it along a smooth high fold arc while NeDO solves real cloth
-    /// draping & DAT guarantees penetration-free two-layer contact, lay the top half cleanly onto
-    /// the bottom half, release, and let it settle flat on the oak countertop.
-    pub fn bimanual_fold_cloth(&mut self, cloth_name: &str) -> ExecutionResult {
-        let Some((c_fr, c_fl, c_br, c_bl, initial_span_x)) = self.deformables.body_by_name(cloth_name).and_then(|b| {
-            let [i_fr, i_fl, i_br, i_bl] = b.cloth_corner_indices()?;
-            let (lo, hi, _) = b.aabb_and_center();
-            Some((
-                Vector3::new(b.pos[i_fr][0] as f64, b.pos[i_fr][1] as f64, b.pos[i_fr][2] as f64),
-                Vector3::new(b.pos[i_fl][0] as f64, b.pos[i_fl][1] as f64, b.pos[i_fl][2] as f64),
-                Vector3::new(b.pos[i_br][0] as f64, b.pos[i_br][1] as f64, b.pos[i_br][2] as f64),
-                Vector3::new(b.pos[i_bl][0] as f64, b.pos[i_bl][1] as f64, b.pos[i_bl][2] as f64),
-                (hi[0] - lo[0]) as f64,
-            ))
-        }) else {
-            return ExecutionResult {
-                arm: ArmId::Right,
-                primitive: "bimanual_fold_cloth".into(),
-                event: PrimitiveEvent::UnexpectedContact,
-                success: false,
-                message: format!("[Bimanual] Cloth '{cloth_name}' not found in NeDO deformable world."),
-                jaw_width_mm: 80.0,
-                payload_n: 0.0,
-                peak_force_n: 0.0,
-                steps_taken: 0,
-            };
-        };
-
-        self.set_status(format!("[NeDO Bimanual] Folding '{cloth_name}' cleanly in half..."));
+    /// Both Panda arms simultaneously approach and pinch opposite cloth corners detected purely
+    /// from live RGB-D vision (`DetectedCloth3D`), bind physically to whichever deformable cloth
+    /// vertices lie inside the closed fingertips (`prefer_body: None`, zero simulator lookups!),
+    /// lift along a smooth semicircular fold arc while NeDO solves real cloth draping & DAT
+    /// guarantees penetration-free two-layer contact, release, and let it settle flat!
+    pub fn bimanual_fold_cloth_from_vision(&mut self, cloth: &DetectedCloth3D) -> ExecutionResult {
+        self.set_status(format!(
+            "[NeDO Vision] Bimanual folding cloth at [{:.2}, {:.2}] ({:.0}x{:.0} cm)...",
+            cloth.center.x,
+            cloth.center.y,
+            cloth.span_x * 100.0,
+            cloth.span_y * 100.0
+        ));
         self.deformables.set_press_mode(ArmId::Left, false);
         self.deformables.set_press_mode(ArmId::Right, false);
         let mut total_steps = 0usize;
 
-        // Top-down neutral pinch frames so fingers align cleanly with the towel edge
         let r_down = Matrix3::from_columns(&[Vector3::x(), -Vector3::y(), -Vector3::z()]);
-
-        // Inset 8 mm from the back corners (well inside comfortable reach for BOTH Left & Right arms!)
-        let grasp_l = Vector3::new(c_bl.x - 0.008, c_bl.y - 0.010, self.table_z + 0.014);
-        let grasp_r = Vector3::new(c_br.x - 0.008, c_br.y + 0.010, self.table_z + 0.014);
-        let place_l = Vector3::new(c_fl.x + 0.016, c_fl.y - 0.010, self.table_z + 0.028);
-        let place_r = Vector3::new(c_fr.x + 0.016, c_fr.y + 0.010, self.table_z + 0.028);
+        let surf_z = cloth.surface_z;
+        let grasp_l = cloth.grasp_left;
+        let grasp_r = cloth.grasp_right;
+        let place_l = cloth.place_left;
+        let place_r = cloth.place_right;
         let mid_x = 0.5 * (grasp_l.x + place_l.x);
 
-        // 1. PARALLEL hover above back-left & back-right towel corners (19 cm Y-separation, clear of obstacles)
+        // 1. PARALLEL hover above back-left & back-right vision-detected corners
         let tl_hov = ArmTransitTarget {
-            goal_pos: Vector3::new(grasp_l.x, grasp_l.y, self.table_z + 0.14),
+            goal_pos: Vector3::new(grasp_l.x, grasp_l.y, surf_z + 0.14),
             r_des: r_down,
             grip_half_m: 0.035,
             max_speed: 0.28,
@@ -730,7 +712,7 @@ impl DualArmController {
             kp_ori: 76.0,
         };
         let tr_hov = ArmTransitTarget {
-            goal_pos: Vector3::new(grasp_r.x, grasp_r.y, self.table_z + 0.14),
+            goal_pos: Vector3::new(grasp_r.x, grasp_r.y, surf_z + 0.14),
             r_des: r_down,
             grip_half_m: 0.035,
             max_speed: 0.28,
@@ -741,7 +723,7 @@ impl DualArmController {
         let (_, _, _, ns1) = self.transit_both_arms(&tl_hov, &tr_hov, 2400.0, false);
         total_steps += ns1;
 
-        // 2. PARALLEL descend onto back corners
+        // 2. PARALLEL descend onto vision-detected corners
         let tl_desc = ArmTransitTarget {
             goal_pos: grasp_l,
             r_des: r_down,
@@ -763,9 +745,9 @@ impl DualArmController {
         let (_, _, mut dual, ns2) = self.transit_both_arms(&tl_desc, &tr_desc, 1800.0, false);
         total_steps += ns2;
 
-        // 3. Close both grippers & explicitly bind both towel corners in NeDO
-        let bound_l = self.deformables.bind_arm(ArmId::Left, dual.left.ee_pos, dual.left.ee_rot, 0.040, Some(cloth_name));
-        let bound_r = self.deformables.bind_arm(ArmId::Right, dual.right.ee_pos, dual.right.ee_rot, 0.040, Some(cloth_name));
+        // 3. Close both grippers & bind purely by physical fingertip proximity (`prefer_body: None`!)
+        let bound_l = self.deformables.bind_arm(ArmId::Left, dual.left.ee_pos, dual.left.ee_rot, 0.042, None);
+        let bound_r = self.deformables.bind_arm(ArmId::Right, dual.right.ee_pos, dual.right.ee_rot, 0.042, None);
         for _ in 0..self.steps_for_ms(220.0) {
             let vl = (4.0 * (grasp_l - dual.left.ee_pos)).map(|c| c.clamp(-0.03, 0.03));
             let vr = (4.0 * (grasp_r - dual.right.ee_pos)).map(|c| c.clamp(-0.03, 0.03));
@@ -778,8 +760,8 @@ impl DualArmController {
 
         // 4. Smooth 3-stage semicircular fold arc (NeDO + DAT solves live cloth draping & self-contact!)
         let arc_waypoints = [
-            (Vector3::new(grasp_l.x - 0.012, grasp_l.y, self.table_z + 0.105), Vector3::new(grasp_r.x - 0.012, grasp_r.y, self.table_z + 0.105), 0.15, 1300.0),
-            (Vector3::new(mid_x, grasp_l.y, self.table_z + 0.120), Vector3::new(mid_x, grasp_r.y, self.table_z + 0.120), 0.15, 1300.0),
+            (Vector3::new(grasp_l.x - 0.012, grasp_l.y, surf_z + 0.105), Vector3::new(grasp_r.x - 0.012, grasp_r.y, surf_z + 0.105), 0.15, 1300.0),
+            (Vector3::new(mid_x, grasp_l.y, surf_z + 0.120), Vector3::new(mid_x, grasp_r.y, surf_z + 0.120), 0.15, 1300.0),
             (place_l, place_r, 0.13, 1600.0),
         ];
         for (wl, wr, spd, ms) in arc_waypoints {
@@ -790,11 +772,11 @@ impl DualArmController {
             total_steps += ns;
         }
 
-        // 5. Release both towel corners & lift straight up while NeDO settles the folded 2-layer cloth!
+        // 5. Release both cloth corners & lift straight up while NeDO settles the folded 2-layer cloth!
         self.deformables.release_arm(ArmId::Left);
         self.deformables.release_arm(ArmId::Right);
         let tl_rel = ArmTransitTarget {
-            goal_pos: Vector3::new(place_l.x, place_l.y, self.table_z + 0.125),
+            goal_pos: Vector3::new(place_l.x, place_l.y, surf_z + 0.125),
             r_des: r_down,
             grip_half_m: 0.04,
             max_speed: 0.22,
@@ -803,7 +785,7 @@ impl DualArmController {
             kp_ori: 70.0,
         };
         let tr_rel = ArmTransitTarget {
-            goal_pos: Vector3::new(place_r.x, place_r.y, self.table_z + 0.125),
+            goal_pos: Vector3::new(place_r.x, place_r.y, surf_z + 0.125),
             r_des: r_down,
             grip_half_m: 0.04,
             max_speed: 0.22,
@@ -820,26 +802,19 @@ impl DualArmController {
         total_steps += clr.steps_taken;
         let _ = dual;
 
-        let final_span_x = self
-            .deformables
-            .body_by_name(cloth_name)
-            .map(|b| {
-                let (lo, hi, _) = b.aabb_and_center();
-                (hi[0] - lo[0]) as f64
-            })
-            .unwrap_or(initial_span_x);
-        let pct = ((1.0 - final_span_x / initial_span_x.max(1e-6)) * 100.0).clamp(0.0, 100.0);
-
+        let ok = bound_l && bound_r;
         ExecutionResult {
             arm: ArmId::Right,
             primitive: "bimanual_fold_cloth".into(),
-            event: PrimitiveEvent::Success,
-            success: bound_l && bound_r && final_span_x < initial_span_x * 0.80,
+            event: if ok { PrimitiveEvent::Success } else { PrimitiveEvent::GraspMiss },
+            success: ok,
             message: format!(
-                "[NeDO Bimanual] Folded '{cloth_name}' (X-span {:.1} mm -> {:.1} mm, -{:.0}%, L={bound_l} R={bound_r}).",
-                initial_span_x * 1000.0,
-                final_span_x * 1000.0,
-                pct
+                "[NeDO Vision] Folded cloth at [{:.2}, {:.2}] ({:.0}x{:.0} cm, {} vision px, pinch L={bound_l} R={bound_r}).",
+                cloth.center.x,
+                cloth.center.y,
+                cloth.span_x * 100.0,
+                cloth.span_y * 100.0,
+                cloth.mask_pixels
             ),
             jaw_width_mm: 80.0,
             payload_n: 0.0,

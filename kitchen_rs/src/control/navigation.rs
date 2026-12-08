@@ -5,8 +5,8 @@
 //! in < 0.2 ms with line-of-sight string-pulling smoothing.
 
 use crate::scene::apartment::{
-    VALET_BED_FOLD_POSE, VALET_COFFEE_TABLE_POSE, VALET_HOME_POSE, VALET_KITCHEN_DOCK_POSE,
-    VALET_NIGHTSTAND_POSE,
+    BED_TOP_Z, VALET_BED_FOLD_POSE, VALET_COFFEE_TABLE_POSE, VALET_HOME_POSE,
+    VALET_KITCHEN_DOCK_POSE, VALET_NIGHTSTAND_POSE,
 };
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -95,14 +95,31 @@ pub fn is_point_free(x: f64, y: f64) -> bool {
     true
 }
 
-fn line_of_sight_free(a: [f64; 2], b: [f64; 2]) -> bool {
+/// Checks whether a Valet chassis center `(x, y)` is free of static room furniture AND
+/// any live floor-camera-detected dynamic obstacle circles `([ox, oy], radius_m)`.
+pub fn is_point_free_with_obstacles(x: f64, y: f64, extra_obstacles: &[([f64; 2], f64)]) -> bool {
+    if !is_point_free(x, y) {
+        return false;
+    }
+    for &([ox, oy], r_obs) in extra_obstacles {
+        let min_sep = r_obs + VALET_RADIUS_M;
+        let dx = x - ox;
+        let dy = y - oy;
+        if dx * dx + dy * dy < min_sep * min_sep {
+            return false;
+        }
+    }
+    true
+}
+
+fn line_of_sight_free(a: [f64; 2], b: [f64; 2], extra_obstacles: &[([f64; 2], f64)]) -> bool {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dist = (dx * dx + dy * dy).sqrt();
     let steps = ((dist / 0.03).ceil() as usize).max(2);
     for k in 1..steps {
         let t = (k as f64) / (steps as f64);
-        if !is_point_free(a[0] + t * dx, a[1] + t * dy) {
+        if !is_point_free_with_obstacles(a[0] + t * dx, a[1] + t * dy, extra_obstacles) {
             return false;
         }
     }
@@ -126,9 +143,20 @@ impl PartialOrd for Node {
     }
 }
 
-/// Plans a collision-free, string-pulled 2D floor path from `start` to `goal` across the studio.
+/// Plans a collision-free, string-pulled 2D floor path avoiding static room furniture.
+#[allow(dead_code)]
 pub fn plan_room_path(start: [f64; 2], goal: [f64; 2]) -> Vec<[f64; 2]> {
-    if line_of_sight_free(start, goal) {
+    plan_room_path_with_obstacles(start, goal, &[])
+}
+
+/// Plans a collision-free, string-pulled 2D floor path avoiding BOTH static furniture AND
+/// live floor-camera-detected dynamic obstacles `([ox, oy], radius_m)`!
+pub fn plan_room_path_with_obstacles(
+    start: [f64; 2],
+    goal: [f64; 2],
+    extra_obstacles: &[([f64; 2], f64)],
+) -> Vec<[f64; 2]> {
+    if line_of_sight_free(start, goal, extra_obstacles) {
         return vec![start, goal];
     }
 
@@ -143,11 +171,18 @@ pub fn plan_room_path(start: [f64; 2], goal: [f64; 2]) -> Vec<[f64; 2]> {
         [GRID_X_MIN + ix as f64 * CELL_M, GRID_Y_MIN + iy as f64 * CELL_M]
     };
 
+    // Inflate live dynamic obstacles slightly by half a grid cell during cell rasterization
+    // so every 1-hop grid edge & diagonal clears the exact obstacle boundary cleanly!
+    let padded_extra: Vec<([f64; 2], f64)> = extra_obstacles
+        .iter()
+        .map(|&(xy, r)| (xy, r + 0.035))
+        .collect();
+
     let mut free = vec![false; nx * ny];
     for iy in 0..ny {
         for ix in 0..nx {
             let p = to_world(ix, iy);
-            free[iy * nx + ix] = is_point_free(p[0], p[1]);
+            free[iy * nx + ix] = is_point_free_with_obstacles(p[0], p[1], &padded_extra);
         }
     }
 
@@ -157,7 +192,7 @@ pub fn plan_room_path(start: [f64; 2], goal: [f64; 2]) -> Vec<[f64; 2]> {
         }
         let mut best = c;
         let mut best_d2 = isize::MAX;
-        for rad in 1..=6isize {
+        for rad in 1..=8isize {
             for dy in -rad..=rad {
                 for dx in -rad..=rad {
                     let x = c.0 as isize + dx;
@@ -224,6 +259,14 @@ pub fn plan_room_path(start: [f64; 2], goal: [f64; 2]) -> Vec<[f64; 2]> {
             if !free[n_idx] {
                 continue;
             }
+            // Prevent diagonal corner-cutting across circular or box obstacles
+            if dx != 0 && dy != 0 {
+                let c1 = (cy as usize) * nx + (nx_i as usize);
+                let c2 = (ny_i as usize) * nx + (cx as usize);
+                if !free[c1] || !free[c2] {
+                    continue;
+                }
+            }
             let cand_g = cur_g + cost;
             if cand_g < g_score[n_idx] {
                 came_from[n_idx] = cur.idx;
@@ -260,7 +303,7 @@ pub fn plan_room_path(start: [f64; 2], goal: [f64; 2]) -> Vec<[f64; 2]> {
     while i + 1 < raw.len() {
         let mut far = i + 1;
         for j in ((i + 1)..raw.len()).rev() {
-            if line_of_sight_free(raw[i], raw[j]) {
+            if line_of_sight_free(raw[i], raw[j], extra_obstacles) {
                 far = j;
                 break;
             }
@@ -269,6 +312,56 @@ pub fn plan_room_path(start: [f64; 2], goal: [f64; 2]) -> Vec<[f64; 2]> {
         i = far;
     }
     smooth
+}
+
+/// Dynamically computes an obstacle-free Valet docking pose `[x, y, yaw_rad, lift_m]` from
+/// ANY vision-detected 3D object position `(tx, ty, tz)` and supporting surface height.
+pub fn compute_dock_pose_for_target(
+    target_xyz: [f64; 3],
+    surface_z: f64,
+    preferred_yaw: Option<f64>,
+    standoff_m: f64,
+    extra_obstacles: &[([f64; 2], f64)],
+) -> [f64; 4] {
+    let lift = (surface_z - BED_TOP_Z).clamp(0.0, 0.28);
+
+    // Kitchen counter target (x > -0.10): align Valet's `mob_right` arm (local y = -0.26) straight
+    // down the 68 cm center corridor between Chef's pedestals (keeping elbow >= 32 cm clear of Chef Right!).
+    if target_xyz[0] > -0.10 && preferred_yaw.map(|y| y.abs() < 0.4).unwrap_or(true) {
+        let cand_x = (target_xyz[0] - 0.65).clamp(-0.54, -0.46);
+        let cand_y = (target_xyz[1] + 0.26).clamp(0.25, 0.85);
+        if is_point_free_with_obstacles(cand_x, cand_y, extra_obstacles) {
+            return [cand_x, cand_y, 0.0, lift];
+        }
+    }
+
+    // Preferred approach direction (e.g., facing +Y onto bed or nightstand)
+    if let Some(yaw) = preferred_yaw {
+        let (sy, cy) = yaw.sin_cos();
+        for extra_d in [0.0, 0.05, 0.10, -0.05, 0.16, 0.22] {
+            let d = (standoff_m + extra_d).max(0.42);
+            let cx = target_xyz[0] - cy * d;
+            let cy_pos = target_xyz[1] - sy * d;
+            if is_point_free_with_obstacles(cx, cy_pos, extra_obstacles) {
+                return [cx, cy_pos, yaw, lift];
+            }
+        }
+    }
+
+    // General 360-degree radial search around ANY floor/room object!
+    for ring in 0..4 {
+        let rad = standoff_m + (ring as f64) * 0.08;
+        for k in 0..16 {
+            let th = (k as f64) * std::f64::consts::TAU / 16.0;
+            let cx = target_xyz[0] + rad * th.cos();
+            let cy_pos = target_xyz[1] + rad * th.sin();
+            if is_point_free_with_obstacles(cx, cy_pos, extra_obstacles) {
+                let yaw = (target_xyz[1] - cy_pos).atan2(target_xyz[0] - cx);
+                return [cx, cy_pos, yaw, lift];
+            }
+        }
+    }
+    VALET_HOME_POSE
 }
 
 /// Shortest signed angular delta `target - current` wrapped to `[-pi, pi]`.

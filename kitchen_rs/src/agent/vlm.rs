@@ -2,10 +2,11 @@
 //! Google AI Studio Gemini, Vertex AI Gemini, OpenAI, Anthropic Messages API, and
 //! Official Claude Code CLI (`--backend claude-cli`, supporting `CLAUDE_CODE_OAUTH_TOKEN` / `sk-ant-oat01-...`).
 //!
-//! Sends 3 calibrated live Metal camera views per decision:
-//! - Image 1: Overhead camera with `[0..1000]` grid + Set-of-Mark `[id]` badges
-//! - Image 2: 3/4 Perspective kitchen view (heights, burner glow, steam, fridge glass interior)
-//! - Image 3: Active wrist camera (`left_wrist_cam` / `right_wrist_cam` for inside-appliance inspection)
+//! Sends calibrated live Metal RGB-D camera views per decision (100% vision-driven, zero hardcoding):
+//! - Image 1 (`camera: "kitchen"`): Kitchen Overhead with `[0..1000]` grid + Set-of-Mark `[id]` badges
+//! - Image 2 (`camera: "bedroom"`): Bedroom + Nightstand Overhead with `[0..1000]` grid + SoM `[id]` badges
+//! - Image 3 (`camera: "floor"`): Low-Angle Floor Corridor Camera (fused with opposing floor camera) + SoM `[id]` badges
+//! - Image 4: Full Studio Apartment Overview (plus active wrist camera when inspecting/holding)
 
 use crate::perception::som::SoMDetection;
 use anyhow::{Result, bail};
@@ -16,78 +17,80 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop multi-robot household physical reasoning controller operating a TWO-ROBOT TEAM inside a full 4.4 m x 4.2 m sunlit studio apartment:
-- ROBOT 1 ("Chef", Kitchen Dual-Arm Cell): TWO 7-DoF Franka Panda arms ("left" and "right") at the full 1.48 m sculpted kitchen counter:
-  - "left" arm (base at y=+0.34) owns the left kitchen zone (y > 0): sliding wooden tea drawer, hinged spice cabinet, glass-front mini-fridge (with chilled milk bottle), stainless sink & faucet, yellow dish sponge, woven linen kitchen towel, sage ceramic bowl, crimson tea bag, white sugar cube, and shares the central terracotta porcelain mug & walnut cutting board (green apple + butter).
-  - "right" arm (base at y=-0.34) owns the right kitchen zone (y < 0): 2-burner induction stove + dual knobs, brushed-steel gooseneck kettle, cast-iron skillet, soft plastic pastry dough, glazed porcelain milk carafe, tea canister, glass-front microwave, and shares the central terracotta mug & cutting board.
-- ROBOT 2 ("Valet", Holonomic Mobile Bimanual Home Assistant): 4-DoF wheeled base + telescoping torso lift + TWO mobile 7-DoF Panda arms navigating the entire studio apartment across zones:
-  - "bed" (modern oak platform bed with NeDO deformable "bed_shirt" and "bed_blanket" to fold & tidy!)
-  - "nightstand" (oak bedside nightstand with glowing lamp and ceramic tea coaster for serving hot tea!)
-  - "kitchen" (dock right in front of the kitchen serving coaster to pick up hot tea or food from Chef!)
-  - "coffee_table" (living room lounge sofa & oak coffee table)
-  - "center" (open central corridor)
-You can run Valet CONCURRENTLY in the background while Chef works in the kitchen (just like two humans cooperating in a home)!
-You NEVER output millimeter coordinates — choose a Set-of-Mark "target_id" (matching a numbered [1], [2], ... badge in Image 1) OR a tight 2D "box_yxyx": [ymin, xmin, ymax, xmax] in [0, 1000], plus an affordance_type, and onboard RGB-D depth synthesis computes exact 6-DoF poses.
+pub const KITCHEN_SYSTEM_PROMPT: &str = r#"You are a closed-loop multi-robot household physical reasoning controller operating a TWO-ROBOT TEAM inside a 4.4 m x 4.2 m sunlit studio apartment using 100% LIVE MULTI-CAMERA RGB-D VISION (zero hardcoded object positions!):
+- ROBOT 1 ("Chef", Kitchen Dual-Arm Cell): TWO 7-DoF Franka Panda arms ("left" at y=+0.34 and "right" at y=-0.34) at the 1.48 m kitchen counter.
+- ROBOT 2 ("Valet", Holonomic Mobile Bimanual Home Assistant): 4-DoF wheeled base + telescoping torso lift + TWO mobile 7-DoF Panda arms navigating the apartment while dynamically avoiding floor objects detected by the floor cameras.
+  Valet can run CONCURRENTLY in the background while Chef works in the kitchen!
+
+CALIBRATED MULTI-CAMERA VIEWS PROVIDED EVERY TURN:
+- Image 1 (`"camera": "kitchen"`): Top-down Kitchen Overhead RGB-D with [0..1000] grid & numbered [id] badges (vessels, appliances, knobs, flat woven sage linen kitchen towel, flat teal serving coaster, pastry dough, yellow dish sponge). Axes: +X down-screen, +Y right-screen, -Y left-screen.
+- Image 2 (`"camera": "bedroom"`): Top-down Bedroom + Nightstand Overhead RGB-D with [0..1000] grid & numbered [id] badges (dusty-blue bed shirt, warm terracotta blanket, pillows, nightstand teal tea coaster, bedside lamp, delivered mug). Axes: +X right-screen (toward nightstand), +Y up-screen (toward headboard).
+- Image 3 (`"camera": "floor"`): Low-angle Studio Floor RGB-D (fused with opposing floor camera) with [0..1000] grid & numbered [id] badges showing movable floor objects & dynamic obstacles across the hardwood floor!
+- Image 4: Full Studio Apartment Perspective Overview (plus optional active wrist camera).
+
+ZERO-HARDCODE GROUNDING RULE:
+You NEVER output millimeter coordinates or simulator object names. For EVERY object interaction (rigid OR cloth OR dough OR coaster OR floor item), select `"camera": "kitchen"|"bedroom"|"floor"` AND its numbered `"target_id"` (or tight `"box_yxyx": [ymin, xmin, ymax, xmax]` in [0, 1000]) from that camera image. Onboard calibrated RGB-D unprojection & shadow-invariant color+depth segmentation computes exact 3D poses, cloth corners, and obstacle-free robot docking poses automatically!
 
 EXECUTION MODES:
 - "mode": "single"   -> Execute one primitive on "arm": "left"|"right"|"auto".
-- "mode": "parallel" -> Execute "left_action" AND "right_action" simultaneously (e.g. parallel dual-arm grasping or simultaneous clearing).
-- "mode": "bimanual" -> Execute a cooperative two-arm skill where both arms actively assist each other!
+- "mode": "parallel" -> Execute "left_action" AND "right_action" simultaneously.
+- "mode": "bimanual" -> Execute a cooperative two-arm skill.
 
-SINGLE-ARM PRIMITIVES:
+SINGLE-ARM PRIMITIVES (Kitchen Image 1):
 1. "approach_and_grasp":
-   Required: ("target_id" OR "box_yxyx"), "affordance_type": "body_pinch"|"top_grasp"|"handle_pull"
+   Required: "camera": "kitchen", ("target_id" OR "box_yxyx"), "affordance_type": "body_pinch"|"top_grasp"|"handle_pull"
    Optional: "direction": "+x"|"-x"|"+y"|"-y"|"-z", "params": {"max_grip_force": 45.0}
 2. "guarded_transport_and_place":
    Required: ("target_id" OR "box_yxyx" OR "params": {"use_free_slot": true}), "affordance_type": "flat_surface"
    Optional: "params": {"upright_lock": true, "touchdown_force": 2.0, "release_on_place": true, "invert": false, "use_free_slot": false}
 3. "constrained_slide": Pull/push grasped sliding drawer handle along "direction" ("+x"|"-x"|"+y"|"-y"), "params": {"distance": 0.13, "max_force": 20.0, "release_at_end": true}.
 4. "constrained_hinge": Twist grasped stove knob/faucet valve ("radius_hint_m": 0.0, "hinge_axis": "+z", "sweep_angle_rad": 1.65) OR swing grasped fridge/microwave/cabinet door ("radius_hint_m": 0.13, "hinge_axis": "-z", "direction": "-x", "sweep_angle_rad": 1.35).
-5. "pivot_and_pour": Single-arm fixed-lip spout-pivot pour into mug ("target_id" OR "box_yxyx" of mug, "params": {"angle_rad": 2.22}).
+5. "pivot_and_pour": Single-arm fixed-lip spout-pivot pour into mug ("target_id" OR "box_yxyx" of mug in Image 1, "params": {"angle_rad": 2.22}).
 6. "release_and_clear": Open gripper on "arm" and retract clear of overhead camera.
 7. "release_and_clear_both": Open BOTH grippers and retract BOTH arms simultaneously.
 
-COOPERATIVE BIMANUAL SKILLS ("mode": "bimanual"):
+COOPERATIVE BIMANUAL & DEFORMABLE SKILLS ("mode": "bimanual"):
 8. "bimanual_stabilize_and_pour":
-   One arm ("arm": pouring arm) executes spout-pivot pouring of kettle/milk carafe while the sibling arm simultaneously steadies the porcelain mug!
-   Required: ("target_id" OR "box_yxyx" of receiving mug), "params": {"angle_rad": 2.22}
+   Pouring arm ("arm") pours kettle/milk while sibling arm steadies the mug.
+   Required: "camera": "kitchen", ("target_id" OR "box_yxyx" of receiving mug), "params": {"angle_rad": 2.22}
 9. "bimanual_handoff":
-   Cross-counter handoff in the shared center zone (e.g., left arm hands chilled bottle or tea item to right arm).
-   Required: "params": {"from_arm": "left"|"right", "to_arm": "right"|"left"}
+   Cross-counter handoff in shared center zone. Required: "params": {"from_arm": "left"|"right", "to_arm": "right"|"left"}
 10. "bimanual_open_and_retrieve":
-   One arm opens & holds a fridge/microwave/cabinet door open while the other arm reaches inside to grasp an item, then closes the door!
-   Required: "arm": door arm, ("target_id" OR "box_yxyx" of door handle),
-             "params": {"item_target_id": <int> or "item_box_yxyx": [...], "hinge_axis": "-z", "door_angle_rad": 1.35, "door_radius_m": 0.13}
+   One arm holds appliance door open while other retrieves interior item.
+   Required: "arm": door arm, ("target_id" OR "box_yxyx" of door handle), "params": {"item_target_id": <int> or "item_box_yxyx": [...], "hinge_axis": "-z", "door_angle_rad": 1.35, "door_radius_m": 0.13}
 11. "bimanual_two_hand_carry":
-   Both arms grasp opposite sides/handles of a wide pan/skillet/board and carry it level to a target surface.
-   Required: ("target_id" OR "box_yxyx" of destination),
-             "params": {"left_box_yxyx": [...], "right_box_yxyx": [...]} (or "left_target_id", "right_target_id")
+   Both arms carry a wide vessel/board level.
+   Required: ("target_id" OR "box_yxyx" of destination), "params": {"left_box_yxyx": [...], "right_box_yxyx": [...]}
 12. "bimanual_fold_cloth":
-   Both arms simultaneously grasp two corners of the woven linen kitchen towel and fold it cleanly in half using NeDO + DAT cloth physics!
-   Optional: "params": {"cloth_name": "kitchen_towel"}
+   Chef's TWO arms fold ANY cloth visible in Image 1 (Kitchen Overhead, e.g. woven sage linen towel) using pure RGB-D corner vision + NeDO 113K + DAT!
+   Required: "camera": "kitchen", ("target_id" OR "box_yxyx" of the cloth in Image 1).
 13. "knead_or_press":
-   Press/knead a soft or plastic deformable (pastry dough or yellow dish sponge) compliantly with closed fingers.
-   Required: "params": {"target_name": "pastry_dough"|"dish_sponge", "presses": 2} (always prefer "target_name" over target_id for dough/sponge!).
+   Press/knead a soft or plastic deformable (pastry dough or yellow sponge) purely from RGB-D vision!
+   Required: "camera": "kitchen", ("target_id" OR "box_yxyx" in Image 1), Optional: "params": {"presses": 2}.
 
-MOBILE VALET HOME ASSISTANT SKILLS (Full Studio Apartment + Concurrent Multitasking!):
+MOBILE VALET HOME ASSISTANT SKILLS (Full Studio Apartment + Floor Camera Awareness!):
 14. "valet_navigate":
-   Drive Mobile Valet along an obstacle-free A* floor path to any apartment zone.
-   Required: "params": {"zone": "bed"|"kitchen"|"nightstand"|"coffee_table"|"center"}
+   Drive Mobile Valet along an obstacle-free A* floor path (automatically avoiding live floor-camera obstacles!).
+   Option A (Vision Target — preferred for floor or room objects!): "camera": "floor"|"bedroom"|"kitchen", ("target_id" OR "box_yxyx") -> Valet dynamically computes a collision-free dock right beside that detected object!
+   Option B (Named Studio Zone): "params": {"zone": "bed"|"kitchen"|"nightstand"|"coffee_table"|"center"}.
 15. "valet_fold_cloth":
-   Valet navigates to the bed and folds a NeDO deformable garment ("bed_shirt" or "bed_blanket") in half with BOTH mobile arms!
-   Optional: "params": {"cloth_name": "bed_shirt", "concurrent": false, "dock_after": false}
-   (Set "concurrent": true to dispatch Valet in the background immediately so Chef can start making tea AT THE EXACT SAME TIME!)
-16. "valet_deliver_tea_to_nightstand":
-   Chef moves the brewed hot terracotta tea mug to the front kitchen serve coaster, then Valet picks it up, drives across the studio apartment, and serves it gently onto the bedside nightstand coaster!
+   Valet dynamically docks beside ANY garment visible in Image 2 (Bedroom Overhead, e.g. dusty-blue shirt or terracotta blanket) and folds it in half with BOTH mobile arms using pure RGB-D corner vision + NeDO 113K!
+   Required: "camera": "bedroom", ("target_id" OR "box_yxyx" of the garment in Image 2).
+   Optional: "params": {"concurrent": true|false} (set "concurrent": true to dispatch Valet in the background so Chef works AT THE EXACT SAME TIME!).
+16. "valet_deliver_object" (alias "valet_deliver_tea_to_nightstand"):
+   Cross-room vision delivery! Chef moves the vessel from Image 1 to the kitchen serving coaster (if needed), then Valet picks it up via RGB-D and delivers it gently to the destination badge in Image 2!
+   Required: "camera": "kitchen", ("target_id" OR "box_yxyx" of the mug/vessel in Image 1),
+             "params": {"handoff_id": <kitchen serve coaster badge id in Image 1, optional>, "dest_id": <target badge id in Image 2 Bedroom>, "dest_box_yxyx": <[ymin,xmin,ymax,xmax] in Image 2, optional>}
 
 TERMINAL STATES:
-- "DONE": Visually verified that EVERY part of the user's goal is complete in the CURRENT images.
+- "DONE": Visually verified in the CURRENT camera images + RECENT HISTORY that EVERY part of the user's goal is complete! Never repeat an already-succeeded fold, knead, or navigation step — once every requested action has succeeded, immediately output "DONE".
 - "FAIL": Physically impossible.
 
 Respond with STRICT JSON ONLY (no markdown fences):
 {
-  "reasoning": "<concise visual + physical reasoning>",
+  "reasoning": "<concise visual + physical reasoning referencing observed badges across Images 1-4>",
   "mode": "single"|"parallel"|"bimanual",
+  "camera": "kitchen"|"bedroom"|"floor"|null,
   "arm": "left"|"right"|"auto",
   "primitive": "<primitive name>",
   "target_id": <int> or null,
@@ -114,6 +117,8 @@ pub struct VlmDecision {
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
+    pub camera: Option<String>,
+    #[serde(default)]
     pub arm: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub primitive: String,
@@ -131,6 +136,19 @@ pub struct VlmDecision {
     pub left_action: Option<Box<VlmDecision>>,
     #[serde(default)]
     pub right_action: Option<Box<VlmDecision>>,
+}
+
+/// Complete calibrated multi-camera visual observation fed to the VLM each turn.
+pub struct MultiCamObservation<'a> {
+    pub kitchen_overhead_png: &'a [u8],
+    pub kitchen_som: &'a [SoMDetection],
+    pub bedroom_overhead_png: &'a [u8],
+    pub bedroom_som: &'a [SoMDetection],
+    pub floor_corridor_png: &'a [u8],
+    pub floor_kitchen_png: &'a [u8],
+    pub floor_som: &'a [SoMDetection],
+    pub room_overview_png: Option<&'a [u8]>,
+    pub wrist_png: Option<(&'a [u8], &'a str)>,
 }
 
 #[derive(Clone, Debug)]
@@ -269,28 +287,26 @@ impl VlmProvider {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn decide_next_action(
         &self,
-        overhead_png: &[u8],
-        front_png: &[u8],
-        room_png: Option<&[u8]>,
-        wrist_png: Option<(&[u8], &str)>,
+        obs: &MultiCamObservation<'_>,
         task: &str,
         thermal_summary: &str,
         proprio_summary: &str,
-        som_dets: &[SoMDetection],
         history: &[String],
     ) -> Result<VlmDecision> {
         let user_text = format!(
             "TASK: {task}\n\
-             IMAGE AXES: In Image 1 (kitchen overhead), +X is down-screen (toward backsplash), +Y is right-screen (toward sink/fridge), -Y is left-screen (toward stove/microwave). In Full Studio Room View, left side is Bedroom (bed + blue bed_shirt + nightstand), center is Mobile Valet, back is Kitchen (Chef).\n\
-             STUDIO & KITCHEN STATE: {thermal_summary}\n\
+             KITCHEN THERMAL TELEMETRY: {thermal_summary}\n\
              ROBOT PROPRIOCEPTION: {proprio_summary}\n\
-             SET-OF-MARK DETECTIONS (Image 1 Kitchen Overhead): {}\n\
+             CAMERA 1 ('kitchen') SET-OF-MARK DETECTIONS: {}\n\
+             CAMERA 2 ('bedroom') SET-OF-MARK DETECTIONS: {}\n\
+             CAMERA 3 ('floor') SET-OF-MARK DETECTIONS (live floor obstacles): {}\n\
              RECENT HISTORY:\n{}\n\
-             Output STRICT JSON for the next action (single, parallel, bimanual, or mobile valet):",
-            serde_json::to_string(som_dets)?,
+             Output STRICT JSON for the next vision-grounded action (always cite camera + target_id or box_yxyx):",
+            serde_json::to_string(obs.kitchen_som)?,
+            serde_json::to_string(obs.bedroom_som)?,
+            serde_json::to_string(obs.floor_som)?,
             if history.is_empty() {
                 "  (none yet)".to_string()
             } else {
@@ -298,28 +314,50 @@ impl VlmProvider {
             }
         );
 
-        let b64_over = base64::engine::general_purpose::STANDARD.encode(overhead_png);
-        let b64_front = base64::engine::general_purpose::STANDARD.encode(front_png);
-        let b64_room = room_png.map(|b| base64::engine::general_purpose::STANDARD.encode(b));
-        let b64_wrist = wrist_png.map(|(bytes, label)| {
-            (base64::engine::general_purpose::STANDARD.encode(bytes), label)
-        });
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut images: Vec<(String, String)> = vec![
+            (
+                "Image 1 (camera='kitchen' — Calibrated Kitchen Overhead RGB-D with [0..1000] grid & Set-of-Mark badges):".into(),
+                b64(obs.kitchen_overhead_png),
+            ),
+            (
+                "Image 2 (camera='bedroom' — Calibrated Bedroom & Nightstand Overhead RGB-D with [0..1000] grid & Set-of-Mark badges):".into(),
+                b64(obs.bedroom_overhead_png),
+            ),
+            (
+                "Image 3A (camera='floor' view A — South-West Floor Corridor RGB-D with global floor [id] badges):".into(),
+                b64(obs.floor_corridor_png),
+            ),
+            (
+                "Image 3B (camera='floor' view B — North-East Opposing Floor Camera RGB-D with matching global floor [id] badges):".into(),
+                b64(obs.floor_kitchen_png),
+            ),
+        ];
+        if let Some(room_png) = obs.room_overview_png {
+            images.push((
+                "Image 4 (Full Studio Apartment 3/4 Overview: Bedroom + Mobile Valet + Kitchen):".into(),
+                b64(room_png),
+            ));
+        }
+        if let Some((w_png, lbl)) = obs.wrist_png {
+            images.push((format!("Image 5 (Active Wrist Close-Up Camera '{lbl}'):"), b64(w_png)));
+        }
 
         let raw = match self {
             VlmProvider::Gemini { api_key, model } => {
-                call_gemini_studio(api_key, model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_gemini_studio(api_key, model, &images, &user_text)?
             }
             VlmProvider::Vertex { project, location, api_key, model } => {
-                call_vertex_gemini(project, location, api_key.as_deref(), model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_vertex_gemini(project, location, api_key.as_deref(), model, &images, &user_text)?
             }
             VlmProvider::OpenAi { api_key, base_url, model } => {
-                call_openai(api_key, base_url, model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_openai(api_key, base_url, model, &images, &user_text)?
             }
             VlmProvider::Anthropic { api_key, model } => {
-                call_anthropic(api_key, model, &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_anthropic(api_key, model, &images, &user_text)?
             }
             VlmProvider::ClaudeCli { bin_path, model, oauth_token } => {
-                call_claude_cli(bin_path, model, oauth_token.as_deref(), &b64_over, &b64_front, b64_room.as_deref(), b64_wrist.as_ref().map(|(b, l)| (b.as_str(), *l)), &user_text)?
+                call_claude_cli(bin_path, model, oauth_token.as_deref(), &images, &user_text)?
             }
         };
         parse_decision_json(&raw)
@@ -413,14 +451,10 @@ fn extract_gemini_text(body: &Value) -> Result<String> {
     bail!("No text part in Gemini response")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn call_gemini_studio(
     api_key: &str,
     primary_model: &str,
-    b64_over: &str,
-    b64_front: &str,
-    b64_room: Option<&str>,
-    wrist: Option<(&str, &str)>,
+    images: &[(String, String)],
     user_text: &str,
 ) -> Result<String> {
     let fallbacks = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-3.1-pro-preview"];
@@ -430,19 +464,10 @@ fn call_gemini_studio(
             cands.push(f.to_string());
         }
     }
-    let mut parts = vec![
-        json!({"text": "Image 1 (Calibrated Kitchen Overhead Camera with [0..1000] grid & Set-of-Mark badges):"}),
-        json!({"inline_data": {"mime_type": "image/png", "data": b64_over}}),
-        json!({"text": "Image 2 (3/4 Kitchen Perspective View showing heights, stove glow, steam & glass fridge):"}),
-        json!({"inline_data": {"mime_type": "image/png", "data": b64_front}}),
-    ];
-    if let Some(b64_r) = b64_room {
-        parts.push(json!({"text": "Image 3 (Full Studio Apartment Overview: Kitchen + Chef, Bedroom + Bed + Blue Shirt + Nightstand, Mobile Valet):"}));
-        parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64_r}}));
-    }
-    if let Some((b64_w, lbl)) = wrist {
-        parts.push(json!({"text": format!("Active Wrist Camera ({lbl}):")}));
-        parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64_w}}));
+    let mut parts = Vec::with_capacity(images.len() * 2 + 1);
+    for (caption, b64) in images {
+        parts.push(json!({"text": caption}));
+        parts.push(json!({"inline_data": {"mime_type": "image/png", "data": b64}}));
     }
     parts.push(json!({"text": user_text}));
 
@@ -479,32 +504,19 @@ fn call_gemini_studio(
     bail!("Gemini API failed ({last_err})")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn call_vertex_gemini(
     project: &str,
     location: &str,
     api_key: Option<&str>,
     primary_model: &str,
-    b64_over: &str,
-    b64_front: &str,
-    b64_room: Option<&str>,
-    wrist: Option<(&str, &str)>,
+    images: &[(String, String)],
     user_text: &str,
 ) -> Result<String> {
     let token = get_gcloud_token();
-    let mut parts = vec![
-        json!({"text": "Image 1 (Kitchen Overhead with [0..1000] grid & Set-of-Mark badges):"}),
-        json!({"inlineData": {"mimeType": "image/png", "data": b64_over}}),
-        json!({"text": "Image 2 (3/4 Kitchen Perspective View):"}),
-        json!({"inlineData": {"mimeType": "image/png", "data": b64_front}}),
-    ];
-    if let Some(b64_r) = b64_room {
-        parts.push(json!({"text": "Image 3 (Full Studio Apartment Overview: Kitchen + Chef, Bedroom + Bed + Blue Shirt + Nightstand, Mobile Valet):"}));
-        parts.push(json!({"inlineData": {"mimeType": "image/png", "data": b64_r}}));
-    }
-    if let Some((b64_w, lbl)) = wrist {
-        parts.push(json!({"text": format!("Active Wrist Camera ({lbl}):")}));
-        parts.push(json!({"inlineData": {"mimeType": "image/png", "data": b64_w}}));
+    let mut parts = Vec::with_capacity(images.len() * 2 + 1);
+    for (caption, b64) in images {
+        parts.push(json!({"text": caption}));
+        parts.push(json!({"inlineData": {"mimeType": "image/png", "data": b64}}));
     }
     parts.push(json!({"text": user_text}));
 
@@ -569,31 +581,18 @@ fn call_vertex_gemini(
     bail!("Vertex Gemini API failed ({last_err})")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn call_openai(
     api_key: &str,
     base_url: &str,
     model: &str,
-    b64_over: &str,
-    b64_front: &str,
-    b64_room: Option<&str>,
-    wrist: Option<(&str, &str)>,
+    images: &[(String, String)],
     user_text: &str,
 ) -> Result<String> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let mut content = vec![
-        json!({"type": "text", "text": "Image 1 (Overhead):"}),
-        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_over}")}}),
-        json!({"type": "text", "text": "Image 2 (3/4 Kitchen View):"}),
-        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_front}")}}),
-    ];
-    if let Some(b64_r) = b64_room {
-        content.push(json!({"type": "text", "text": "Image 3 (Full Studio Apartment Overview):"}));
-        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_r}")}}));
-    }
-    if let Some((b64_w, lbl)) = wrist {
-        content.push(json!({"type": "text", "text": format!("Active Wrist Camera ({lbl}):")}));
-        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_w}")}}));
+    let mut content = Vec::with_capacity(images.len() * 2 + 1);
+    for (caption, b64) in images {
+        content.push(json!({"type": "text", "text": caption}));
+        content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}));
     }
     content.push(json!({"type": "text", "text": user_text}));
 
@@ -618,42 +617,23 @@ fn call_openai(
         .ok_or_else(|| anyhow::anyhow!("OpenAI response missing content"))
 }
 
-fn build_anthropic_content(
-    b64_over: &str,
-    b64_front: &str,
-    b64_room: Option<&str>,
-    wrist: Option<(&str, &str)>,
-    user_text: &str,
-) -> Vec<Value> {
-    let mut content = vec![
-        json!({"type": "text", "text": "Image 1 (Overhead with [0..1000] grid & Set-of-Mark badges):"}),
-        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_over}}),
-        json!({"type": "text", "text": "Image 2 (3/4 Perspective Kitchen View):"}),
-        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_front}}),
-    ];
-    if let Some(b64_r) = b64_room {
-        content.push(json!({"type": "text", "text": "Image 3 (Full Studio Apartment Overview):"}));
-        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_r}}));
-    }
-    if let Some((b64_w, lbl)) = wrist {
-        content.push(json!({"type": "text", "text": format!("Active Wrist Camera ({lbl}):")}));
-        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_w}}));
+fn build_anthropic_content(images: &[(String, String)], user_text: &str) -> Vec<Value> {
+    let mut content = Vec::with_capacity(images.len() * 2 + 1);
+    for (caption, b64) in images {
+        content.push(json!({"type": "text", "text": caption}));
+        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}));
     }
     content.push(json!({"type": "text", "text": user_text}));
     content
 }
 
-#[allow(clippy::too_many_arguments)]
 fn call_anthropic(
     api_key: &str,
     primary_model: &str,
-    b64_over: &str,
-    b64_front: &str,
-    b64_room: Option<&str>,
-    wrist: Option<(&str, &str)>,
+    images: &[(String, String)],
     user_text: &str,
 ) -> Result<String> {
-    let content = build_anthropic_content(b64_over, b64_front, b64_room, wrist, user_text);
+    let content = build_anthropic_content(images, user_text);
     let fallbacks = ["claude-sonnet-4-6", "claude-3-7-sonnet-latest"];
     let mut cands = vec![primary_model.to_string()];
     for f in fallbacks {
@@ -696,18 +676,14 @@ fn call_anthropic(
 }
 
 /// Official headless Claude Code CLI multimodal adapter (`--input-format stream-json --output-format stream-json`).
-#[allow(clippy::too_many_arguments)]
 fn call_claude_cli(
     bin_path: &str,
     model: &str,
     oauth_token: Option<&str>,
-    b64_over: &str,
-    b64_front: &str,
-    b64_room: Option<&str>,
-    wrist: Option<(&str, &str)>,
+    images: &[(String, String)],
     user_text: &str,
 ) -> Result<String> {
-    let content = build_anthropic_content(b64_over, b64_front, b64_room, wrist, user_text);
+    let content = build_anthropic_content(images, user_text);
     let stdin_line = serde_json::to_string(&json!({
         "type": "user",
         "message": {

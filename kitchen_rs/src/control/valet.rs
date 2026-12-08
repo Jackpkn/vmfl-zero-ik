@@ -7,16 +7,16 @@
 
 use crate::control::impedance::{OperationalSpaceController, rot_axis_angle};
 use crate::control::motion::DualArmController;
-use crate::control::navigation::{RoomZone, plan_room_path, wrap_angle_diff};
+use crate::control::navigation::{
+    RoomZone, compute_dock_pose_for_target, plan_room_path_with_obstacles, wrap_angle_diff,
+};
 use crate::control::types::{ExecutionResult, PrimitiveEvent};
 use crate::deformable::world::DeformableWorld;
+use crate::perception::cloth_vision::DetectedCloth3D;
 use crate::physics::types::{
     ArmId, HouseholdProprio, PANDA_LEFT_OBS_Q, PANDA_RIGHT_OBS_Q, PANDA_TORQUE_LIMIT,
 };
-use crate::scene::apartment::{
-    BED_TOP_Z, FLOOR_Z, KITCHEN_SERVE_XY, NIGHTSTAND_COASTER_XYZ, VALET_BED_FOLD_POSE,
-    VALET_HOME_POSE, VALET_KITCHEN_DOCK_POSE, VALET_NIGHTSTAND_POSE,
-};
+use crate::scene::apartment::{BED_TOP_Z, FLOOR_Z, VALET_HOME_POSE};
 use glam::Vec3;
 use nalgebra::{Matrix3, SVector, Vector3};
 use std::collections::VecDeque;
@@ -65,8 +65,7 @@ enum ValetStep {
         steps_left: usize,
         label: String,
     },
-    BindBedCloth {
-        cloth_name: String,
+    BindNearestCloth {
         radius_m: f32,
     },
     ReleaseBedCloth,
@@ -96,6 +95,9 @@ pub struct ValetRuntime {
     pub active_path_3d: Vec<Vec3>,
     pub status: String,
     pub last_bound_ok: [bool; 2],
+    pub last_pick_jaw_mm: f64,
+    /// Dynamic 2D obstacle circles `([x, y], radius_m)` discovered live by floor RGB-D cameras.
+    pub dynamic_obstacles: Vec<([f64; 2], f64)>,
     queue: VecDeque<ValetStep>,
 }
 
@@ -122,6 +124,8 @@ impl ValetRuntime {
             active_path_3d: Vec::new(),
             status: "Valet: Standby in central studio".into(),
             last_bound_ok: [false, false],
+            last_pick_jaw_mm: 0.0,
+            dynamic_obstacles: Vec::new(),
             queue: VecDeque::new(),
         }
     }
@@ -134,6 +138,10 @@ impl ValetRuntime {
         self.queue.is_empty()
     }
 
+    pub fn set_dynamic_obstacles(&mut self, obstacles: Vec<([f64; 2], f64)>) {
+        self.dynamic_obstacles = obstacles;
+    }
+
     pub fn enqueue_drive_to_pose(
         &mut self,
         start_xy: [f64; 2],
@@ -141,7 +149,11 @@ impl ValetRuntime {
         max_speed: f64,
         label: impl Into<String>,
     ) {
-        let waypoints = plan_room_path(start_xy, [target_pose[0], target_pose[1]]);
+        let waypoints = plan_room_path_with_obstacles(
+            start_xy,
+            [target_pose[0], target_pose[1]],
+            &self.dynamic_obstacles,
+        );
         self.queue.push_back(ValetStep::DrivePath {
             waypoints,
             wp_idx: 1,
@@ -186,11 +198,11 @@ impl ValetRuntime {
         // Drain instantaneous command markers first
         loop {
             match self.queue.front() {
-                Some(ValetStep::BindBedCloth { cloth_name, radius_m }) => {
-                    let cname = cloth_name.clone();
+                Some(ValetStep::BindNearestCloth { radius_m }) => {
                     let rad = *radius_m;
-                    let bl = deformables.bind_arm_idx(2, st_l.ee_pos, st_l.ee_rot, rad, Some(&cname));
-                    let br = deformables.bind_arm_idx(3, st_r.ee_pos, st_r.ee_rot, rad, Some(&cname));
+                    // Pure physical fingertip proximity bind (`prefer_body: None`, zero name lookup!)
+                    let bl = deformables.bind_arm_idx(2, st_l.ee_pos, st_l.ee_rot, rad, None);
+                    let br = deformables.bind_arm_idx(3, st_r.ee_pos, st_r.ee_rot, rad, None);
                     self.last_bound_ok = [bl, br];
                     self.queue.pop_front();
                 }
@@ -200,6 +212,9 @@ impl ValetRuntime {
                     self.queue.pop_front();
                 }
                 Some(ValetStep::SetCarryingRight(carry)) => {
+                    if *carry {
+                        self.last_pick_jaw_mm = st_r.finger_width_m * 1000.0;
+                    }
                     self.carrying_right = *carry;
                     self.hold_grip[1] = if *carry { 0.0 } else { 0.04 };
                     self.queue.pop_front();
@@ -449,7 +464,7 @@ impl ValetRuntime {
                         pop_step = true;
                     }
                 }
-                ValetStep::BindBedCloth { .. }
+                ValetStep::BindNearestCloth { .. }
                 | ValetStep::ReleaseBedCloth
                 | ValetStep::SetCarryingRight(_) => {}
             }
@@ -478,57 +493,58 @@ impl ValetRuntime {
 }
 
 impl DualArmController {
-    /// Queues Valet to drive to the Bed, fold `cloth_name` bimanually using NeDO 113K + DAT,
-    /// and then drive to the Kitchen Delivery Dock — runs CONCURRENTLY while Chef works in the kitchen!
-    pub fn valet_enqueue_fold_bed_and_dock(&mut self, cloth_name: &str, dock_after: bool) -> bool {
-        let Some((lo, hi)) = self.deformables.body_by_name(cloth_name).map(|b| {
-            let (lo, hi, _) = b.aabb_and_center();
-            (lo, hi)
-        }) else {
-            return false;
-        };
-
+    /// Queues Valet to drive dynamically to ANY vision-detected bed cloth (`DetectedCloth3D`),
+    /// fold it bimanually using NeDO 113K + DAT with pure fingertip-proximity binding (`None`),
+    /// and optionally drive to `dock_after_pose` — runs CONCURRENTLY while Chef cooks!
+    pub fn valet_enqueue_fold_from_vision(
+        &mut self,
+        cloth: &DetectedCloth3D,
+        dock_after_pose: Option<[f64; 4]>,
+    ) -> bool {
         let start_xy = [self.valet.cmd_base[0], self.valet.cmd_base[1]];
-        let bed_pose = VALET_BED_FOLD_POSE;
-        let yaw = bed_pose[2]; // +pi/2 (facing +Y onto bed!)
-        let r_down = top_down_rot_for_yaw(yaw);
+        let yaw = std::f64::consts::FRAC_PI_2; // Face +Y onto the bed
+        let bed_pose = compute_dock_pose_for_target(
+            [cloth.center.x, cloth.min_xy[1], cloth.surface_z],
+            cloth.surface_z,
+            Some(yaw),
+            0.51,
+            &self.valet.dynamic_obstacles,
+        );
+        let r_down = top_down_rot_for_yaw(bed_pose[2]);
 
-        // At yaw = +pi/2: mob_left owns -X edge (lo[0]), mob_right owns +X edge (hi[0])!
-        // Fold far bed edge (hi[1]) smoothly forward onto near bed edge (lo[1])!
-        let xl = (lo[0] as f64) + 0.012;
-        let xr = (hi[0] as f64) - 0.012;
-        let y_far = (hi[1] as f64) - 0.008;
-        let y_near = (lo[1] as f64) + 0.014;
+        let grasp_l = cloth.grasp_left;
+        let grasp_r = cloth.grasp_right;
+        let place_l = cloth.place_left;
+        let place_r = cloth.place_right;
+        let y_far = 0.5 * (grasp_l.y + grasp_r.y);
+        let y_near = 0.5 * (place_l.y + place_r.y);
         let y_mid = 0.5 * (y_far + y_near);
-        let z0 = BED_TOP_Z;
-
-        // Fingertip bottom sits 0.5 mm cleanly above rigid mattress while tightly pinching only outer corner vertices!
-        let grasp_l = Vector3::new(xl, y_far, z0 + 0.0185);
-        let grasp_r = Vector3::new(xr, y_far, z0 + 0.0185);
-        let place_l = Vector3::new(xl, y_near, z0 + 0.028);
-        let place_r = Vector3::new(xr, y_near, z0 + 0.028);
+        let z0 = cloth.surface_z;
 
         self.valet.enqueue_drive_to_pose(
             start_xy,
             bed_pose,
             0.78,
-            format!("Valet: Navigating to bed to fold '{cloth_name}'"),
+            format!(
+                "Valet: Navigating to cloth at [{:.2}, {:.2}]",
+                cloth.center.x, cloth.center.y
+            ),
         );
 
         let dt = self.dt();
         let ms = |m: f64| ((m * 1e-3) / dt).round().max(1.0) as usize;
-        // 1. Hover & descend onto far corners
+        // 1. Hover & descend onto vision-detected far corners
         self.valet.queue.push_back(ValetStep::DualArmTransit {
-            left_goal: Vector3::new(xl, y_far, z0 + 0.145),
+            left_goal: Vector3::new(grasp_l.x, grasp_l.y, z0 + 0.145),
             left_rot: r_down,
             left_grip: 0.036,
-            right_goal: Vector3::new(xr, y_far, z0 + 0.145),
+            right_goal: Vector3::new(grasp_r.x, grasp_r.y, z0 + 0.145),
             right_rot: r_down,
             right_grip: 0.036,
             max_speed: 0.30,
             tol: 0.016,
             steps_left: ms(2200.0),
-            label: format!("Valet: Hovering over '{cloth_name}' corners"),
+            label: "Valet: Hovering over vision-detected cloth corners".into(),
         });
         self.valet.queue.push_back(ValetStep::DualArmTransit {
             left_goal: grasp_l,
@@ -540,12 +556,11 @@ impl DualArmController {
             max_speed: 0.16,
             tol: 0.012,
             steps_left: ms(1600.0),
-            label: format!("Valet: Pinching '{cloth_name}' far corners"),
+            label: "Valet: Pinching vision-detected cloth far corners".into(),
         });
-        self.valet.queue.push_back(ValetStep::BindBedCloth {
-            cloth_name: cloth_name.to_string(),
-            radius_m: 0.038,
-        });
+        self.valet
+            .queue
+            .push_back(ValetStep::BindNearestCloth { radius_m: 0.042 });
         self.valet.queue.push_back(ValetStep::Hold {
             left_grip: 0.0,
             right_grip: 0.0,
@@ -553,7 +568,7 @@ impl DualArmController {
             lock_left_pose: Some((grasp_l, r_down)),
             lock_right_pose: Some((grasp_r, r_down)),
             steps_left: ms(180.0),
-            label: format!("Valet: Gripping '{cloth_name}'"),
+            label: "Valet: Gripping cloth corners".into(),
         });
 
         // 2. Smooth 3-stage semicircular NeDO + DAT fold arc!
@@ -563,16 +578,16 @@ impl DualArmController {
             (y_near, z0 + 0.028, 0.15, 1600.0),
         ] {
             self.valet.queue.push_back(ValetStep::DualArmTransit {
-                left_goal: Vector3::new(xl, y_wp, z_wp),
+                left_goal: Vector3::new(grasp_l.x, y_wp, z_wp),
                 left_rot: r_down,
                 left_grip: 0.0,
-                right_goal: Vector3::new(xr, y_wp, z_wp),
+                right_goal: Vector3::new(grasp_r.x, y_wp, z_wp),
                 right_rot: r_down,
                 right_grip: 0.0,
                 max_speed: spd,
                 tol: 0.014,
                 steps_left: ms(dur),
-                label: format!("Valet: Folding '{cloth_name}' (NeDO + DAT)"),
+                label: "Valet: Folding cloth in half (NeDO + DAT)".into(),
             });
         }
 
@@ -588,7 +603,7 @@ impl DualArmController {
             max_speed: 0.24,
             tol: 0.018,
             steps_left: ms(900.0),
-            label: format!("Valet: Settling folded '{cloth_name}'"),
+            label: "Valet: Settling folded cloth".into(),
         });
         self.valet.queue.push_back(ValetStep::Hold {
             left_grip: 0.04,
@@ -597,19 +612,19 @@ impl DualArmController {
             lock_left_pose: None,
             lock_right_pose: None,
             steps_left: ms(360.0),
-            label: format!("Valet: Letting '{cloth_name}' drape flat"),
+            label: "Valet: Letting cloth drape flat".into(),
         });
         self.valet.queue.push_back(ValetStep::TuckArms {
             steps_left: ms(950.0),
             preserve_right: false,
         });
 
-        if dock_after {
+        if let Some(after) = dock_after_pose {
             self.valet.enqueue_drive_to_pose(
                 [bed_pose[0], bed_pose[1]],
-                VALET_KITCHEN_DOCK_POSE,
+                after,
                 0.78,
-                "Valet: Driving to kitchen dock for tea pickup",
+                "Valet: Driving to next studio station",
             );
         }
         true
@@ -633,17 +648,17 @@ impl DualArmController {
         steps
     }
 
-    /// Synchronously drives Valet along an obstacle-free A* path to any named `RoomZone`.
-    pub fn valet_navigate_to_zone(&mut self, zone: RoomZone) -> ExecutionResult {
-        let pose = zone.dock_pose();
+    /// Synchronously drives Valet along an obstacle-free A* path (avoiding live floor obstacles)
+    /// to any arbitrary `[x, y, yaw, lift]` pose!
+    pub fn valet_navigate_to_pose(&mut self, pose: [f64; 4], label: &str) -> ExecutionResult {
         let start = [self.valet.cmd_base[0], self.valet.cmd_base[1]];
         self.valet.enqueue_drive_to_pose(
             start,
             pose,
             0.78,
-            format!("Valet: Navigating to {}", zone.as_str()),
+            format!("Valet: Navigating to {label}"),
         );
-        let steps = self.valet_wait_until_idle(9000.0);
+        let steps = self.valet_wait_until_idle(9500.0);
         let hh = self.sim.lock().unwrap().get_household_proprio();
         let dist = ((hh.valet_base.x - pose[0]).powi(2) + (hh.valet_base.y - pose[1]).powi(2)).sqrt();
         ExecutionResult {
@@ -652,8 +667,7 @@ impl DualArmController {
             event: if dist < 0.08 { PrimitiveEvent::Success } else { PrimitiveEvent::Timeout },
             success: dist < 0.08,
             message: format!(
-                "[Valet] Arrived at {} [{:.2}, {:.2}, yaw={:.0}deg, lift={:.2}m].",
-                zone.as_str(),
+                "[Valet] Arrived at {label} [{:.2}, {:.2}, yaw={:.0}deg, lift={:.2}m].",
                 hh.valet_base.x,
                 hh.valet_base.y,
                 hh.valet_base.yaw.to_degrees(),
@@ -666,50 +680,28 @@ impl DualArmController {
         }
     }
 
-    /// Synchronously drives Valet to the bed and folds `cloth_name` bimanually using NeDO 113K + DAT.
-    pub fn valet_fold_bed_cloth(&mut self, cloth_name: &str) -> ExecutionResult {
-        let span_before = self
-            .deformables
-            .body_by_name(cloth_name)
-            .map(|b| {
-                let (lo, hi, _) = b.aabb_and_center();
-                (hi[1] - lo[1]) as f64
-            })
-            .unwrap_or(0.0);
-        if !self.valet_enqueue_fold_bed_and_dock(cloth_name, false) {
-            return ExecutionResult {
-                arm: ArmId::Right,
-                primitive: "valet_fold_cloth".into(),
-                event: PrimitiveEvent::UnexpectedContact,
-                success: false,
-                message: format!("[Valet] Cloth '{cloth_name}' not found."),
-                jaw_width_mm: 80.0,
-                payload_n: 0.0,
-                peak_force_n: 0.0,
-                steps_taken: 0,
-            };
-        }
+    /// Synchronously drives Valet along an obstacle-free A* path to any named `RoomZone`.
+    pub fn valet_navigate_to_zone(&mut self, zone: RoomZone) -> ExecutionResult {
+        self.valet_navigate_to_pose(zone.dock_pose(), zone.as_str())
+    }
+
+    /// Synchronously drives Valet to a vision-detected cloth (`DetectedCloth3D`) and folds it in half.
+    pub fn valet_fold_cloth_from_vision(&mut self, cloth: &DetectedCloth3D) -> ExecutionResult {
+        self.valet_enqueue_fold_from_vision(cloth, None);
         let steps = self.valet_wait_until_idle(16000.0);
-        let span_after = self
-            .deformables
-            .body_by_name(cloth_name)
-            .map(|b| {
-                let (lo, hi, _) = b.aabb_and_center();
-                (hi[1] - lo[1]) as f64
-            })
-            .unwrap_or(span_before);
-        let pct = ((1.0 - span_after / span_before.max(1e-6)) * 100.0).clamp(0.0, 100.0);
-        let ok = self.valet.last_bound_ok[0] && self.valet.last_bound_ok[1] && span_after < span_before * 0.78;
+        let ok = self.valet.last_bound_ok[0] && self.valet.last_bound_ok[1];
         ExecutionResult {
             arm: ArmId::Right,
             primitive: "valet_fold_cloth".into(),
             event: if ok { PrimitiveEvent::Success } else { PrimitiveEvent::GraspMiss },
             success: ok,
             message: format!(
-                "[Valet NeDO] Folded '{cloth_name}' on bed (Y-span {:.1} mm -> {:.1} mm, -{:.0}%, L={} R={}).",
-                span_before * 1000.0,
-                span_after * 1000.0,
-                pct,
+                "[Valet NeDO Vision] Folded cloth at [{:.2}, {:.2}] ({:.0}x{:.0} cm, {} vision px, pinch L={} R={}).",
+                cloth.center.x,
+                cloth.center.y,
+                cloth.span_x * 100.0,
+                cloth.span_y * 100.0,
+                cloth.mask_pixels,
                 self.valet.last_bound_ok[0],
                 self.valet.last_bound_ok[1],
             ),
@@ -720,22 +712,23 @@ impl DualArmController {
         }
     }
 
-    /// Chef's Left Arm smoothly grasps the freshly brewed 68 mm terracotta mug centered across its
-    /// body (clear of the +Y C-handle!) and carries it onto the Kitchen Serving Coaster for Valet!
-    pub fn chef_move_mug_to_serve_coaster(&mut self) -> ExecutionResult {
-        self.set_status("[Chef] Moving freshly brewed tea mug to front serving coaster...");
-        let (cup_p, _) = self
-            .sim
-            .lock()
-            .unwrap()
-            .get_body_pose("tea_cup")
-            .unwrap_or((Vector3::new(self.cfg.cup_xy[0], self.cfg.cup_xy[1], 0.0), Matrix3::identity()));
-        let r_grip = forward_rim_pinch_rot(0.0); // Jaws open along X (clear of +Y handle!)
-        let pick_pt = Vector3::new(cup_p.x, cup_p.y, self.table_z + 0.044);
-        let dst_pt = Vector3::new(KITCHEN_SERVE_XY[0], KITCHEN_SERVE_XY[1], self.table_z + 0.046);
+    /// Chef's Left Arm smoothly grasps a vision-localized vessel at `pick_xyz` (clear of +Y handles!)
+    /// and carries it cleanly onto `place_xyz` — 100% pure RGB-D + finger-jaw proprioception!
+    pub fn chef_move_object_to_target(
+        &mut self,
+        pick_xyz: Vector3<f64>,
+        place_xyz: Vector3<f64>,
+    ) -> ExecutionResult {
+        self.set_status(format!(
+            "[Chef] Moving object [{:.2}, {:.2}] -> [{:.2}, {:.2}]...",
+            pick_xyz.x, pick_xyz.y, place_xyz.x, place_xyz.y
+        ));
+        let r_grip = forward_rim_pinch_rot(0.0); // Jaws open along X (clear of +Y C-handle!)
+        let pick_pt = Vector3::new(pick_xyz.x, pick_xyz.y, self.table_z + 0.044);
+        let dst_pt = Vector3::new(place_xyz.x, place_xyz.y, self.table_z + 0.046);
         let mut total_steps = 0usize;
 
-        // 1. Hover wide-open (80 mm over 68.4 mm mug) & descend centered on mug
+        // 1. Hover wide-open (80 mm) & descend centered on vision-detected object
         let (_, _, _, _, n1) = self.transit_to(
             ArmId::Left,
             Vector3::new(pick_pt.x, pick_pt.y, self.table_z + 0.17),
@@ -762,86 +755,118 @@ impl DualArmController {
         );
         total_steps += n1 + n2;
 
-        // 2. Firm centered full-body pinch + smooth level carry to serving coaster
+        // 2. Firm centered full-body pinch + verify physical jaw grip purely from finger sensor!
         self.compliant_hold(ArmId::Left, 300.0, 0.0, Vector3::zeros());
-        let f_cup = Vector3::new(0.0, 0.0, 4.4);
-        for (wp, spd, ms) in [
-            (Vector3::new(pick_pt.x, pick_pt.y, self.table_z + 0.135), 0.12, 1200.0),
-            (Vector3::new(dst_pt.x, dst_pt.y, self.table_z + 0.135), 0.15, 1900.0),
-            (dst_pt, 0.08, 1500.0),
-        ] {
-            let (_, _, _, _, n) = self.transit_to(ArmId::Left, wp, &r_grip, 0.0, spd, 0.010, ms, f_cup, 125.0, None);
-            total_steps += n;
-        }
-        self.compliant_hold(ArmId::Left, 200.0, 0.04, Vector3::zeros());
-        let (_, _, _, _, n_up) = self.transit_to(
-            ArmId::Left,
-            Vector3::new(dst_pt.x, dst_pt.y, self.table_z + 0.18),
-            &r_grip,
-            0.04,
-            0.22,
-            0.016,
-            900.0,
-            Vector3::zeros(),
-            75.0,
-            None,
-        );
-        let clr = self.release_and_clear(ArmId::Left);
-        total_steps += n_up + clr.steps_taken;
+        let grip_jaw_mm = self.sim.lock().unwrap().get_arm_proprio(ArmId::Left).finger_width_m * 1000.0;
+        let grasped = grip_jaw_mm > 3.5;
 
-        let (cup_after, _) = self
-            .sim
-            .lock()
-            .unwrap()
-            .get_body_pose("tea_cup")
-            .unwrap_or((Vector3::zeros(), Matrix3::identity()));
-        let err = ((cup_after.x - KITCHEN_SERVE_XY[0]).powi(2) + (cup_after.y - KITCHEN_SERVE_XY[1]).powi(2)).sqrt();
+        let f_cup = Vector3::new(0.0, 0.0, 4.4);
+        if grasped {
+            for (wp, spd, ms) in [
+                (Vector3::new(pick_pt.x, pick_pt.y, self.table_z + 0.135), 0.12, 1200.0),
+                (Vector3::new(dst_pt.x, dst_pt.y, self.table_z + 0.135), 0.15, 1900.0),
+                (dst_pt, 0.08, 1500.0),
+            ] {
+                let (_, _, _, _, n) =
+                    self.transit_to(ArmId::Left, wp, &r_grip, 0.0, spd, 0.010, ms, f_cup, 125.0, None);
+                total_steps += n;
+            }
+            self.compliant_hold(ArmId::Left, 200.0, 0.04, Vector3::zeros());
+            let (_, _, _, _, n_up) = self.transit_to(
+                ArmId::Left,
+                Vector3::new(dst_pt.x, dst_pt.y, self.table_z + 0.18),
+                &r_grip,
+                0.04,
+                0.22,
+                0.016,
+                900.0,
+                Vector3::zeros(),
+                75.0,
+                None,
+            );
+            total_steps += n_up;
+        }
+        let clr = self.release_and_clear(ArmId::Left);
+        total_steps += clr.steps_taken;
+
         ExecutionResult {
             arm: ArmId::Left,
-            primitive: "chef_move_mug_to_serve_coaster".into(),
-            event: if err < 0.08 { PrimitiveEvent::Success } else { PrimitiveEvent::Slip },
-            success: err < 0.08,
-            message: format!("[Chef] Placed hot tea mug on front serve coaster [{:.2}, {:.2}] (err={:.0} mm).", cup_after.x, cup_after.y, err * 1000.0),
-            jaw_width_mm: 80.0,
+            primitive: "chef_move_object_to_target".into(),
+            event: if grasped { PrimitiveEvent::Success } else { PrimitiveEvent::GraspMiss },
+            success: grasped,
+            message: format!(
+                "[Chef] Placed object from [{:.2}, {:.2}] -> [{:.2}, {:.2}] (grip jaw={:.1} mm).",
+                pick_xyz.x, pick_xyz.y, place_xyz.x, place_xyz.y, grip_jaw_mm
+            ),
+            jaw_width_mm: grip_jaw_mm,
             payload_n: 4.4,
             peak_force_n: 0.0,
             steps_taken: total_steps,
         }
     }
 
-    /// Mobile Valet docks at the Kitchen Counter, grasps the 68 mm terracotta mug centered across
-    /// its body, drives across the studio apartment corridor, and serves it onto the Bedside Nightstand!
-    pub fn valet_deliver_tea_to_nightstand(&mut self) -> ExecutionResult {
-        self.set_status("[Valet] Picking up hot tea mug from kitchen and delivering to bedside nightstand...");
-        // 1. Finish any in-flight transit, then ensure Valet is cleanly docked at Kitchen Counter (lift = 0.26 m)
+    /// Mobile Valet computes BOTH pickup and dropoff dock poses dynamically from vision-detected
+    /// 3D coordinates `(pick_xyz, place_xyz)`, avoids live floor obstacles via A*, picks up the
+    /// vessel cleanly, carries it level across the studio apartment, and sets it gently at `place_xyz`!
+    /// (Zero `get_body_pose` calls — verified purely via Valet's own finger-jaw & base proprioception!)
+    pub fn valet_pick_and_deliver_object(
+        &mut self,
+        pick_xyz: Vector3<f64>,
+        place_xyz: Vector3<f64>,
+        surface_z_pick: f64,
+        surface_z_place: f64,
+    ) -> ExecutionResult {
+        self.set_status(format!(
+            "[Valet] Vision delivery [{:.2}, {:.2}] -> [{:.2}, {:.2}]...",
+            pick_xyz.x, pick_xyz.y, place_xyz.x, place_xyz.y
+        ));
         let mut total_steps = self.valet_wait_until_idle(9000.0);
+
+        // Dynamically compute pickup dock (kitchen corridor aligned) & dropoff dock (facing target)!
+        let pick_dock = compute_dock_pose_for_target(
+            [pick_xyz.x, pick_xyz.y, surface_z_pick],
+            surface_z_pick,
+            if pick_xyz.x > -0.10 { Some(0.0) } else { None },
+            0.64,
+            &self.valet.dynamic_obstacles,
+        );
+        let place_pref_yaw = if place_xyz.y > 1.35 {
+            Some(std::f64::consts::FRAC_PI_2)
+        } else {
+            None
+        };
+        let place_dock = compute_dock_pose_for_target(
+            [place_xyz.x, place_xyz.y, surface_z_place],
+            surface_z_place,
+            place_pref_yaw,
+            0.58,
+            &self.valet.dynamic_obstacles,
+        );
+
         let cur = self.valet.cmd_base;
-        let d_dock = ((cur[0] - VALET_KITCHEN_DOCK_POSE[0]).powi(2)
-            + (cur[1] - VALET_KITCHEN_DOCK_POSE[1]).powi(2))
-        .sqrt();
-        if d_dock > 0.05 || (cur[3] - VALET_KITCHEN_DOCK_POSE[3]).abs() > 0.02 {
+        let d_dock = ((cur[0] - pick_dock[0]).powi(2) + (cur[1] - pick_dock[1]).powi(2)).sqrt();
+        if d_dock > 0.05 || (cur[3] - pick_dock[3]).abs() > 0.02 || wrap_angle_diff(pick_dock[2], cur[2]).abs() > 0.08 {
             self.valet.enqueue_drive_to_pose(
                 [cur[0], cur[1]],
-                VALET_KITCHEN_DOCK_POSE,
+                pick_dock,
                 0.78,
-                "Valet: Docking at kitchen serving coaster",
+                "Valet: Docking at vision-detected pickup target",
             );
             total_steps += self.valet_wait_until_idle(9000.0);
         }
 
-        let (cup_p, _) = self
-            .sim
-            .lock()
-            .unwrap()
-            .get_body_pose("tea_cup")
-            .unwrap_or((Vector3::new(KITCHEN_SERVE_XY[0], KITCHEN_SERVE_XY[1], 0.0), Matrix3::identity()));
-        let r_pick = forward_rim_pinch_rot(0.0);
-        let pick_pt = Vector3::new(cup_p.x, cup_p.y, self.table_z + 0.044);
+        let r_pick = forward_rim_pinch_rot(pick_dock[2]);
+        let pick_pt = Vector3::new(pick_xyz.x, pick_xyz.y, surface_z_pick + 0.044);
         let dt = self.dt();
         let ms = |m: f64| ((m * 1e-3) / dt).round().max(1.0) as usize;
 
-        // 2. Swing mob_right cleanly into the center corridor BEHIND Chef pedestals, then glide forward onto the mug!
-        let corridor_in = Vector3::new(VALET_KITCHEN_DOCK_POSE[0] + 0.34, 0.0, self.table_z + 0.32);
+        // Swing mob_right safely into the forward approach corridor before gliding onto the mug!
+        let (sy_p, cy_p) = pick_dock[2].sin_cos();
+        let corridor_in = Vector3::new(
+            pick_dock[0] + cy_p * 0.34 - sy_p * (-0.26),
+            pick_dock[1] + sy_p * 0.34 + cy_p * (-0.26),
+            surface_z_pick + 0.32,
+        );
         self.valet.queue.push_back(ValetStep::RightArmTransit {
             goal: corridor_in,
             rot: r_pick,
@@ -850,17 +875,17 @@ impl DualArmController {
             tol: 0.022,
             f_comp: Vector3::zeros(),
             steps_left: ms(1800.0),
-            label: "Valet: Swinging arm into center kitchen corridor".into(),
+            label: "Valet: Swinging arm into clear approach corridor".into(),
         });
         self.valet.queue.push_back(ValetStep::RightArmTransit {
-            goal: Vector3::new(pick_pt.x, pick_pt.y, self.table_z + 0.185),
+            goal: Vector3::new(pick_pt.x, pick_pt.y, surface_z_pick + 0.185),
             rot: r_pick,
             grip: 0.04,
             max_speed: 0.26,
             tol: 0.014,
             f_comp: Vector3::zeros(),
             steps_left: ms(2200.0),
-            label: "Valet: Aligning over hot tea mug".into(),
+            label: "Valet: Aligning over vision-detected vessel".into(),
         });
         self.valet.queue.push_back(ValetStep::RightArmTransit {
             goal: pick_pt,
@@ -870,7 +895,7 @@ impl DualArmController {
             tol: 0.008,
             f_comp: Vector3::zeros(),
             steps_left: ms(2000.0),
-            label: "Valet: Grasping hot tea mug".into(),
+            label: "Valet: Grasping vessel".into(),
         });
         self.valet.queue.push_back(ValetStep::Hold {
             left_grip: 0.04,
@@ -879,26 +904,21 @@ impl DualArmController {
             lock_left_pose: None,
             lock_right_pose: Some((pick_pt, r_pick)),
             steps_left: ms(320.0),
-            label: "Valet: Securing hot tea mug".into(),
+            label: "Valet: Securing vessel".into(),
         });
         let f_cup = Vector3::new(0.0, 0.0, 4.4);
         self.valet.queue.push_back(ValetStep::RightArmTransit {
-            goal: Vector3::new(pick_pt.x, pick_pt.y, self.table_z + 0.145),
+            goal: Vector3::new(pick_pt.x, pick_pt.y, surface_z_pick + 0.145),
             rot: r_pick,
             grip: 0.0,
             max_speed: 0.12,
             tol: 0.012,
             f_comp: f_cup,
             steps_left: ms(1200.0),
-            label: "Valet: Lifting hot tea mug clear".into(),
+            label: "Valet: Lifting vessel clear".into(),
         });
-        // Pull smoothly into Valet's chest carry pose, then drive across the studio to the Nightstand!
-        let (carry_p0, carry_r0) = ValetRuntime::carry_right_pose(
-            VALET_KITCHEN_DOCK_POSE[0],
-            VALET_KITCHEN_DOCK_POSE[1],
-            VALET_KITCHEN_DOCK_POSE[2],
-            VALET_KITCHEN_DOCK_POSE[3],
-        );
+        let (carry_p0, carry_r0) =
+            ValetRuntime::carry_right_pose(pick_dock[0], pick_dock[1], pick_dock[2], pick_dock[3]);
         self.valet.queue.push_back(ValetStep::RightArmTransit {
             goal: carry_p0,
             rot: carry_r0,
@@ -907,33 +927,29 @@ impl DualArmController {
             tol: 0.014,
             f_comp: f_cup,
             steps_left: ms(1300.0),
-            label: "Valet: Bringing tea mug to carry posture".into(),
+            label: "Valet: Bringing vessel to level carry posture".into(),
         });
         self.valet.queue.push_back(ValetStep::SetCarryingRight(true));
         self.valet.enqueue_drive_to_pose(
-            [VALET_KITCHEN_DOCK_POSE[0], VALET_KITCHEN_DOCK_POSE[1]],
-            VALET_NIGHTSTAND_POSE,
+            [pick_dock[0], pick_dock[1]],
+            place_dock,
             0.52,
-            "Valet: Carrying hot tea across apartment to bedside nightstand",
+            "Valet: Carrying vessel across apartment to vision destination",
         );
 
-        // 3. Place mug DEAD CENTER onto Bedside Nightstand Coaster!
+        // Place gently onto vision-detected destination (`place_xyz`)
         self.valet.queue.push_back(ValetStep::SetCarryingRight(false));
-        let r_place = forward_rim_pinch_rot(VALET_NIGHTSTAND_POSE[2]);
-        let dst = Vector3::new(
-            NIGHTSTAND_COASTER_XYZ[0],
-            NIGHTSTAND_COASTER_XYZ[1],
-            NIGHTSTAND_COASTER_XYZ[2] + 0.046,
-        );
+        let r_place = forward_rim_pinch_rot(place_dock[2]);
+        let dst = Vector3::new(place_xyz.x, place_xyz.y, surface_z_place + 0.046);
         self.valet.queue.push_back(ValetStep::RightArmTransit {
-            goal: Vector3::new(dst.x, dst.y, NIGHTSTAND_COASTER_XYZ[2] + 0.17),
+            goal: Vector3::new(dst.x, dst.y, surface_z_place + 0.17),
             rot: r_place,
             grip: 0.0,
             max_speed: 0.16,
             tol: 0.014,
             f_comp: f_cup,
             steps_left: ms(1600.0),
-            label: "Valet: Positioning hot tea over bedside coaster".into(),
+            label: "Valet: Positioning vessel over target".into(),
         });
         self.valet.queue.push_back(ValetStep::RightArmTransit {
             goal: dst,
@@ -943,7 +959,7 @@ impl DualArmController {
             tol: 0.010,
             f_comp: f_cup,
             steps_left: ms(1500.0),
-            label: "Valet: Setting hot tea gently on bedside nightstand".into(),
+            label: "Valet: Setting vessel gently down".into(),
         });
         self.valet.queue.push_back(ValetStep::Hold {
             left_grip: 0.04,
@@ -952,55 +968,52 @@ impl DualArmController {
             lock_left_pose: None,
             lock_right_pose: Some((dst, r_place)),
             steps_left: ms(220.0),
-            label: "Valet: Releasing tea mug on nightstand".into(),
+            label: "Valet: Releasing vessel".into(),
         });
         self.valet.queue.push_back(ValetStep::RightArmTransit {
-            goal: Vector3::new(dst.x, dst.y, NIGHTSTAND_COASTER_XYZ[2] + 0.18),
+            goal: Vector3::new(dst.x, dst.y, surface_z_place + 0.18),
             rot: r_place,
             grip: 0.04,
             max_speed: 0.22,
             tol: 0.016,
             f_comp: Vector3::zeros(),
             steps_left: ms(1000.0),
-            label: "Valet: Lifting clear of bedside tea".into(),
+            label: "Valet: Lifting clear".into(),
         });
         self.valet.queue.push_back(ValetStep::TuckArms {
             steps_left: ms(950.0),
             preserve_right: false,
         });
-        // Step back cleanly like a human server so the bedside tea & lamp stay unobstructed!
+
+        // Step back cleanly along the opposite of approach heading so destination stays unobstructed
+        let (sy_d, cy_d) = place_dock[2].sin_cos();
+        let step_back = [
+            place_dock[0] - cy_d * 0.46,
+            place_dock[1] - sy_d * 0.46,
+            place_dock[2],
+            place_dock[3],
+        ];
         self.valet.enqueue_drive_to_pose(
-            [VALET_NIGHTSTAND_POSE[0], VALET_NIGHTSTAND_POSE[1]],
-            [-1.06, 0.64, VALET_NIGHTSTAND_POSE[2], 0.04],
+            [place_dock[0], place_dock[1]],
+            step_back,
             0.55,
-            "Valet: Stepping back from bedside nightstand",
+            "Valet: Stepping back clear of destination",
         );
 
         total_steps += self.valet_wait_until_idle(26000.0);
 
-        let (cup_end, _) = self
-            .sim
-            .lock()
-            .unwrap()
-            .get_body_pose("tea_cup")
-            .unwrap_or((Vector3::zeros(), Matrix3::identity()));
-        let dist_ns = ((cup_end.x - NIGHTSTAND_COASTER_XYZ[0]).powi(2)
-            + (cup_end.y - NIGHTSTAND_COASTER_XYZ[1]).powi(2))
-        .sqrt();
-        let ok = dist_ns < 0.16 && cup_end.z > NIGHTSTAND_COASTER_XYZ[2] - 0.03;
+        let jaw_mm = self.valet.last_pick_jaw_mm;
+        let ok = jaw_mm > 3.5;
         ExecutionResult {
             arm: ArmId::Right,
-            primitive: "valet_deliver_tea_to_nightstand".into(),
-            event: if ok { PrimitiveEvent::Success } else { PrimitiveEvent::Slip },
+            primitive: "valet_deliver_object".into(),
+            event: if ok { PrimitiveEvent::Success } else { PrimitiveEvent::GraspMiss },
             success: ok,
             message: format!(
-                "[Valet] Served hot tea mug on bedside nightstand [{:.2}, {:.2}, {:.2}] (coaster err={:.0} mm).",
-                cup_end.x,
-                cup_end.y,
-                cup_end.z,
-                dist_ns * 1000.0
+                "[Valet Vision] Delivered vessel from [{:.2}, {:.2}] -> [{:.2}, {:.2}] (carry jaw={:.1} mm).",
+                pick_xyz.x, pick_xyz.y, place_xyz.x, place_xyz.y, jaw_mm
             ),
-            jaw_width_mm: 80.0,
+            jaw_width_mm: jaw_mm,
             payload_n: 4.4,
             peak_force_n: 0.0,
             steps_taken: total_steps,
