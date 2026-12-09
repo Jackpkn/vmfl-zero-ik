@@ -9,7 +9,13 @@ from mem_robot.benchmarks.shell_game import ShellGameBenchmark
 from mem_robot.devices.base import DeviceObservation
 from mem_robot.devices.mujoco_device import MuJoCoWorkspaceDevice, _shrink_container_box
 from mem_robot.eval.report import EpisodeOutcome, render_markdown_summary
-from mem_robot.eval.runner import ALL_TASKS, main as runner_main, run_ablation_suite, run_episode
+from mem_robot.eval.runner import (
+    ALL_TASKS,
+    _export_replay_mp4,
+    main as runner_main,
+    run_ablation_suite,
+    run_episode,
+)
 from mem_robot.reasoner.prompts import ReasoningMode
 from mem_robot.reasoner.vlm_client import MockMultiImageClient
 
@@ -344,3 +350,45 @@ def test_mujoco_device_container_place_trims_outer_som_padding(monkeypatch):
     )
     assert dev.place(target_id=1, obs=obs_object).success
     assert seen_boxes[-1] == [400.0, 500.0, 800.0, 900.0]
+
+
+def test_export_replay_mp4_handles_mixed_resolutions_and_channels(tmp_path: Path):
+    import numpy as np
+    from mem_robot.memory.frame_buffer import KeyframeBuffer
+    from mem_robot.memory.video_prompt import load_video_prompt_into_buffer
+
+    frames = [
+        ("OBSERVE #1 | video_prompt (640x360)", np.full((360, 640, 3), (40, 120, 200), dtype=np.uint8)),
+        ("OBSERVE #2 | odd RGBA (199x251x4)", np.full((199, 251, 4), (200, 90, 40, 255), dtype=np.uint8)),
+        ("OBSERVE #3 | grayscale (120x160)", np.full((120, 160), 180, dtype=np.uint8)),
+        ("TEST | mujoco_frame (320x240)", np.full((240, 320, 3), (30, 180, 90), dtype=np.uint8)),
+    ]
+    out_mp4 = tmp_path / "mixed_replay.mp4"
+    res_path = _export_replay_mp4(frames, out_mp4, fps=2)
+    assert res_path == str(out_mp4)
+    assert out_mp4.is_file()
+    assert out_mp4.stat().st_size > 1000
+
+    # Confirm the exported MP4 decodes cleanly end-to-end with uniform frame shapes
+    buf = KeyframeBuffer(change_threshold=0.0)
+    decoded = load_video_prompt_into_buffer(out_mp4, buf, fps=2.0, max_frames=16)
+    assert len(decoded) >= 4
+    shapes = {f.rgb.shape for f in decoded}
+    assert len(shapes) == 1
+    h_out, w_out, c_out = next(iter(shapes))
+    assert (w_out, h_out, c_out) == (320, 264, 3)  # 320x240 + 24px top caption banner
+
+    # Odd target dimensions (321x241) must also round cleanly to even (322x266) for libx264/yuv420p
+    odd_mp4 = tmp_path / "odd_target_replay.mp4"
+    _export_replay_mp4(
+        [
+            ("wide", np.full((360, 640, 3), 50, dtype=np.uint8)),
+            ("odd", np.full((241, 321, 3), 200, dtype=np.uint8)),
+        ],
+        odd_mp4,
+        fps=2,
+    )
+    buf_odd = KeyframeBuffer(change_threshold=0.0)
+    decoded_odd = load_video_prompt_into_buffer(odd_mp4, buf_odd, fps=2.0, max_frames=8)
+    assert len(decoded_odd) >= 2
+    assert {f.rgb.shape for f in decoded_odd} == {(266, 322, 3)}

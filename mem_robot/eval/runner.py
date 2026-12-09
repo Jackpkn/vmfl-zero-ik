@@ -13,7 +13,7 @@ import time
 from typing import Any, Callable, Sequence
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from mem_robot.benchmarks import (
     BenchmarkEpisode,
@@ -34,6 +34,7 @@ from mem_robot.eval.report import (
 )
 from mem_robot.memory.episodic_store import EpisodicStore
 from mem_robot.memory.filmstrip import compose_filmstrips
+from mem_robot.memory.frame_buffer import _normalize_rgb
 from mem_robot.memory.video_prompt import _find_ffmpeg
 from mem_robot.reasoner.memory_reasoner import ActionDecision, MemoryReasoner
 from mem_robot.reasoner.prompts import ReasoningMode
@@ -439,13 +440,39 @@ class _DeterministicAblationMockPolicy:
         return resp
 
 
-def _annotate_replay_frame(rgb: np.ndarray, caption: str) -> Image.Image:
-    """Add a 24 px top banner bar above ``rgb`` without obscuring the scene."""
-    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
-    h, w, _ = arr.shape
+def _even_dim(val: int) -> int:
+    """Round pixel dimension up to the nearest even integer >= 2 for YUV420p encoding."""
+    v = max(2, int(val))
+    return v + (v % 2)
+
+
+def _annotate_replay_frame(
+    rgb: np.ndarray,
+    caption: str,
+    *,
+    target_size: tuple[int, int] | None = None,
+) -> Image.Image:
+    """Normalize ``rgb``, pad/resize to uniform even size, and prepend a 24 px banner."""
+    arr = _normalize_rgb(rgb)
+    src_img = Image.fromarray(arr)
+    if target_size is not None:
+        target_w, target_h = _even_dim(target_size[0]), _even_dim(target_size[1])
+    else:
+        target_w, target_h = _even_dim(src_img.width), _even_dim(src_img.height)
+
+    content_img = (
+        ImageOps.pad(
+            src_img,
+            (target_w, target_h),
+            method=Image.Resampling.BILINEAR,
+            color=(16, 20, 28),
+        )
+        if src_img.size != (target_w, target_h)
+        else src_img
+    )
     banner_h = 24
-    canvas = Image.new("RGB", (w, h + banner_h), color=(16, 20, 28))
-    canvas.paste(Image.fromarray(arr), (0, banner_h))
+    canvas = Image.new("RGB", (target_w, target_h + banner_h), color=(16, 20, 28))
+    canvas.paste(content_img, (0, banner_h))
     draw = ImageDraw.Draw(canvas)
     try:
         font = ImageFont.load_default(size=12)
@@ -495,10 +522,12 @@ def _export_replay_mp4(
     if not frames:
         return None
     ffmpeg_bin = _find_ffmpeg()
+    ref_arr = _normalize_rgb(frames[-1][1])
+    target_size = (_even_dim(ref_arr.shape[1]), _even_dim(ref_arr.shape[0]))
     with tempfile.TemporaryDirectory(prefix="mem_robot_mp4_") as tmp:
         tmp_dir = Path(tmp)
         for idx, (caption, rgb) in enumerate(frames):
-            img = _annotate_replay_frame(rgb, caption)
+            img = _annotate_replay_frame(rgb, caption, target_size=target_size)
             img.save(tmp_dir / f"frame_{idx:05d}.png")
         cmd = [
             ffmpeg_bin,
