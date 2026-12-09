@@ -4,19 +4,57 @@ A local robotics simulation project for controlling multi-arm household robots u
 
 You can give the robots a plain-English task (like making tea, folding a shirt on the bed, kneading dough, or driving over to an object on the floor), and they figure out what to do from live camera views.
 
-[Studio Simulator Guide (`kitchen_rs`)](kitchen_rs/README.md) · [How It Works (Plain English)](docs/HOW_IT_WORKS.md) · [Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf) · [LIBERO Video Reel (MP4)](https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4)
+[Studio Simulator Guide (`kitchen_rs`)](kitchen_rs/README.md) · [How It Works (Plain English)](docs/HOW_IT_WORKS.md) · [Roadmap](docs/ROADMAP.md) · [Technical Report (PDF)](docs/Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf) · [LIBERO Video Reel (MP4)](https://github.com/Jackpkn/vmfl-zero-ik/raw/master/assets/libero_6proof_showcase_reel.mp4)
 
 ![Studio apartment multi-robot simulator](assets/studio_apartment_preview.png)
 
+## Focused Project: `mem_robot` (Long-Horizon Visual Memory & Video-Prompted Robot Agent)
+
+`mem_robot` adds long-horizon visual memory and real-video rule learning on top of the zero-training RGB-D + 1 kHz torque stack ([Roadmap](docs/ROADMAP.md)):
+
+- **How it works:** Instead of training a neural policy or feeding hundreds of raw images every step, `mem_robot` turns live camera streams and real demonstration videos into timestamped contact-sheet filmstrips plus a compact memory ledger (observed events, object origins/counts, and sorting rules). When a short motion or distant clip looks unclear, the agent can call `inspect_memory_window` to zoom into that exact time window before moving.
+- **Five MuJoCo memory benchmarks:**
+  - `shell_game`: Track a hidden cyan block across 3–6 cup swaps and lift only the matching cup.
+  - `drawer_put_away`: Remember which of three closed drawers each tabletop object originally came from, put all three back, and close every drawer.
+  - `drawer_multihop`: Count how many times each object is used on a central pad across interleaved frames, then return only the target object to its original drawer.
+  - `video_sorting`: Watch a short demonstration clip to infer a hidden sorting rule (color family or tall-vs-flat shape) and sort 5 objects—including 2 unseen objects—into the right bins.
+  - `mobile_zones`: Patrol two separate stations (`station_a` and `station_b`), remember which item came from which drawer while completely blind to the other station, carry it back on a 2 m mobile base, and close the drawer.
+
+### Quickstart (`mem_robot`)
+
+Run all offline tests (no API key needed):
+
+```bash
+.venv/bin/pytest mem_robot/tests/ -v
+```
+
+Run the 5-task × 3-mode ablation benchmark (`no_memory`, `memory_subtask_only`, `memory_reason_then_act`) with resumable JSONL checkpoints, filmstrips, and MP4 replays:
+
+```bash
+# Offline deterministic verification (no API key needed)
+.venv/bin/python -m mem_robot.eval.runner --task all --modes no_memory,memory_subtask_only,memory_reason_then_act --backend mock --seeds 1 --out-dir runs/mem_eval_mock
+
+# Live VLM evaluation (Vertex AI Gemini, or swap --backend gemini|anthropic|openai|qwen)
+.venv/bin/python -m mem_robot.eval.runner --task all --modes no_memory,memory_subtask_only,memory_reason_then_act --backend vertex --seeds 2 --out-dir runs/mem_eval_01 --resume
+```
+
+Inspect a real video clip (`.mp4`/`.mov`/`.webm` or image folder) directly:
+
+```bash
+.venv/bin/python -m mem_robot.devices.video_replay --video path/to/demo.mp4 --query "What sorting rule was shown, and where did each object start?" --backend vertex
+```
+
 ## What is inside this repo
 
-The repo has two connected parts:
+The repo has three connected parts:
 
-1. **`kitchen_rs/` (Main simulator — Rust + Apple Metal + MuJoCo + NeDO):**
+1. **`mem_robot/` (Focused Python package — visual memory & benchmarks):**
+   Timestamped keyframe compression, filmstrip compositor, episodic ledger, real video prompt loader, single-call ablatable VLM reasoner, typed MuJoCo/mobile workspace devices, 5 MuJoCo memory benchmarks, and the resumable evaluation harness.
+2. **`kitchen_rs/` (Main simulator — Rust + Apple Metal + MuJoCo + NeDO):**
    A fast native studio apartment simulator built for Apple Silicon. It has **two robots** working together:
    - **Chef**: two 7-DoF Franka Panda arms at a kitchen counter (stove with knobs, boiling kettle, milk carafe, mug, fridge, microwave, sliding drawer, sink, kitchen towel, pastry dough, dish sponge).
    - **Valet**: a wheeled mobile robot with a lifting torso and two 7-DoF Panda arms that drives around the apartment to fold clothes on the bed, deliver tea to the bedside nightstand, and avoid objects sitting on the floor.
-2. **`vmfl_v2/` (Original Python stack + LIBERO benchmark):**
+3. **`vmfl_v2/` (Original Python stack + LIBERO benchmark):**
    The single-arm zero-training manipulation stack evaluated on official MuJoCo LIBERO tasks, along with the technical report and tests.
 
 ## How it works, in simple words
@@ -130,6 +168,12 @@ Run the Python test suite (offline, no API key needed):
 ## Repo layout
 
 ```text
+mem_robot/                  # Long-horizon visual memory, video prompting & ablation eval
+  memory/                   # Keyframe buffer, contact-sheet filmstrips, episodic store, video loader
+  reasoner/                 # Multi-image VLM clients, prompts, single-call MemoryReasoner
+  devices/                  # Typed zero-cheat tabletop & mobile MuJoCo devices + video_replay CLI
+  benchmarks/               # shell_game, drawer_put_away, drawer_multihop, video_sorting, mobile_zones
+  eval/                     # Resumable JSONL evaluation runner, MP4 replay & Markdown reporter
 kitchen_rs/                 # Native Rust + Apple Metal multi-robot studio simulator
   src/scene/                # Apartment, kitchen appliances, sculpted .obj meshes, robots
   src/physics/              # C MuJoCo shim & 4-arm + mobile-base proprioception

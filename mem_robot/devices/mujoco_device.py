@@ -314,6 +314,21 @@ def _validate_box_yxyx(box_yxyx: Sequence[float]) -> list[float]:
     return coords
 
 
+def _shrink_container_box(
+    box: Sequence[float],
+    *,
+    margin_frac: float = 0.15,
+    min_span: float = 24.0,
+) -> list[float]:
+    """Trim exterior OBB/SoM padding when placing inside a badged ``container``."""
+    y0, x0, y1, x1 = (float(v) for v in box)
+    h = max(0.0, y1 - y0)
+    w = max(0.0, x1 - x0)
+    dy = max(0.0, min(margin_frac * h, 0.5 * max(0.0, h - min_span)))
+    dx = max(0.0, min(margin_frac * w, 0.5 * max(0.0, w - min_span)))
+    return [y0 + dy, x0 + dx, y1 - dy, x1 - dx]
+
+
 class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
     """Typed MuJoCo workspace controller gated behind ``RobotSensorBoundary``."""
 
@@ -740,6 +755,11 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
                     event=PhysicalEvent.EVENT_INVALID_ACTION.value,
                     message=err or "Missing placement target.",
                 )
+            if target_id is not None and any(
+                int(d.get("id", -1)) == int(target_id) and d.get("kind") == "container"
+                for d in obs.som_detections
+            ):
+                resolved_box = _shrink_container_box(resolved_box)
             try:
                 pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
                     obs.rgbd,

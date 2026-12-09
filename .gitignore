@@ -23,6 +23,7 @@ ros2_ws/log/
 
 # Recorded rollout MP4 videos (generated locally)
 vmfl_v2/videos/
+runs/
 
 # macOS
 .DS_Store
