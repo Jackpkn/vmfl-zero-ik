@@ -604,7 +604,7 @@ def run_episode(
     backend: str = "vertex",
     model: str | None = None,
     out_dir: Path | None = None,
-    max_turns: int = 18,
+    max_turns: int = 22,
     save_video: bool = True,
     video_prompt_path: Path | None = None,
     mock_fn: Callable[[str, Sequence[tuple[str, bytes | None]]], dict[str, Any] | str] | None = None,
@@ -853,7 +853,7 @@ def run_ablation_suite(
     out_dir: Path,
     resume: bool = True,
     save_video: bool = True,
-    max_turns: int = 18,
+    max_turns: int = 22,
     video_prompt_path: Path | None = None,
     mock_fn: Callable[[str, Sequence[tuple[str, bytes | None]]], dict[str, Any] | str] | None = None,
 ) -> list[EpisodeOutcome]:

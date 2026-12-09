@@ -43,6 +43,7 @@ Select ONE action per turn grounded strictly in visual observations, Set-of-Mark
 
 GROUNDING RULES:
 - On the CURRENT PRIMARY VIEW, detected foreground objects and drawer handles are marked with numbered badges [1], [2], ...
+- FRESH BADGE IDS EVERY TURN: Set-of-Mark badge numbers [1], [2], ... are re-assigned fresh on EVERY turn's CURRENT PRIMARY VIEW — always read the CURRENT image's badges rather than reusing an old target_id from earlier turns.
 - Prefer "target_id": <int> when targeting a cleanly badged object, cup, or handle (note "kind": "handle" vs "object"/"container").
 - Use "box_yxyx": [ymin, xmin, ymax, xmax] in normalized [0, 1000] image coordinates (top-left=[0,0], bottom-right=[1000,1000]) when targeting an unbadged region such as an open drawer tray, bin interior, or empty table spot (set "target_id": null).
 - SINGLE-ARM PRECONDITION: You have ONE gripper. You CANNOT open or close a drawer while holding an object ("holding_likely": true). Place or stage any held object onto a free surface first, then manipulate the drawer handle.
@@ -54,8 +55,8 @@ AVAILABLE ACTIONS:
 - "pick": Grasp an object. Fields: "target_id" or "box_yxyx", optional "affordance" ("top_grasp"|"body_pinch"|"rim_grasp"), optional "direction".
 - "place": Transport and place the currently held object. Fields: "target_id" or "box_yxyx" (or "params": {"use_free_slot": true}), optional "params": {"upright_lock": true, "allow_stacking": false}.
 - "lift_cover": Grasp a cover/cup from above and lift it clear aside to reveal what is underneath. Fields: "target_id" or "box_yxyx", optional "params": {"lift_height_m": 0.14}.
-- "open_drawer": Pull a drawer handle open. Fields: "target_id" or "box_yxyx" (prefer the "handle" badge), optional "direction" ("-x"|"-y"|"+x"|"+y"), optional "params": {"pull_distance_m": 0.14}.
-- "close_drawer": Push a drawer handle closed. Fields: "target_id" or "box_yxyx" (prefer the "handle" badge), optional "direction" ("+x"|"+y"|"-x"|"-y"), optional "params": {"push_distance_m": 0.14}.
+- "open_drawer": Pull a drawer handle open. Fields: "target_id" or "box_yxyx" (prefer the "handle" badge); leave "direction": null to use the calibrated workspace axis, optional "params": {"pull_distance_m": 0.14}.
+- "close_drawer": Push a drawer handle closed. Fields: "target_id" or "box_yxyx" (prefer the "handle" badge); leave "direction": null to use the calibrated opposite axis, optional "params": {"push_distance_m": 0.14}.
 - "navigate_zone": Move a mobile base to another workspace zone. Fields: "zone_id" (from available_zones).
 - "DONE": Task goal is completely satisfied.
 - "FAIL": Task goal is physically impossible or unrecoverable."""

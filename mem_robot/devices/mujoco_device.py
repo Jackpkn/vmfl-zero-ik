@@ -755,10 +755,11 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
                     event=PhysicalEvent.EVENT_INVALID_ACTION.value,
                     message=err or "Missing placement target.",
                 )
-            if target_id is not None and any(
+            is_container_target = target_id is not None and any(
                 int(d.get("id", -1)) == int(target_id) and d.get("kind") == "container"
                 for d in obs.som_detections
-            ):
+            )
+            if is_container_target:
                 resolved_box = _shrink_container_box(resolved_box)
             try:
                 pose_6d = self.synthesizer.synthesize_pose_from_2d_box(
@@ -777,6 +778,15 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
                     event=PhysicalEvent.EVENT_INVALID_ACTION.value,
                     message=str(exc),
                 )
+            if is_container_target:
+                pocket_pose = self._choose_container_free_pocket_pose(
+                    obs.rgbd,
+                    resolved_box,
+                    est_table_z,
+                    non_held_fg,
+                )
+                if pocket_pose is not None:
+                    pose_6d = pocket_pose
 
         obstacles, scene_esdf = self.synthesizer.extract_scene_obbs_and_esdf(
             obs.rgbd,
@@ -799,6 +809,83 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
         if res.success:
             self.primitives.release_and_clear_view()
         return _result_from_physical("place", res)
+
+    def _choose_container_free_pocket_pose(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        shrunk_box: Sequence[float],
+        est_table_z: float,
+        non_held_fg: np.ndarray,
+    ) -> GraspPose6D | None:
+        """Pick an unobstructed low-height pocket inside a container cavity purely from RGB-D."""
+        h_img, w_img = rgbd.depth.shape[:2]
+        y0 = max(0, min(h_img - 1, int(round(float(shrunk_box[0]) / 1000.0 * h_img))))
+        x0 = max(0, min(w_img - 1, int(round(float(shrunk_box[1]) / 1000.0 * w_img))))
+        y1 = max(y0 + 1, min(h_img, int(round(float(shrunk_box[2]) / 1000.0 * h_img))))
+        x1 = max(x0 + 1, min(w_img, int(round(float(shrunk_box[3]) / 1000.0 * w_img))))
+
+        valid_crop = rgbd.valid_mask[y0:y1, x0:x1]
+        pts = rgbd.points_world[y0:y1, x0:x1][valid_crop]
+        if pts.shape[0] < 12:
+            return None
+
+        # Interior bounds derived strictly from observed RGB-D points inside the shrunk container crop.
+        px_lo, px_hi = float(np.percentile(pts[:, 0], 10)), float(np.percentile(pts[:, 0], 90))
+        py_lo, py_hi = float(np.percentile(pts[:, 1], 10)), float(np.percentile(pts[:, 1], 90))
+        if (px_hi - px_lo) < 0.04 or (py_hi - py_lo) < 0.04:
+            return None
+        inset_x = min(0.024, 0.20 * (px_hi - px_lo))
+        inset_y = min(0.024, 0.20 * (py_hi - py_lo))
+        gx = np.linspace(px_lo + inset_x, px_hi - inset_x, 5)
+        gy = np.linspace(py_lo + inset_y, py_hi - inset_y, 5)
+        cx_mid, cy_mid = 0.5 * (px_lo + px_hi), 0.5 * (py_lo + py_hi)
+
+        # Already-placed items inside the bin sit noticeably above the bin floor (z > est_table_z + 0.015).
+        occ_xy = np.empty((0, 2), dtype=np.float64)
+        if non_held_fg.shape[0] > 0:
+            in_bin = (
+                (non_held_fg[:, 0] >= px_lo + 0.008)
+                & (non_held_fg[:, 0] <= px_hi - 0.008)
+                & (non_held_fg[:, 1] >= py_lo + 0.008)
+                & (non_held_fg[:, 1] <= py_hi - 0.008)
+                & (non_held_fg[:, 2] >= est_table_z + 0.015)
+            )
+            if np.any(in_bin):
+                occ_xy = non_held_fg[in_bin, :2]
+
+        # If the container interior is already empty, keep synthesize_pose_from_2d_box's pose directly.
+        if occ_xy.shape[0] == 0:
+            return None
+
+        best_xy = np.array([cx_mid, cy_mid], dtype=np.float64)
+        best_score = -1e9
+        for cand_x in gx:
+            for cand_y in gy:
+                cand = np.array([float(cand_x), float(cand_y)], dtype=np.float64)
+                if occ_xy.shape[0] > 0:
+                    clearance = float(np.min(np.linalg.norm(occ_xy - cand[None, :], axis=1)))
+                else:
+                    clearance = 0.20
+                center_bias = -0.15 * float(np.hypot(cand_x - cx_mid, cand_y - cy_mid))
+                score = clearance + center_bias
+                if score > best_score:
+                    best_score = score
+                    best_xy = cand
+
+        floor_mask = pts[:, 2] <= est_table_z + 0.016
+        floor_z = float(np.median(pts[floor_mask, 2])) if np.any(floor_mask) else (est_table_z + 0.006)
+        R_down = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        return GraspPose6D(
+            position=np.array([float(best_xy[0]), float(best_xy[1]), floor_z], dtype=np.float64),
+            rotation=R_down,
+            approach_vector=R_down[:, 2].copy(),
+            gripper_width_m=0.076,
+            affordance_type="flat_surface",
+            object_extent_xyz=np.array([px_hi - px_lo, py_hi - py_lo, 0.01], dtype=np.float64),
+            object_top_z=floor_z,
+            n_points=int(pts.shape[0]),
+            confidence=1.0,
+        )
 
     def _choose_free_lateral_spot(
         self,
@@ -1010,11 +1097,17 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
 
         success = bool(slide_res.success or endstop_reached)
         event_str = PhysicalEvent.SUCCESS.value if success else slide_res.event.value
-        msg = (
-            f"Completed {action_name} ({slide_res.distance_moved_m * 100.0:.1f} cm)."
-            if success
-            else slide_res.message
-        )
+        if success:
+            msg = f"Completed {action_name} ({slide_res.distance_moved_m * 100.0:.1f} cm)."
+        elif slide_res.event == PhysicalEvent.EVENT_JAM and float(slide_res.distance_moved_m) < 0.025:
+            msg = (
+                f"{slide_res.message} "
+                f"(Jammed immediately at start — this drawer may already be fully "
+                f"{'open' if is_open else 'closed'}, or the slide direction sign was reversed; "
+                f"check CURRENT VIEW and leave direction=null.)"
+            )
+        else:
+            msg = slide_res.message
         return ActionResult(
             action=action_name,
             success=success,
