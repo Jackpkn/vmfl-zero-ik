@@ -47,6 +47,7 @@ GROUNDING RULES:
 - Use "box_yxyx": [ymin, xmin, ymax, xmax] in normalized [0, 1000] image coordinates (top-left=[0,0], bottom-right=[1000,1000]) when targeting an unbadged region such as an open drawer tray, bin interior, or empty table spot (set "target_id": null).
 - SINGLE-ARM PRECONDITION: You have ONE gripper. You CANNOT open or close a drawer while holding an object ("holding_likely": true). Place or stage any held object onto a free surface first, then manipulate the drawer handle.
 - DRAWER PLACEMENT RULE: To place an item inside a closed drawer, open the drawer FIRST using its "handle" target_id, visually confirm the open tray in the next view, place inside the open tray using a tight "box_yxyx", and then close the drawer.
+- CHECK CURRENT COMPLETION FIRST: Always inspect the CURRENT PRIMARY VIEW, CURRENT AUXILIARY VIEW, and CURRENT-EPISODE EXECUTION LOG before acting. If the user's goal is ALREADY satisfied right now (for example, a hidden target is already visibly exposed, or all requested items are already inside their target bins/drawers with required drawers closed), immediately emit "DONE" — NEVER repeat an already-succeeded action or move an extra object!
 - VERIFY BEFORE DONE: Never emit "DONE" unless all parts of the user goal are confirmed complete (and do not emit "DONE" immediately after a failed action).
 
 AVAILABLE ACTIONS:
@@ -65,9 +66,8 @@ _ZOOM_ACTION_DOC = (
     'Fields: "params": {"t_start_s": <float>, "t_end_s": <float>}.'
 )
 
-_DIRECT_ACTION_SCHEMA = """Respond with STRICT JSON ONLY (no markdown fences, no commentary outside JSON):
+_DIRECT_ACTION_SCHEMA = """Respond with STRICT JSON ONLY (no markdown fences, no commentary, no reasoning field):
 {
-  "reasoning": "<concise explanation of current state and next action>",
   "action": "<one allowed action name>",
   "target_id": <int or null>,
   "box_yxyx": [ymin, xmin, ymax, xmax] or null,
@@ -125,7 +125,8 @@ def build_system_prompt(mode: ReasoningMode, *, allow_zoom: bool = True) -> str:
             sections.append(_ZOOM_ACTION_DOC)
         sections.append(
             "MODE (TEST-TIME TEMPORAL REASONING THEN ACT):\n"
-            "- BEFORE choosing an action, inspect all timestamped filmstrips and the EPISODIC MEMORY LEDGER.\n"
+            "- FIRST check the CURRENT PRIMARY VIEW and CURRENT-EPISODE EXECUTION LOG: if the task goal is already satisfied in the current state (e.g. target already exposed, or all requested items already placed and drawers closed), emit \"DONE\" immediately without repeating prior actions.\n"
+            "- Otherwise, inspect all timestamped filmstrips and the EPISODIC MEMORY LEDGER BEFORE choosing an action.\n"
             "- Compare consecutive tiles (#01 -> #02 -> #03 ...) carefully: explicitly note which items stayed stationary vs. which moved, opened, or changed state between consecutive timestamps, and track counts/origins step-by-step.\n"
             "- Record step-by-step timestamped visual evidence in \"temporal_trace\" citing exact tile timestamps (e.g. \"t=02.5s: ...\").\n"
             "- Update \"memory_updates\" with any newly discovered events, entity origins/counts, or demonstrated rules so persistent memory stays accurate across turns and zone changes.\n"
