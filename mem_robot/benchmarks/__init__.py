@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from mem_robot.benchmarks.base import BenchmarkEpisode, BenchmarkTask, NativeGraderResult
 from mem_robot.benchmarks.drawer_memory import DrawerMemoryBenchmark
+from mem_robot.benchmarks.mobile_zones import MobilePandaZonesEnv, MobileZonesBenchmark
 from mem_robot.benchmarks.scene_builders import (
     PandaTabletopEnvBase,
     add_hollow_stave_ring,
@@ -20,6 +21,8 @@ __all__ = [
     "BenchmarkEpisode",
     "BenchmarkTask",
     "DrawerMemoryBenchmark",
+    "MobilePandaZonesEnv",
+    "MobileZonesBenchmark",
     "NativeGraderResult",
     "PandaTabletopEnvBase",
     "ShellGameBenchmark",

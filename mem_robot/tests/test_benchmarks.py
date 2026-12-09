@@ -16,9 +16,12 @@ from mem_robot.benchmarks.scene_builders import (
     build_panda_tabletop_spec,
 )
 from mem_robot.benchmarks.drawer_memory import DrawerMemoryBenchmark
+from mem_robot.benchmarks.mobile_zones import MobileZonesBenchmark
 from mem_robot.benchmarks.shell_game import ShellGameBenchmark
 from mem_robot.benchmarks.video_sorting import VideoSortingBenchmark
+from mem_robot.devices.mobile_mujoco import MobileMuJoCoDevice, MobileRobotSensorBoundary
 from mem_robot.devices.mujoco_device import MuJoCoWorkspaceDevice, extract_handle_som_detections
+from mem_robot.reasoner.memory_reasoner import ActionDecision
 from vmfl_v2.sensor_boundary import (
     RealRobotSensorBoundary,
     _FORBIDDEN_SIM_ATTRS,
@@ -690,3 +693,250 @@ def test_video_sorting_alternate_rule_physical_ood_and_wrong_ood_rejection():
     assert ok_post.metrics["total_correct"] == 5
     assert ok_post.metrics["ood_correct"] == 2
     assert ok_post.score == 1.0
+
+
+def test_mobile_zones_enforces_partial_observability_and_retains_object_during_drive():
+    bench = MobileZonesBenchmark()
+    ep = bench.setup_episode(seed=11)
+    zones_seen = {f.zone_id for f in ep.memory_buffer.select_keyframes(max_frames=32, source="live")}
+    assert zones_seen == {"station_a", "station_b"}
+
+    # Test starts at station_b; camera MUST only see station_b (no drawer handles visible!)
+    obs_b = ep.device.observe()
+    assert obs_b.zone_id == "station_b"
+    assert len([d for d in obs_b.som_detections if d.get("kind") == "handle"]) == 0
+
+    hint = ep.oracle_hint_fn()
+    target_xy = np.array(hint["station_b_obj_xy"])
+    o_det = min(obs_b.som_objects, key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - target_xy)))
+    assert ep.device.pick(target_id=o_det.mark_id, obs=obs_b).success
+
+    # Drive 2.0 m to station_a while physically holding the object in the gripper
+    nav_res = ep.device.navigate_zone("station_a")
+    assert nav_res.success, nav_res.message
+    obs_a = ep.device.observe()
+    assert obs_a.zone_id == "station_a"
+    assert obs_a.proprio_summary["holding_likely"] is True
+
+    # Stage held item on station_a staging pad, open origin drawer, place inside, and close drawer
+    assert ep.device.place(box_yxyx=hint["station_a_staging_box_yxyx"], obs=obs_a).success
+    obs_a2 = ep.device.observe()
+    h_xy = np.array(hint["station_a_handle_xy"])
+    h_det = min([o for o, d in zip(obs_a2.som_objects, obs_a2.som_detections) if d.get("kind") == "handle"],
+                key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - h_xy)))
+    assert ep.device.open_drawer(target_id=h_det.mark_id, obs=obs_a2).success
+
+    obs_a3 = ep.device.observe()
+    staged_xy = np.array(hint["station_a_staging_xy"])
+    o_det2 = min([o for o, d in zip(obs_a3.som_objects, obs_a3.som_detections) if d.get("kind") != "handle"],
+                 key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - staged_xy)))
+    assert ep.device.pick(target_id=o_det2.mark_id, obs=obs_a3).success
+
+    obs_a4 = ep.device.observe()
+    assert ep.device.place(box_yxyx=hint["station_a_open_tray_box_yxyx"], obs=obs_a4).success
+
+    obs_a5 = ep.device.observe()
+    h_det_open = min([o for o, d in zip(obs_a5.som_objects, obs_a5.som_detections) if d.get("kind") == "handle"],
+                     key=lambda o: abs(o.center_xyz[1] - h_xy[1]))
+    assert ep.device.close_drawer(target_id=h_det_open.mark_id, obs=obs_a5).success
+
+    post = ep.grade_fn()
+    assert post.passed, post.reason
+
+
+def test_mobile_zones_partial_observability_zero_cheat_and_memory_visibility(tmp_path: Path):
+    bench = MobileZonesBenchmark()
+    assert bench.name == "mobile_zones"
+
+    with pytest.raises(TypeError):
+        MobileMuJoCoDevice("not_a_boundary")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        MobileRobotSensorBoundary("not_an_env")  # type: ignore[arg-type]
+
+    seen_drawers: set[str] = set()
+    seen_objs: set[str] = set()
+    for seed in (0, 1, 2):
+        ep = bench.setup_episode(seed=seed)
+        assert ep.task_name == "mobile_zones"
+        assert ep.seed == seed
+        assert len(ep.demo_frames) == ep.memory_buffer.raw_count >= 8
+        live_rgb = ep.render_frame_fn()
+        assert live_rgb.shape == ep.demo_frames[0].shape
+        assert live_rgb.dtype == np.uint8
+
+        hint = ep.oracle_hint_fn()
+        target_obj = str(hint["target_obj"])
+        target_drawer = str(hint["target_drawer"])
+        seen_objs.add(target_obj)
+        seen_drawers.add(target_drawer)
+        assert target_obj not in ep.task_prompt.lower()
+        assert "origin drawer" in ep.task_prompt.lower() or "original drawer" in ep.task_prompt.lower()
+
+        # Verify zero-cheat boundary on both device and mobile boundary
+        for target_obj_guard in (ep.device, ep.device.boundary):
+            for forbidden in sorted(_FORBIDDEN_SIM_ATTRS) + ["custom_xpos", "base_geom_id"]:
+                with pytest.raises(PermissionError):
+                    getattr(target_obj_guard, forbidden)
+            with pytest.raises(AttributeError):
+                getattr(target_obj_guard, "nonexistent_mobile_field")
+
+        # At station_b, both overhead and front cameras MUST be completely blind to station_a
+        obs_b = ep.device.observe()
+        assert obs_b.zone_id == "station_b"
+        assert obs_b.available_zones == ("station_a", "station_b")
+        pts_b = obs_b.rgbd.points_world[obs_b.rgbd.valid_mask]
+        assert pts_b.shape[0] > 0 and float(np.min(pts_b[:, 1])) > 1.0
+        front_b = ep.device.boundary.capture_rgbd("front_cam", 160, 120)
+        fpts_b = front_b.points_world[front_b.valid_mask]
+        assert fpts_b.shape[0] > 0 and float(np.min(fpts_b[:, 1])) > 1.0
+        assert [d for d in obs_b.som_detections if d.get("kind") == "handle"] == []
+        for oname, oxy in hint["station_b_objects_xy"].items():
+            matched = [o for o in obs_b.som_objects if float(np.linalg.norm(o.center_xyz[:2] - np.array(oxy))) < 0.045]
+            assert len(matched) == 1, f"seed={seed} {oname} at {oxy} missing at station_b"
+
+        # Navigate empty to station_a via execute() -> verify station_a visibility & bounds shift
+        nav_a = ep.device.execute(ActionDecision(action="navigate_zone", zone_id="station_a"), obs_b)
+        assert nav_a.success, nav_a.message
+        assert nav_a.telemetry["peak_speed_mps"] <= 0.50
+        assert ep.device.boundary.workspace_bounds[1] == pytest.approx((-0.34, 0.34), abs=0.01)
+
+        obs_a = ep.device.observe()
+        assert obs_a.zone_id == "station_a"
+        pts_a = obs_a.rgbd.points_world[obs_a.rgbd.valid_mask]
+        assert pts_a.shape[0] > 0 and float(np.max(pts_a[:, 1])) < 1.0
+        front_a = ep.device.boundary.capture_rgbd("front_cam", 160, 120)
+        fpts_a = front_a.points_world[front_a.valid_mask]
+        assert fpts_a.shape[0] > 0 and float(np.max(fpts_a[:, 1])) < 1.65
+
+        handle_ys = sorted(float(o.center_xyz[1]) for o, d in zip(obs_a.som_objects, obs_a.som_detections) if d.get("kind") == "handle")
+        assert len(handle_ys) == 2
+        assert handle_ys[0] == pytest.approx(-0.16, abs=0.025)
+        assert handle_ys[1] == pytest.approx(0.16, abs=0.025)
+
+        # Verify keyframe memory shows target object inside station_a open drawer and on station_b desk
+        raw_frames = ep.memory_buffer.frames_in_window(-1e9, 1e9, max_frames=64, source="live")
+        raw_by_ts = {round(f.timestamp_s, 3): f for f in raw_frames}
+        kf_by_ts = {round(f.timestamp_s, 3): f for f in ep.memory_buffer.select_keyframes(max_frames=32, source="live")}
+        t_open = round(float(hint["station_a_reveal_ts"]), 3)
+        t_b = round(float(hint["station_b_final_ts"]), 3)
+        assert t_open in kf_by_ts and kf_by_ts[t_open].zone_id == "station_a"
+        assert t_b in kf_by_ts and kf_by_ts[t_b].zone_id == "station_b"
+        tray_xy = (float(hint["station_a_open_reveal_xy"][0]), float(hint["station_a_open_reveal_xy"][1]))
+        b_xy = (float(hint["station_b_obj_xy"][0]), float(hint["station_b_obj_xy"][1]))
+        assert _count_object_pixels_in_roi(raw_by_ts[t_open].rgb, obs_a.rgbd, tray_xy, 0.048, target_obj) >= 35
+        assert _count_object_pixels_in_roi(raw_by_ts[t_b].rgb, obs_b.rgbd, b_xy, 0.048, target_obj) >= 35
+
+        bad_nav = ep.device.navigate_zone("station_z")
+        assert bad_nav.success is False and bad_nav.event == "EVENT_INVALID_ACTION"
+        same_nav = ep.device.navigate_zone("station_a")
+        assert same_nav.success is True and same_nav.steps_taken == 0
+
+    assert seen_drawers == {"left", "right"}
+    assert seen_objs == {"red_cube", "blue_cylinder", "yellow_block"}
+
+    # Verify video_prompt_path ingestion works cleanly alongside live patrol memory
+    frames_dir = tmp_path / "mobile_prompt_src"
+    frames_dir.mkdir()
+    src_ep = bench.setup_episode(seed=0)
+    for idx, frame_rgb in enumerate(src_ep.demo_frames[:4]):
+        Image.fromarray(frame_rgb).save(frames_dir / f"f_{idx:03d}.png")
+    mp4 = tmp_path / "mobile_prompt.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-framerate", "2", "-i", str(frames_dir / "f_%03d.png"), "-pix_fmt", "yuv420p", str(mp4)],
+        check=True,
+        capture_output=True,
+    )
+    ep_vp = bench.setup_episode(seed=0, video_prompt_path=mp4)
+    assert len(ep_vp.memory_buffer.select_keyframes(max_frames=16, source="video_prompt")) >= 2
+    assert {f.zone_id for f in ep_vp.memory_buffer.select_keyframes(max_frames=32, source="live")} == {"station_a", "station_b"}
+
+
+def test_mobile_zones_rejects_wrong_drawer_and_unclosed_drawer():
+    bench = MobileZonesBenchmark()
+    # Seed 0 selects yellow_block -> right drawer (also covering right-drawer & yellow_block end-to-end).
+    ep = bench.setup_episode(seed=0)
+    assert not ep.grade_fn().passed
+    hint = ep.oracle_hint_fn()
+    assert hint["target_drawer"] == "right"
+
+    obs_b = ep.device.observe()
+    target_xy = np.array(hint["station_b_obj_xy"])
+    o_det = min(obs_b.som_objects, key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - target_xy)))
+    assert ep.device.pick(target_id=o_det.mark_id, obs=obs_b).success
+
+    nav_res = ep.device.navigate_zone("station_a")
+    assert nav_res.success, nav_res.message
+    assert nav_res.telemetry["peak_speed_mps"] <= 0.50
+
+    obs_a = ep.device.observe()
+    assert obs_a.proprio_summary["holding_likely"] is True
+    assert ep.device.place(box_yxyx=hint["station_a_staging_box_yxyx"], obs=obs_a).success
+
+    # Case A: Open WRONG drawer, place target inside WRONG drawer, close -> MUST fail grader
+    obs_a2 = ep.device.observe()
+    wrong_h_xy = np.array(hint["station_a_other_handle_xy"])
+    h_wrong = min(
+        [o for o, d in zip(obs_a2.som_objects, obs_a2.som_detections) if d.get("kind") == "handle"],
+        key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - wrong_h_xy)),
+    )
+    assert ep.device.open_drawer(target_id=h_wrong.mark_id, obs=obs_a2).success
+    obs_a3 = ep.device.observe()
+    staged_xy = np.array(hint["station_a_staging_xy"])
+    o_staged = min(
+        [o for o, d in zip(obs_a3.som_objects, obs_a3.som_detections) if d.get("kind") != "handle"],
+        key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - staged_xy)),
+    )
+    assert ep.device.pick(target_id=o_staged.mark_id, obs=obs_a3).success
+    obs_a4 = ep.device.observe()
+    assert ep.device.place(box_yxyx=hint["station_a_other_open_tray_box_yxyx"], obs=obs_a4).success
+    obs_a5 = ep.device.observe()
+    h_wrong_open = min(
+        [o for o, d in zip(obs_a5.som_objects, obs_a5.som_detections) if d.get("kind") == "handle"],
+        key=lambda o: abs(o.center_xyz[1] - wrong_h_xy[1]),
+    )
+    assert ep.device.close_drawer(target_id=h_wrong_open.mark_id, obs=obs_a5).success
+
+    wrong_grade = ep.grade_fn()
+    assert not wrong_grade.passed
+    assert wrong_grade.score == 0.0
+    assert wrong_grade.metrics["wrong_placements"] >= 1
+
+    # Case B: Fresh episode (seed=0) placed in CORRECT drawer but left OPEN -> MUST fail; then close -> MUST pass!
+    ep2 = bench.setup_episode(seed=0)
+    hint2 = ep2.oracle_hint_fn()
+    obs2_b = ep2.device.observe()
+    o2_det = min(obs2_b.som_objects, key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - np.array(hint2["station_b_obj_xy"]))))
+    assert ep2.device.pick(target_id=o2_det.mark_id, obs=obs2_b).success
+    assert ep2.device.navigate_zone("station_a").success
+    obs2_a = ep2.device.observe()
+    assert ep2.device.place(box_yxyx=hint2["station_a_staging_box_yxyx"], obs=obs2_a).success
+
+    obs2_a2 = ep2.device.observe()
+    corr_h_xy = np.array(hint2["station_a_handle_xy"])
+    h_corr = min(
+        [o for o, d in zip(obs2_a2.som_objects, obs2_a2.som_detections) if d.get("kind") == "handle"],
+        key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - corr_h_xy)),
+    )
+    assert ep2.device.open_drawer(target_id=h_corr.mark_id, obs=obs2_a2).success
+    obs2_a3 = ep2.device.observe()
+    o2_staged = min(
+        [o for o, d in zip(obs2_a3.som_objects, obs2_a3.som_detections) if d.get("kind") != "handle"],
+        key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - np.array(hint2["station_a_staging_xy"]))),
+    )
+    assert ep2.device.pick(target_id=o2_staged.mark_id, obs=obs2_a3).success
+    obs2_a4 = ep2.device.observe()
+    assert ep2.device.place(box_yxyx=hint2["station_a_open_tray_box_yxyx"], obs=obs2_a4).success
+
+    unclosed_grade = ep2.grade_fn()
+    assert not unclosed_grade.passed
+    assert unclosed_grade.metrics["in_target_drawer"] is True
+    assert unclosed_grade.metrics["drawer_qpos"][hint2["target_drawer"]] > 0.03
+
+    obs2_a5 = ep2.device.observe()
+    h_corr_open = min(
+        [o for o, d in zip(obs2_a5.som_objects, obs2_a5.som_detections) if d.get("kind") == "handle"],
+        key=lambda o: abs(o.center_xyz[1] - corr_h_xy[1]),
+    )
+    assert ep2.device.close_drawer(target_id=h_corr_open.mark_id, obs=obs2_a5).success
+    final_grade = ep2.grade_fn()
+    assert final_grade.passed, final_grade.reason
