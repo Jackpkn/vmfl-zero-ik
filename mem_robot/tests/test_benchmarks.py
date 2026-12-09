@@ -97,6 +97,44 @@ def test_shell_game_multiple_seeds(seed: int):
     assert post.metrics["max_other_disp_m"] < 0.06
 
 
+def _count_cyan_pixels(rgb: np.ndarray) -> int:
+    r = rgb[:, :, 0].astype(np.int32)
+    g = rgb[:, :, 1].astype(np.int32)
+    b = rgb[:, :, 2].astype(np.int32)
+    return int(np.count_nonzero((g > 150) & (b > 165) & (r < 90)))
+
+
+def test_shell_game_reveal_exposes_cyan_block_across_all_slots():
+    bench = ShellGameBenchmark(n_swaps=3)
+    seen_slots: set[int] = set()
+    for seed in (11, 1, 0):
+        ep = bench.setup_episode(seed=seed)
+        start_slot = int(ep.oracle_hint_fn()["start_slot"])
+        seen_slots.add(start_slot)
+
+        raw_frames = ep.memory_buffer.frames_in_window(-1e9, 1e9, max_frames=100, source="live")
+        assert len(raw_frames) == len(ep.demo_frames)
+        reveal_raw = [f for f in raw_frames if 0.5 - 1e-6 <= f.timestamp_s <= 2.0 + 1e-6]
+        swap_raw = [f for f in raw_frames if f.timestamp_s >= 3.5 - 1e-6]
+        assert len(reveal_raw) >= 3
+        assert len(swap_raw) >= 6
+        assert all(_count_cyan_pixels(f.rgb) >= 25 for f in reveal_raw), (
+            f"slot={start_slot} reveal cyan px={[ _count_cyan_pixels(f.rgb) for f in reveal_raw ]}"
+        )
+        assert all(_count_cyan_pixels(f.rgb) <= 2 for f in swap_raw), (
+            f"slot={start_slot} swap cyan px={[ _count_cyan_pixels(f.rgb) for f in swap_raw ]}"
+        )
+
+        keyframes = ep.memory_buffer.select_keyframes(max_frames=32, source="live")
+        reveal_kf = [f for f in keyframes if 0.5 - 1e-6 <= f.timestamp_s <= 2.0 + 1e-6]
+        swap_kf = [f for f in keyframes if f.timestamp_s >= 3.5 - 1e-6]
+        assert len(reveal_kf) >= 1
+        assert all(_count_cyan_pixels(f.rgb) >= 25 for f in reveal_kf)
+        assert all(_count_cyan_pixels(f.rgb) <= 2 for f in swap_kf)
+
+    assert seen_slots == {0, 1, 2}
+
+
 def test_reusable_scene_builders_drawer_handles_bins_and_env_contract():
     spec = build_panda_tabletop_spec(include_proxy_hand=False)
     add_proxy_hand(spec)

@@ -120,15 +120,25 @@ class ShellGameBenchmark(BenchmarkTask):
                 source="live",
             )
 
-        # Phase 1: Lift starting cup 0.13 m for 1.5 s (3 frames at 2 Hz) to reveal block, then lower.
+        # Phase 1: Lift starting cup 0.13 m and shift laterally clear of overhead_cam LOS
+        # for 1.5 s (3 frames at 2 Hz) to expose the cyan block clearly, then return and lower.
         t_s = 0.0
-        env.set_mocap_pose("proxy_hand", (_SLOT_X, _SLOT_Y[start_slot], 0.145))
+        start_y = _SLOT_Y[start_slot]
+        env.set_mocap_pose("proxy_hand", (_SLOT_X, start_y, 0.145))
         _capture(t_s)
 
-        for cup_z in (0.085, 0.130, 0.130, 0.130, 0.0):
+        reveal_waypoints = (
+            (_SLOT_X - 0.10, start_y, 0.105),
+            (_SLOT_X - 0.12, start_y, 0.130),
+            (_SLOT_X - 0.12, start_y, 0.130),
+            (_SLOT_X - 0.12, start_y, 0.130),
+            (_SLOT_X - 0.05, start_y, 0.085),
+            (_SLOT_X, start_y, 0.0),
+        )
+        for cup_x, cup_y, cup_z in reveal_waypoints:
             t_s += 0.5
-            env.set_freejoint_pose(f"cup_{target_cup_idx}_free", (_SLOT_X, _SLOT_Y[start_slot], cup_z))
-            env.set_mocap_pose("proxy_hand", (_SLOT_X, _SLOT_Y[start_slot], cup_z + 0.125))
+            env.set_freejoint_pose(f"cup_{target_cup_idx}_free", (cup_x, cup_y, cup_z))
+            env.set_mocap_pose("proxy_hand", (cup_x, cup_y, cup_z + 0.125))
             _capture(t_s)
 
         # Phase 2: Execute n_swaps smooth sinusoidal arc swaps at 2 Hz.
