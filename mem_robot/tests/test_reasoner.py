@@ -396,3 +396,82 @@ def test_memory_reasoner_handles_numpy_telemetry_and_mode_exports():
     )
     assert dec.action == "DONE"
     assert dec.image_count == 2  # live filmstrip + current view
+
+
+def test_gemini_thought_only_and_nontext_parts_raise_value_error_and_safe_fallback(monkeypatch):
+    class Fake200:
+        status_code = 200
+        text = "ok"
+
+        def __init__(self, data):
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    client = VertexMultiImageClient(api_key="v-key")
+    monkeypatch.setattr(client, "_get_token_and_project", lambda: (None, None))
+
+    # Case A: thoughtSignature-only part (no 'text' field) -> ValueError, NOT KeyError
+    monkeypatch.setattr(
+        "mem_robot.reasoner.vlm_client.requests.post",
+        lambda *a, **kw: Fake200({"candidates": [{"content": {"parts": [{"thought": True, "thoughtSignature": "sig123"}]}}]}),
+    )
+    with pytest.raises(ValueError, match="non-thought"):
+        client.complete_json("sys", [("cur", b"PNG")])
+
+    # Case B: thought-only part containing JSON -> MUST NOT be parsed as final action
+    monkeypatch.setattr(
+        "mem_robot.reasoner.vlm_client.requests.post",
+        lambda *a, **kw: Fake200({"candidates": [{"content": {"parts": [{"thought": True, "text": '{"action": "DONE"}'}]}}]}),
+    )
+    with pytest.raises(ValueError, match="non-thought"):
+        client.complete_json("sys", [("cur", b"PNG")])
+
+    # MemoryReasoner catches the ValueError cleanly and returns safe FAIL fallback
+    buf = KeyframeBuffer()
+    store = EpisodicStore()
+    reasoner = MemoryReasoner(client, ReasoningMode.NO_MEMORY)
+    dec = reasoner.decide_next_action(
+        task_prompt="Test thought-only safety",
+        current_rgb_png=b"PNG_CUR",
+        aux_rgb_png=None,
+        som_detections=[],
+        proprio_summary={},
+        execution_log=[],
+        memory_buffer=buf,
+        episodic_store=store,
+    )
+    assert dec.action == "FAIL"
+    assert "Malformed VLM response" in dec.raw_reasoning
+
+
+def test_create_vlm_client_qwen_ignores_openai_base_url(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    monkeypatch.delenv("QWEN_BASE_URL", raising=False)
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    monkeypatch.delenv("QWEN_API_KEY", raising=False)
+
+    qwen = create_vlm_client("qwen")
+    assert isinstance(qwen, OpenAICompatMultiImageClient)
+    assert qwen.base_url == "http://127.0.0.1:8000/v1"
+
+    seen = []
+
+    class Fake200:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"action": "DONE"}'}}]}
+
+    def fake_post(url, headers=None, params=None, json=None, timeout=None):
+        seen.append((url, headers))
+        return Fake200()
+
+    monkeypatch.setattr("mem_robot.reasoner.vlm_client.requests.post", fake_post)
+    out = qwen.complete_json("sys", [("prompt", None)])
+    assert out["action"] == "DONE"
+    assert seen[-1][0] == "http://127.0.0.1:8000/v1/chat/completions"
+    assert "Authorization" not in (seen[-1][1] or {})

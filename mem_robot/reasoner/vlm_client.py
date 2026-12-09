@@ -115,15 +115,18 @@ def _extract_gemini_json(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(parts, list) or not parts:
         raise ValueError(f"Gemini response missing content parts: {str(body)[:240]}")
 
+    non_thought_texts = [
+        str(p["text"])
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought") and p.get("text")
+    ]
+    if not any(t.strip() for t in non_thought_texts):
+        raise ValueError(f"Gemini response contained no non-thought text parts: {str(body)[:240]}")
+
     primary_text = _extract_non_thought_text(body)
     try:
         return parse_streaming_json(primary_text)
     except ValueError:
-        non_thought_texts = [
-            str(p["text"])
-            for p in parts
-            if isinstance(p, dict) and not p.get("thought") and p.get("text")
-        ]
         if len(non_thought_texts) > 1:
             return parse_streaming_json("\n".join(non_thought_texts))
         raise
@@ -642,7 +645,7 @@ def create_vlm_client(
         resolved_model = model or _lookup_secret(("QWEN_MODEL",)) or "Qwen/Qwen3.5-VL-7B-Instruct"
         resolved_base = (
             base_url
-            or _lookup_secret(("QWEN_BASE_URL", "OPENAI_BASE_URL"))
+            or _lookup_secret(("QWEN_BASE_URL", "VLLM_BASE_URL"))
             or "http://127.0.0.1:8000/v1"
         )
         resolved_key = _lookup_secret(("QWEN_API_KEY",)) or ""
