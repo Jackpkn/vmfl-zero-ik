@@ -101,6 +101,9 @@ def extract_handle_som_detections(
     resolution_m: float = 0.012,
     max_extent_m: float = 0.095,
     min_minor_extent_m: float = 0.007,
+    max_minor_extent_m: float = 0.032,
+    min_aspect_ratio: float = 1.8,
+    min_handle_height_m: float = 0.038,
     min_points: int = 10,
     pad_norm: float = 6.0,
 ) -> list[SoMDetection]:
@@ -177,6 +180,13 @@ def extract_handle_som_detections(
         ext_xyz = _cluster_extent_xyz(c_pts)
         max_dim = float(np.max(ext_xyz))
         if max_dim > max_extent_m or max_dim < 0.008 or max(float(ext_xyz[1]), float(ext_xyz[2])) < min_minor_extent_m:
+            continue
+        top_h = float(np.percentile(h_flat[pix_idx], 95))
+        if (
+            float(ext_xyz[1]) > float(max_minor_extent_m)
+            or float(ext_xyz[0]) < float(min_aspect_ratio) * max(float(ext_xyz[1]), 1e-4)
+            or top_h < float(min_handle_height_m)
+        ):
             continue
 
         rows = (pix_idx // w_img).astype(np.float64)

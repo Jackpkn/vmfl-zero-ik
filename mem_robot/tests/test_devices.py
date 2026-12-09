@@ -209,6 +209,44 @@ def test_extract_handle_som_separates_three_brass_handles_and_rejects_large_or_l
     assert all(float(np.max(h.extent_xyz)) <= 0.095 for h in handles)
 
 
+def test_extract_handle_som_rejects_yellow_tabletop_blocks():
+    rgbd = _make_overhead_rgbd(width=240, height=180, table_z=0.0)
+    table_plane = TablePlane(
+        normal=np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        offset=0.0,
+        noise_sigma_m=0.0015,
+        inlier_ratio=1.0,
+    )
+    # 1 compact brass drawer handle (6.0 x 2.5 cm, z=0.055) -> must be detected
+    _paint_box_patch(
+        rgbd,
+        x_range=(0.515, 0.540),
+        y_range=(-0.030, 0.030),
+        z_height=0.055,
+        color_rgb=(215, 170, 50),
+    )
+    # Compact yellow block on table (3.6 x 3.0 cm, z=0.030) -> must NOT be detected as handle
+    _paint_box_patch(
+        rgbd,
+        x_range=(0.300, 0.336),
+        y_range=(-0.195, -0.165),
+        z_height=0.030,
+        color_rgb=(225, 195, 16),
+    )
+    # Low elongated yellow block on table (5.5 x 2.4 cm, z=0.022) -> must NOT be detected as handle
+    _paint_box_patch(
+        rgbd,
+        x_range=(0.350, 0.405),
+        y_range=(0.150, 0.174),
+        z_height=0.022,
+        color_rgb=(225, 195, 16),
+    )
+
+    handles = extract_handle_som_detections(rgbd, None, table_plane)
+    assert len(handles) == 1, f"Expected only 1 real handle, got {handles}"
+    assert float(handles[0].center_xyz[0]) == pytest.approx(0.527, abs=0.015)
+
+
 def test_mujoco_device_merges_handle_som_without_id_collisions():
     env = SE3KitchenEnv(
         SE3KitchenConfig(
