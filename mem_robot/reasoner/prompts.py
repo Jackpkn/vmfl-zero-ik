@@ -126,6 +126,7 @@ def build_system_prompt(mode: ReasoningMode, *, allow_zoom: bool = True) -> str:
         sections.append(
             "MODE (TEST-TIME TEMPORAL REASONING THEN ACT):\n"
             "- BEFORE choosing an action, inspect all timestamped filmstrips and the EPISODIC MEMORY LEDGER.\n"
+            "- Compare consecutive tiles (#01 -> #02 -> #03 ...) carefully: explicitly note which items stayed stationary vs. which moved, opened, or changed state between consecutive timestamps, and track counts/origins step-by-step.\n"
             "- Record step-by-step timestamped visual evidence in \"temporal_trace\" citing exact tile timestamps (e.g. \"t=02.5s: ...\").\n"
             "- Update \"memory_updates\" with any newly discovered events, entity origins/counts, or demonstrated rules so persistent memory stays accurate across turns and zone changes.\n"
             + (

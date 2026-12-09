@@ -99,7 +99,7 @@ class ShellGameBenchmark(BenchmarkTask):
         )
 
         env = PandaTabletopEnvBase(spec, initial_q=PandaTabletopEnvBase.CLEAR_Q, settle_steps=40)
-        memory_buffer = KeyframeBuffer(change_threshold=0.010, max_gap_s=2.0)
+        memory_buffer = KeyframeBuffer(change_threshold=0.005, max_gap_s=2.0)
         demo_frames: list[np.ndarray] = []
 
         def _capture(t_s: float) -> None:
@@ -138,10 +138,15 @@ class ShellGameBenchmark(BenchmarkTask):
         for cup_x, cup_y, cup_z in reveal_waypoints:
             t_s += 0.5
             env.set_freejoint_pose(f"cup_{target_cup_idx}_free", (cup_x, cup_y, cup_z))
-            env.set_mocap_pose("proxy_hand", (cup_x, cup_y, cup_z + 0.125))
+            if cup_z > 0.0:
+                env.set_mocap_pose("proxy_hand", (cup_x, cup_y, cup_z + 0.125))
+            else:
+                env.park_proxy_hand("proxy_hand")
             _capture(t_s)
 
-        # Phase 2: Execute n_swaps smooth sinusoidal arc swaps at 2 Hz.
+        # Phase 2: Execute n_swaps smooth sinusoidal arc swaps at 2 Hz with proxy_hand parked
+        # so no asymmetric hand marker acts as a false visual decoy on one cup.
+        env.park_proxy_hand("proxy_hand")
         slot_cups = [0, 1, 2]
         prev_pair: tuple[int, int] | None = None
         arc_amp = 0.115
@@ -172,7 +177,6 @@ class ShellGameBenchmark(BenchmarkTask):
                     env.set_freejoint_pose("target_block_free", (xa, ya, block_z))
                 elif cup_b == target_cup_idx:
                     env.set_freejoint_pose("target_block_free", (xb, yb, block_z))
-                env.set_mocap_pose("proxy_hand", (xa, ya, 0.135))
                 _capture(t_s)
 
             slot_cups[s_a], slot_cups[s_b] = slot_cups[s_b], slot_cups[s_a]

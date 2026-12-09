@@ -168,6 +168,8 @@ def _gemini_generation_config(
     m_low = model.lower()
     if any(tok in m_low for tok in ("gemini-4", "gemini-3", "argon", "hydrogen", "carbon")):
         cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
+        # Thinking tokens share maxOutputTokens on Gemini 3/4 models; guarantee room for JSON output.
+        cfg["maxOutputTokens"] = max(int(max_tokens), 12288)
     elif "2.5" in m_low:
         cfg["thinkingConfig"] = {"thinkingBudget": 0}
     return cfg
@@ -201,9 +203,9 @@ class VertexMultiImageClient(MultiImageVLMClient):
         api_key: str | None = None,
         project: str | None = None,
         location: str | None = None,
-        thinking_level: str = "MEDIUM",
+        thinking_level: str | None = None,
         temperature: float = 0.1,
-        max_tokens: int = 4096,
+        max_tokens: int = 12288,
         timeout_s: float = 60.0,
         max_attempts: int = 3,
         base_backoff_s: float = 1.5,
@@ -219,7 +221,7 @@ class VertexMultiImageClient(MultiImageVLMClient):
             or None
         )
         self._location = location or _lookup_secret(("GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION")) or "global"
-        self.thinking_level = str(thinking_level)
+        self.thinking_level = str(thinking_level or _lookup_secret(("VERTEX_THINKING_LEVEL",)) or "LOW")
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.timeout_s = float(timeout_s)
