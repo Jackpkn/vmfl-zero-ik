@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
 from mem_robot.devices.base import ActionResult, DeviceObservation
 from mem_robot.devices.mujoco_device import MuJoCoWorkspaceDevice
+from vmfl_v2.esdf_grid import (
+    ObstacleOBB3D,
+    VoxelESDF3D,
+    extract_obb_obstacles_from_points,
+    fuse_point_clouds,
+)
+from vmfl_v2.rgbd_affordance import (
+    RGBDAffordanceSynthesizer,
+    TablePlane,
+    _non_arm_point_mask,
+)
 from vmfl_v2.se3_field_net import SE3HarmonicPDE3D
-from vmfl_v2.sensor_boundary import RealRobotSensorBoundary
+from vmfl_v2.sensor_boundary import (
+    ProprioceptiveState,
+    RealRobotSensorBoundary,
+    SanitizedRGBDFrame,
+)
 from vmfl_v2.universal_primitives import PhysicalEvent
 
 if TYPE_CHECKING:
@@ -303,6 +319,174 @@ class MobileRobotSensorBoundary(RealRobotSensorBoundary):
         }
 
 
+class StationShiftedAffordanceSynthesizer(RGBDAffordanceSynthesizer):
+    """RGB-D affordance synthesizer whose 3D ESDF grid tracks the active station ``y_shift``."""
+
+    def __init__(
+        self,
+        workspace_xy_bounds: tuple[tuple[float, float], tuple[float, float]] = (
+            (0.24, 0.74),
+            (-0.34, 0.34),
+        ),
+        *,
+        y_shift: float = 0.0,
+    ) -> None:
+        super().__init__(workspace_xy_bounds=workspace_xy_bounds)
+        self.y_shift = float(y_shift)
+
+    def extract_scene_obbs_and_esdf(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        proprio: ProprioceptiveState | None = None,
+        table_plane: TablePlane | None = None,
+        *,
+        exclude_centers: Sequence[np.ndarray] = (),
+        exclude_radius_m: float = 0.020,
+        exclude_cluster_points: np.ndarray | None = None,
+        resolution: float = 0.015,
+        pad_m: float = 0.008,
+        extra_points_world: np.ndarray | None = None,
+        precomputed_fg_pts: np.ndarray | None = None,
+    ) -> tuple[list[ObstacleOBB3D], VoxelESDF3D]:
+        """Build yaw-aligned per-component OBBs and station-shifted 1.5 cm VoxelESDF3D."""
+        if precomputed_fg_pts is not None:
+            fg_pts = np.asarray(precomputed_fg_pts, dtype=np.float64).reshape(-1, 3)
+        else:
+            fg_pts, _ = self.extract_foreground_points(
+                rgbd,
+                proprio,
+                table_plane,
+                extra_points_world=extra_points_world,
+            )
+
+        if fg_pts.shape[0] > 0 and exclude_cluster_points is not None:
+            clus = np.asarray(exclude_cluster_points, dtype=np.float64).reshape(-1, 3)
+            if clus.shape[0] > 0:
+                clus_vox = np.unique(np.round(clus / 0.010).astype(np.int32), axis=0) * 0.010
+                keep_fg = np.ones(fg_pts.shape[0], dtype=bool)
+                r2 = 0.018 ** 2
+                for s in range(0, fg_pts.shape[0], 2048):
+                    sub = fg_pts[s : s + 2048]
+                    d2 = np.sum((sub[:, None, :] - clus_vox[None, :, :]) ** 2, axis=-1)
+                    keep_fg[s : s + 2048] = np.min(d2, axis=1) > r2
+                fg_pts = fg_pts[keep_fg]
+
+        if fg_pts.shape[0] > 0 and exclude_centers and exclude_radius_m > 0.0:
+            keep_c = np.ones(fg_pts.shape[0], dtype=bool)
+            r_exc = float(exclude_radius_m)
+            for ctr in exclude_centers:
+                cv = np.asarray(ctr, dtype=np.float64).reshape(3)
+                keep_c &= np.linalg.norm(fg_pts - cv[None, :], axis=1) > r_exc
+            fg_pts = fg_pts[keep_c]
+
+        obbs, _ = extract_obb_obstacles_from_points(
+            fg_pts,
+            resolution=float(resolution),
+            pad_m=float(pad_m),
+            build_esdf=False,
+        )
+        esdf = VoxelESDF3D.from_points(
+            fg_pts,
+            resolution=float(resolution),
+            bounds_lo=(0.14, self.y_shift - 0.44, -0.02),
+            bounds_hi=(0.82, self.y_shift + 0.44, 0.56),
+        )
+        return obbs, esdf
+
+    def synthesize_pose_from_2d_box(
+        self,
+        rgbd: SanitizedRGBDFrame,
+        box_yxyx: Sequence[float],
+        affordance_type: str = "body_pinch",
+        *,
+        proprio: ProprioceptiveState | None = None,
+        table_plane: TablePlane | None = None,
+        direction_hint: str | Sequence[float] | np.ndarray | None = None,
+        coord_scale: float = 1000.0,
+        pixel_mask: np.ndarray | None = None,
+        extra_points_world: np.ndarray | None = None,
+    ):
+        """Translate inputs into the station-local ``y = 0`` frame before synthesizing."""
+        shift = float(self.y_shift)
+        if abs(shift) <= 1e-9:
+            return super().synthesize_pose_from_2d_box(
+                rgbd,
+                box_yxyx,
+                affordance_type=affordance_type,
+                proprio=proprio,
+                table_plane=table_plane,
+                direction_hint=direction_hint,
+                coord_scale=coord_scale,
+                pixel_mask=pixel_mask,
+                extra_points_world=extra_points_world,
+            )
+
+        delta = np.array([0.0, -shift, 0.0], dtype=np.float64)
+        rgbd_local = replace(
+            rgbd,
+            points_world=rgbd.points_world + delta[None, None, :],
+            cam_pos=rgbd.cam_pos + delta,
+        )
+        proprio_local = None
+        if proprio is not None:
+            proprio_local = replace(
+                proprio,
+                ee_pos=proprio.ee_pos + delta,
+                arm_link_spheres=tuple(
+                    (np.asarray(c, dtype=np.float64) + delta, float(r))
+                    for c, r in proprio.arm_link_spheres
+                ),
+                arm_link_jacobians=tuple(
+                    (np.asarray(c, dtype=np.float64) + delta, float(r), J)
+                    for c, r, J in proprio.arm_link_jacobians
+                ),
+            )
+        plane_local = (
+            replace(
+                table_plane,
+                offset=float(table_plane.offset) - float(np.dot(table_plane.normal, delta)),
+            )
+            if table_plane is not None
+            else None
+        )
+        extra_local = (
+            np.asarray(extra_points_world, dtype=np.float64).reshape(-1, 3) + delta[None, :]
+            if extra_points_world is not None and extra_points_world.size > 0
+            else extra_points_world
+        )
+
+        saved_bounds = self.workspace_xy_bounds
+        self.workspace_xy_bounds = (
+            saved_bounds[0],
+            (saved_bounds[1][0] - shift, saved_bounds[1][1] - shift),
+        )
+        try:
+            pose_local = super().synthesize_pose_from_2d_box(
+                rgbd_local,
+                box_yxyx,
+                affordance_type=affordance_type,
+                proprio=proprio_local,
+                table_plane=plane_local,
+                direction_hint=direction_hint,
+                coord_scale=coord_scale,
+                pixel_mask=pixel_mask,
+                extra_points_world=extra_local,
+            )
+        finally:
+            self.workspace_xy_bounds = saved_bounds
+
+        obj_pts_world = (
+            pose_local.object_points_world - delta[None, :]
+            if pose_local.object_points_world is not None
+            else None
+        )
+        return replace(
+            pose_local,
+            position=pose_local.position - delta,
+            object_points_world=obj_pts_world,
+        )
+
+
 class MobileMuJoCoDevice(MuJoCoWorkspaceDevice):
     """Typed MuJoCo workspace device supporting 1 kHz mobile carry across zones."""
 
@@ -328,8 +512,15 @@ class MobileMuJoCoDevice(MuJoCoWorkspaceDevice):
             else np.asarray(q_carry, dtype=np.float64).copy()
         )
         self.max_drive_speed_mps = float(np.clip(max_drive_speed_mps, 0.05, 0.50))
+        base_y, _ = boundary.get_base_odometry()
+        boundary.sync_workspace_bounds(base_y)
+        synthesizer = StationShiftedAffordanceSynthesizer(
+            workspace_xy_bounds=boundary.workspace_bounds[:2],
+            y_shift=base_y,
+        )
         super().__init__(
             boundary,
+            synthesizer=synthesizer,
             img_width=img_width,
             img_height=img_height,
             zone_id=boundary.current_zone,
@@ -340,12 +531,65 @@ class MobileMuJoCoDevice(MuJoCoWorkspaceDevice):
 
     def _sync_active_zone_frames(self, target: str) -> None:
         assert isinstance(self.boundary, MobileRobotSensorBoundary)
+        tgt_y = self.boundary.station_y(target)
         self.zone_id = target
+        self.boundary.sync_workspace_bounds(tgt_y)
         self.synthesizer.workspace_xy_bounds = self.boundary.workspace_bounds[:2]
+        if isinstance(self.synthesizer, StationShiftedAffordanceSynthesizer):
+            self.synthesizer.y_shift = float(tgt_y)
         new_pde = SE3HarmonicPDE3D(bounds=self.boundary.workspace_bounds)
         self.primitives.pde = new_pde
         self.primitives.field_net.pde = new_pde
         self._obs_cache = None
+
+    def _clear_held_primitive_state(self) -> None:
+        """Reset all held-object state on ``self.primitives`` after slip/abort."""
+        self.primitives._held_grip_half_m = 0.04
+        self.primitives._estimated_payload_n = 0.0
+        self.primitives._last_grasp_affordance = ""
+        self.primitives._held_handle_axis_local = None
+        self.primitives._held_bottom_offset_m = 0.0
+        self.primitives._held_obj_center_offset_local = np.zeros(3, dtype=np.float64)
+        self.primitives._held_payload_local_spheres = []
+        self.primitives._held_obj_points_world = None
+
+    def _capture_aux(
+        self,
+        proprio: ProprioceptiveState,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Capture auxiliary camera RGB and station-shifted foreground point cloud."""
+        assert isinstance(self.boundary, MobileRobotSensorBoundary)
+        aux_name = self.boundary.default_aux_camera_name
+        if not aux_name:
+            return None, None
+        base_y, _ = self.boundary.get_base_odometry()
+        try:
+            aux_frame = self.boundary.capture_rgbd(
+                camera_name=aux_name,
+                width=self.img_width,
+                height=self.img_height,
+            )
+            non_arm = _non_arm_point_mask(
+                aux_frame.points_world,
+                aux_frame.valid_mask,
+                proprio.arm_link_spheres,
+                inflate_m=0.024,
+            )
+            raw_aux = aux_frame.points_world[non_arm]
+            aux_pts = (
+                fuse_point_clouds(
+                    raw_aux,
+                    None,
+                    voxel_downsample_m=0.006,
+                    workspace_lo=(-0.10, base_y - 0.65, -0.05),
+                    workspace_hi=(0.95, base_y + 0.65, 0.70),
+                )
+                if raw_aux.shape[0] > 0
+                else None
+            )
+            return aux_frame.rgb.copy(), aux_pts
+        except Exception:
+            return None, None
 
     def navigate_zone(self, zone_id: str) -> ActionResult:
         """Lift safely, tuck to ``q_carry``, drive at ``<= 0.5 m/s``, and shift station frames."""
@@ -396,22 +640,37 @@ class MobileMuJoCoDevice(MuJoCoWorkspaceDevice):
         if float(st0.ee_pos[2]) < tz + 0.19:
             lift_z = float(min(tz + 0.34, max(float(st0.ee_pos[2]) + 0.14, tz + 0.24)))
             lift_goal = np.array([float(st0.ee_pos[0]), float(st0.ee_pos[1]), lift_z], dtype=np.float64)
-            _, st_lifted, _, _, lift_steps = self.primitives._harmonic_transit(
+            lift_evt, st_lifted, _, _, lift_steps = self.primitives._harmonic_transit(
                 lift_goal,
                 rot_before,
                 obstacles=(),
                 grip_half_m=grip_cmd,
-                max_speed=0.16,
-                pos_tol_m=0.015,
-                max_steps=self.primitives._steps(1100),
+                max_speed=0.20,
+                pos_tol_m=0.018,
+                max_steps=self.primitives._steps(2400),
                 unexpected_contact_n=28.0,
                 adapt_vertical_load=True,
             )
             total_steps += int(lift_steps)
+            if lift_evt != PhysicalEvent.SUCCESS:
+                if lift_evt == PhysicalEvent.EVENT_SLIP:
+                    self._clear_held_primitive_state()
+                self.primitives.observer.reset(st_lifted.q)
+                self.primitives._prev_qdot = st_lifted.qdot.copy()
+                self.primitives._observer_initialized = False
+                self._obs_cache = None
+                return ActionResult(
+                    action="navigate_zone",
+                    success=False,
+                    event=lift_evt.value,
+                    message=f"Pre-drive clearance lift failed ({lift_evt.value}).",
+                    steps_taken=total_steps,
+                )
             if holding and float(st_lifted.finger_width_m) < 0.0028:
-                self.primitives._held_grip_half_m = 0.04
-                self.primitives._held_payload_local_spheres = []
-                self.primitives._held_obj_points_world = None
+                self._clear_held_primitive_state()
+                self.primitives.observer.reset(st_lifted.q)
+                self.primitives._prev_qdot = st_lifted.qdot.copy()
+                self.primitives._observer_initialized = False
                 self._obs_cache = None
                 return ActionResult(
                     action="navigate_zone",
@@ -431,9 +690,7 @@ class MobileMuJoCoDevice(MuJoCoWorkspaceDevice):
         total_steps += int(nav.get("steps_taken", 0))
         if not nav.get("success", False):
             if nav.get("event") == PhysicalEvent.EVENT_SLIP.value:
-                self.primitives._held_grip_half_m = 0.04
-                self.primitives._held_payload_local_spheres = []
-                self.primitives._held_obj_points_world = None
+                self._clear_held_primitive_state()
             st_err = self.boundary.get_proprioception()
             self.primitives.observer.reset(st_err.q)
             self.primitives._prev_qdot = st_err.qdot.copy()
@@ -479,6 +736,8 @@ class MobileMuJoCoDevice(MuJoCoWorkspaceDevice):
         base_y, _ = self.boundary.get_base_odometry()
         self.boundary.sync_workspace_bounds(base_y)
         self.synthesizer.workspace_xy_bounds = self.boundary.workspace_bounds[:2]
+        if isinstance(self.synthesizer, StationShiftedAffordanceSynthesizer):
+            self.synthesizer.y_shift = float(base_y)
         return super().observe(camera=camera, include_aux=include_aux)
 
 
@@ -493,4 +752,5 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "MobileMuJoCoDevice",
     "MobileRobotSensorBoundary",
+    "StationShiftedAffordanceSynthesizer",
 ]

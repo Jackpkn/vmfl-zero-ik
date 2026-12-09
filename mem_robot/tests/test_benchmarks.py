@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 
@@ -22,11 +23,13 @@ from mem_robot.benchmarks.video_sorting import VideoSortingBenchmark
 from mem_robot.devices.mobile_mujoco import MobileMuJoCoDevice, MobileRobotSensorBoundary
 from mem_robot.devices.mujoco_device import MuJoCoWorkspaceDevice, extract_handle_som_detections
 from mem_robot.reasoner.memory_reasoner import ActionDecision
+from vmfl_v2.esdf_grid import VoxelESDF3D
 from vmfl_v2.sensor_boundary import (
     RealRobotSensorBoundary,
     _FORBIDDEN_SIM_ATTRS,
     project_world_points_to_image,
 )
+from vmfl_v2.universal_primitives import PhysicalEvent
 
 
 def test_shell_game_observation_records_swaps_and_grades_physical_lift():
@@ -940,3 +943,127 @@ def test_mobile_zones_rejects_wrong_drawer_and_unclosed_drawer():
     assert ep2.device.close_drawer(target_id=h_corr_open.mark_id, obs=obs2_a5).success
     final_grade = ep2.grade_fn()
     assert final_grade.passed, final_grade.reason
+
+
+def test_mobile_zones_aux_fusion_and_esdf_shift_at_station_b():
+    bench = MobileZonesBenchmark()
+    ep = bench.setup_episode(seed=0)
+
+    obs_b = ep.device.observe()
+    proprio_b = ep.device.boundary.get_proprioception()
+    aux_rgb_b, aux_fg_pts_b = ep.device._capture_aux(proprio_b)
+    assert aux_rgb_b is not None
+    assert aux_fg_pts_b is not None
+    assert aux_fg_pts_b.shape[0] > 50
+    assert float(np.mean(aux_fg_pts_b[:, 1])) == pytest.approx(2.0, abs=0.35)
+
+    _obbs_b, esdf_b = ep.device.synthesizer.extract_scene_obbs_and_esdf(
+        obs_b.rgbd,
+        proprio_b,
+        extra_points_world=aux_fg_pts_b,
+    )
+    assert isinstance(esdf_b, VoxelESDF3D)
+    assert int(np.count_nonzero(esdf_b.occ)) > 20
+    assert float(esdf_b.origin[1]) > 1.0
+    assert float(esdf_b.max_corner[1]) > 2.4
+
+    nav_a = ep.device.navigate_zone("station_a")
+    assert nav_a.success, nav_a.message
+    obs_a = ep.device.observe()
+    proprio_a = ep.device.boundary.get_proprioception()
+    _aux_rgb_a, aux_fg_pts_a = ep.device._capture_aux(proprio_a)
+    assert aux_fg_pts_a is not None
+    assert aux_fg_pts_a.shape[0] > 50
+    _obbs_a, esdf_a = ep.device.synthesizer.extract_scene_obbs_and_esdf(
+        obs_a.rgbd,
+        proprio_a,
+        extra_points_world=aux_fg_pts_a,
+    )
+    assert isinstance(esdf_a, VoxelESDF3D)
+    assert int(np.count_nonzero(esdf_a.occ)) > 20
+    assert float(esdf_a.origin[1]) < 0.0
+
+
+def test_mobile_zones_pre_drive_lift_abort_and_full_slip_cleanup(monkeypatch):
+    bench = MobileZonesBenchmark()
+    ep = bench.setup_episode(seed=0)
+    prim = ep.device.primitives
+    st_base = ep.device.boundary.get_proprioception()
+
+    def _populate_held_state() -> None:
+        prim._held_grip_half_m = 0.012
+        prim._estimated_payload_n = 1.4
+        prim._last_grasp_affordance = "top_grasp"
+        prim._held_handle_axis_local = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        prim._held_bottom_offset_m = 0.025
+        prim._held_obj_center_offset_local = np.array([0.005, -0.004, 0.01], dtype=np.float64)
+        prim._held_payload_local_spheres = [(np.zeros(3, dtype=np.float64), 0.03)]
+        prim._held_obj_points_world = np.ones((8, 3), dtype=np.float64)
+
+    low_pos = np.array([float(st_base.ee_pos[0]), float(st_base.ee_pos[1]), float(prim._table_z) + 0.03])
+    st_held_low = replace(st_base, ee_pos=low_pos, finger_width_m=0.028)
+    nav_called = False
+
+    def _forbid_boundary_nav(*args, **kwargs):
+        nonlocal nav_called
+        nav_called = True
+        return {"success": True}
+
+    _populate_held_state()
+    monkeypatch.setattr(ep.device.boundary, "get_proprioception", lambda **kw: st_held_low)
+    monkeypatch.setattr(ep.device.boundary, "navigate_zone", _forbid_boundary_nav)
+    monkeypatch.setattr(
+        prim,
+        "_harmonic_transit",
+        lambda *args, **kwargs: (PhysicalEvent.EVENT_UNEXPECTED_CONTACT, st_held_low, None, 18.0, 42),
+    )
+
+    abort_res = ep.device.navigate_zone("station_a")
+    assert not abort_res.success
+    assert abort_res.event == PhysicalEvent.EVENT_UNEXPECTED_CONTACT.value
+    assert not nav_called
+    assert prim._estimated_payload_n == pytest.approx(1.4)
+
+    monkeypatch.setattr(
+        prim,
+        "_harmonic_transit",
+        lambda *args, **kwargs: (PhysicalEvent.EVENT_SLIP, replace(st_held_low, finger_width_m=0.001), None, 0.5, 19),
+    )
+    slip_lift_res = ep.device.navigate_zone("station_a")
+    assert not slip_lift_res.success
+    assert slip_lift_res.event == PhysicalEvent.EVENT_SLIP.value
+    assert not nav_called
+    def _assert_held_state_cleared() -> None:
+        assert prim._held_grip_half_m == pytest.approx(0.04)
+        assert prim._estimated_payload_n == pytest.approx(0.0)
+        assert prim._last_grasp_affordance == ""
+        assert prim._held_handle_axis_local is None
+        assert prim._held_bottom_offset_m == pytest.approx(0.0)
+        assert np.allclose(prim._held_obj_center_offset_local, 0.0)
+        assert prim._held_payload_local_spheres == []
+        assert prim._held_obj_points_world is None
+
+    _assert_held_state_cleared()
+
+    # Also verify boundary drive slip clears all 8 held-state attributes when pre-drive lift succeeds.
+    _populate_held_state()
+    st_high = replace(
+        st_base,
+        ee_pos=np.array([float(st_base.ee_pos[0]), float(st_base.ee_pos[1]), float(prim._table_z) + 0.28]),
+        finger_width_m=0.028,
+    )
+    monkeypatch.setattr(ep.device.boundary, "get_proprioception", lambda **kw: st_high)
+    monkeypatch.setattr(
+        ep.device.boundary,
+        "navigate_zone",
+        lambda *args, **kwargs: {
+            "success": False,
+            "event": PhysicalEvent.EVENT_SLIP.value,
+            "message": "Simulated carry slip during drive.",
+            "steps_taken": 50,
+        },
+    )
+    drive_slip_res = ep.device.navigate_zone("station_a")
+    assert not drive_slip_res.success
+    assert drive_slip_res.event == PhysicalEvent.EVENT_SLIP.value
+    _assert_held_state_cleared()
