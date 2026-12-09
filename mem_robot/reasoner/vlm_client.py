@@ -81,7 +81,7 @@ def _request_json_with_backoff(
         except requests.RequestException as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             if attempt + 1 < attempts:
-                time.sleep(base_backoff_s * (2**attempt))
+                time.sleep(min(30.0, base_backoff_s * (2**attempt)))
                 continue
             break
 
@@ -98,7 +98,7 @@ def _request_json_with_backoff(
         if resp.status_code == 400 and on_400 is not None and on_400(payload):
             continue
         if resp.status_code in retry_statuses and attempt + 1 < attempts:
-            time.sleep(base_backoff_s * (2**attempt))
+            time.sleep(min(30.0, base_backoff_s * (2**attempt)))
             continue
         break
 
@@ -207,8 +207,8 @@ class VertexMultiImageClient(MultiImageVLMClient):
         temperature: float = 0.1,
         max_tokens: int = 12288,
         timeout_s: float = 60.0,
-        max_attempts: int = 3,
-        base_backoff_s: float = 1.5,
+        max_attempts: int = 6,
+        base_backoff_s: float = 3.0,
     ) -> None:
         self.model = model or _lookup_secret(("VERTEX_MODEL",)) or self.DEFAULT_MODEL
         self._api_key = api_key or _lookup_secret(("VERTEX_API_KEY", "GOOGLE_CLOUD_API_KEY"))

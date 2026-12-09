@@ -311,8 +311,7 @@ def test_vlm_clients_backoff_fallback_and_factory(monkeypatch):
     monkeypatch.setattr("mem_robot.reasoner.vlm_client.time.sleep", lambda s: sleep_delays.append(s))
     with pytest.raises(RuntimeError):
         default_vertex.complete_json("sys", [("hello", None)])
-    assert len(sleep_delays) == 2
-    assert sleep_delays[1] > sleep_delays[0]
+    assert sleep_delays == [3.0, 6.0, 12.0, 24.0, 30.0]
 
     # Factory creates all backends cleanly
     assert isinstance(create_vlm_client("vertex"), VertexMultiImageClient)
