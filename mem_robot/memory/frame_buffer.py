@@ -260,21 +260,15 @@ class KeyframeBuffer:
                     selected.add(idx)
                     added_peaks += 1
 
-        # Fill remaining budget uniformly across the episode timeline.
-        if len(selected) < max_frames:
-            grid_count = min(len(candidates), max_frames)
-            for grid_idx in uniform_sample_indices(len(candidates), grid_count):
-                if len(selected) >= max_frames:
-                    break
-                if grid_idx not in selected:
-                    selected.add(grid_idx)
-
-        # Backfill sequentially if any grid slot collided with an anchor/peak.
-        if len(selected) < max_frames:
-            for idx in range(len(candidates)):
-                if len(selected) >= max_frames:
-                    break
-                selected.add(idx)
+        # Fill remaining budget uniformly across unselected candidates spanning the timeline.
+        remaining = max_frames - len(selected)
+        if remaining > 0:
+            unselected = [idx for idx in range(len(candidates)) if idx not in selected]
+            if remaining == 1 and unselected:
+                selected.add(unselected[len(unselected) // 2])
+            else:
+                for pos in uniform_sample_indices(len(unselected), remaining):
+                    selected.add(unselected[pos])
 
         return [candidates[idx] for idx in sorted(selected)]
 

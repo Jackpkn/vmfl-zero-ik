@@ -206,3 +206,20 @@ def test_video_prompt_folder_empty_file_and_budget_capping(tmp_path: Path):
     with pytest.raises(ValueError):
         load_video_prompt_into_buffer(frames_dir, buf, fps=0.0)
 
+
+def test_select_keyframes_uniform_fill_covers_full_timeline():
+    buf = KeyframeBuffer(change_threshold=0.04, max_gap_s=10.0)
+    base = np.full((120, 160, 3), 40, dtype=np.uint8)
+    for i in range(1000):
+        img = base.copy()
+        if i in (250, 500, 750):
+            img[20:100, 40:120] = [230, 60, 40]
+        buf.ingest(timestamp_s=i * 0.5, rgb=img, zone_id="table", source="live")
+
+    selected = buf.select_keyframes(max_frames=16, source="live")
+    ts = [f.timestamp_s for f in selected]
+    max_gap = max(b - a for a, b in zip(ts, ts[1:]))
+    assert max_gap < 85.0, f"Unexpected blind gap {max_gap}s in selected timestamps {ts}"
+    assert any(375.5 < t < 495.5 for t in ts), f"Expected uniform-fill frame in late tail, got {ts}"
+
+
