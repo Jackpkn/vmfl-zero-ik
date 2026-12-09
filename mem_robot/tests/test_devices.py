@@ -332,6 +332,60 @@ def test_device_execute_dispatch_and_validation_errors():
     assert bad_nav.success is False and bad_nav.event == "EVENT_INVALID_ACTION"
 
 
+def test_shifted_x_and_narrow_workspace_bounds_in_free_slot_and_lateral_spot():
+    env = SE3KitchenEnv(SE3KitchenConfig(n_liquid_beads=0))
+    boundary = RealRobotSensorBoundary(env)
+    dev = MuJoCoWorkspaceDevice(boundary, img_width=160, img_height=120)
+
+    # 1. Workspace shifted along +X (and +Y), like a remote mobile station
+    dev.synthesizer.workspace_xy_bounds = ((2.24, 2.74), (1.66, 2.34))
+    fg_shifted = np.array([[2.50, 2.00, 0.04], [2.52, 2.02, 0.04]], dtype=np.float64)
+    slot_x = dev._free_slot_in_workspace(fg_shifted, table_z=0.0, held_radius_m=0.03)
+    assert slot_x.is_valid is True
+    assert 2.24 <= float(slot_x.world_xyz[0]) <= 2.74
+    assert 1.66 <= float(slot_x.world_xyz[1]) <= 2.34
+    assert float(np.hypot(slot_x.world_xyz[0] - 2.50, slot_x.world_xyz[1] - 2.00)) >= 0.05
+
+    lat_x = dev._choose_free_lateral_spot(
+        origin_pos=np.array([2.50, 2.00, 0.04], dtype=np.float64),
+        est_table_z=0.0,
+        non_held_fg=fg_shifted,
+    )
+    assert 2.24 <= float(lat_x[0]) <= 2.74
+    assert 1.66 <= float(lat_x[1]) <= 2.34
+    assert float(np.hypot(lat_x[0] - 2.50, lat_x[1] - 2.00)) >= 0.12
+
+    # 2. Narrow X bounds (span 0.08 m < 0.10 m) -> must never invert x0 >= x1 or crash
+    dev.synthesizer.workspace_xy_bounds = ((0.40, 0.48), (-0.34, 0.34))
+    fg_narrow = np.array([[0.44, 0.00, 0.04]], dtype=np.float64)
+    slot_n = dev._free_slot_in_workspace(fg_narrow, table_z=0.0, held_radius_m=0.025)
+    assert 0.40 <= float(slot_n.world_xyz[0]) <= 0.48
+    assert -0.34 <= float(slot_n.world_xyz[1]) <= 0.34
+
+    lat_n = dev._choose_free_lateral_spot(
+        origin_pos=np.array([0.44, 0.00, 0.04], dtype=np.float64),
+        est_table_z=0.0,
+        non_held_fg=fg_narrow,
+    )
+    assert 0.40 <= float(lat_n[0]) <= 0.48
+    assert -0.34 <= float(lat_n[1]) <= 0.34
+    assert float(np.hypot(lat_n[0] - 0.44, lat_n[1] - 0.00)) >= 0.12
+
+    # 3. Ultra-narrow bounds in BOTH X and Y (span 0.08 m x 0.08 m) -> must not crash or invert
+    dev.synthesizer.workspace_xy_bounds = ((0.40, 0.48), (-0.04, 0.04))
+    slot_tiny = dev._free_slot_in_workspace(fg_narrow, table_z=0.0, held_radius_m=0.025)
+    assert 0.40 <= float(slot_tiny.world_xyz[0]) <= 0.48
+    assert -0.04 <= float(slot_tiny.world_xyz[1]) <= 0.04
+
+    lat_tiny = dev._choose_free_lateral_spot(
+        origin_pos=np.array([0.44, 0.00, 0.04], dtype=np.float64),
+        est_table_z=0.0,
+        non_held_fg=fg_narrow,
+    )
+    assert 0.40 <= float(lat_tiny[0]) <= 0.48
+    assert -0.04 <= float(lat_tiny[1]) <= 0.04
+
+
 def test_mujoco_device_default_minus_x_drawer_via_execute_and_free_slot_place():
     # Rotate SE3KitchenEnv drawer -90 deg so it opens along -X (matching default_drawer_open_dir="-x")
     env = SE3KitchenEnv(

@@ -367,6 +367,23 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
         except Exception:
             return None, None
 
+    def _workspace_frame(self) -> tuple[float, float, float, float, float, float]:
+        """Return ``(x_lo, x_hi, y_lo, y_hi, x_base, y_center)`` with positive spans."""
+        (raw_x0, raw_x1), (raw_y0, raw_y1) = self.synthesizer.workspace_xy_bounds
+        x_lo, x_hi = min(float(raw_x0), float(raw_x1)), max(float(raw_x0), float(raw_x1))
+        y_lo, y_hi = min(float(raw_y0), float(raw_y1)), max(float(raw_y0), float(raw_y1))
+        if x_hi - x_lo < 0.02:
+            mid_x = 0.5 * (x_lo + x_hi)
+            x_lo, x_hi = mid_x - 0.01, mid_x + 0.01
+        if y_hi - y_lo < 0.02:
+            mid_y = 0.5 * (y_lo + y_hi)
+            y_lo, y_hi = mid_y - 0.01, mid_y + 0.01
+        x_center = 0.5 * (x_lo + x_hi)
+        y_center = 0.5 * (y_lo + y_hi)
+        # Nominal Panda workspace is centered around x = 0.49 m in front of base x = 0.
+        x_base = x_center - 0.49
+        return x_lo, x_hi, y_lo, y_hi, x_base, y_center
+
     def _free_slot_in_workspace(
         self,
         fg_pts: np.ndarray,
@@ -376,24 +393,44 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
         avoid_xy: tuple[float, float] | None = None,
         avoid_radius_m: float = 0.0,
     ):
-        """Find a free tabletop placement slot supporting shifted mobile-base frames."""
-        (x_lo, x_hi), (y_lo, y_hi) = self.synthesizer.workspace_xy_bounds
-        y_center = 0.5 * (float(y_lo) + float(y_hi))
+        """Find a free tabletop placement slot supporting shifted X/Y and narrow workspaces."""
+        x_lo, x_hi, y_lo, y_hi, x_shift, y_shift = self._workspace_frame()
+        span_x = x_hi - x_lo
+        span_y = y_hi - y_lo
+        pad_x_lo = min(0.04, 0.15 * span_x)
+        pad_x_hi = min(0.06, 0.15 * span_x)
+        pad_y = min(0.04, 0.15 * span_y)
+
         shifted_pts = fg_pts.copy()
         if shifted_pts.shape[0] > 0:
-            shifted_pts[:, 1] -= y_center
-        avoid_shifted = (float(avoid_xy[0]), float(avoid_xy[1]) - y_center) if avoid_xy is not None else None
+            shifted_pts[:, 0] -= x_shift
+            shifted_pts[:, 1] -= y_shift
+        avoid_shifted = (
+            (float(avoid_xy[0]) - x_shift, float(avoid_xy[1]) - y_shift)
+            if avoid_xy is not None
+            else None
+        )
+        ws_lo = ((x_lo - x_shift) + pad_x_lo, (y_lo - y_shift) + pad_y)
+        ws_hi = ((x_hi - x_shift) - pad_x_hi, (y_hi - y_shift) - pad_y)
+        max_reach = (
+            0.68
+            if (span_x <= 0.60 and span_y <= 0.76)
+            else max(0.68, math.hypot(max(abs(ws_lo[0]), abs(ws_hi[0])), max(abs(ws_lo[1]), abs(ws_hi[1]))) + 0.02)
+        )
         slot = find_free_placement_slot(
             shifted_pts,
             table_z,
             held_radius_m,
-            workspace_xy_lo=(max(0.26, float(x_lo) + 0.04), float(y_lo) - y_center + 0.04),
-            workspace_xy_hi=(min(0.66, float(x_hi) - 0.06), float(y_hi) - y_center - 0.04),
+            workspace_xy_lo=ws_lo,
+            workspace_xy_hi=ws_hi,
+            min_reach_m=0.24 if span_x <= 0.60 else 0.0,
+            max_reach_m=max_reach,
             avoid_xy=avoid_shifted,
             avoid_radius_m=float(avoid_radius_m),
         )
         world_xyz = slot.world_xyz.copy()
-        world_xyz[1] += y_center
+        world_xyz[0] += x_shift
+        world_xyz[1] += y_shift
         return replace(slot, world_xyz=world_xyz) if hasattr(slot, "__dataclass_fields__") else slot
 
     def observe(self, camera: str = "overhead_cam", include_aux: bool = True) -> DeviceObservation:
@@ -740,27 +777,42 @@ class MuJoCoWorkspaceDevice(RobotWorkspaceDevice):
         non_held_fg: np.ndarray,
     ) -> np.ndarray:
         """Select a reachable tabletop spot >= 0.12 m aside maximizing clutter clearance."""
-        (x_lo, x_hi), (y_lo, y_hi) = self.synthesizer.workspace_xy_bounds
-        y_center = 0.5 * (float(y_lo) + float(y_hi))
+        x_lo, x_hi, y_lo, y_hi, x_base, y_center = self._workspace_frame()
+        span_x = x_hi - x_lo
+        span_y = y_hi - y_lo
+        pad_x = min(0.045, 0.15 * span_x)
+        pad_y = min(0.045, 0.15 * span_y)
+        x_min, x_max = x_lo + pad_x, x_hi - pad_x
+        y_min, y_max = y_lo + pad_y, y_hi - pad_y
+
         angles = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
         best_xy = np.array(
             [
-                float(np.clip(origin_pos[0] - 0.14, x_lo + 0.04, x_hi - 0.04)),
-                float(np.clip(origin_pos[1], y_lo + 0.04, y_hi - 0.04)),
+                float(np.clip(origin_pos[0] - min(0.14, 0.4 * span_x), x_min, x_max)),
+                float(np.clip(origin_pos[1], y_min, y_max)),
             ],
             dtype=np.float64,
         )
         best_score = -1e9
+        min_reach = 0.25 if span_x <= 0.60 else 0.0
+        max_reach = (
+            0.67
+            if (span_x <= 0.60 and span_y <= 0.76)
+            else max(
+                0.67,
+                math.hypot(max(abs(x_min - x_base), abs(x_max - x_base)), max(abs(y_min - y_center), abs(y_max - y_center))),
+            )
+        )
 
         fg_xy = non_held_fg[:, :2] if non_held_fg.shape[0] > 0 else np.empty((0, 2), dtype=np.float64)
         for dist in (0.14, 0.16, 0.125):
             for ang in angles:
                 cx = float(origin_pos[0] + dist * math.cos(ang))
                 cy = float(origin_pos[1] + dist * math.sin(ang))
-                if not (x_lo + 0.045 <= cx <= x_hi - 0.045 and y_lo + 0.045 <= cy <= y_hi - 0.045):
+                if not (x_min <= cx <= x_max and y_min <= cy <= y_max):
                     continue
-                reach = math.hypot(cx, cy - y_center)
-                if reach < 0.25 or reach > 0.67:
+                reach = math.hypot(cx - x_base, cy - y_center)
+                if reach < min_reach or reach > max_reach:
                     continue
                 if fg_xy.shape[0] > 0:
                     clr = float(np.min(np.hypot(fg_xy[:, 0] - cx, fg_xy[:, 1] - cy)))
