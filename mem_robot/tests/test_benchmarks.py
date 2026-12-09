@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+import subprocess
+
 import numpy as np
+from PIL import Image
 import pytest
 
 from mem_robot.benchmarks.base import BenchmarkEpisode, BenchmarkTask, NativeGraderResult
@@ -13,6 +17,7 @@ from mem_robot.benchmarks.scene_builders import (
 )
 from mem_robot.benchmarks.drawer_memory import DrawerMemoryBenchmark
 from mem_robot.benchmarks.shell_game import ShellGameBenchmark
+from mem_robot.benchmarks.video_sorting import VideoSortingBenchmark
 from mem_robot.devices.mujoco_device import MuJoCoWorkspaceDevice, extract_handle_som_detections
 from vmfl_v2.sensor_boundary import (
     RealRobotSensorBoundary,
@@ -465,3 +470,223 @@ def test_drawer_memory_put_away_grades_all_three_objects_and_drawers():
     assert final_grade.metrics["wrong_placements"] == 0
     for dname in ("left", "center", "right"):
         assert final_grade.metrics["drawer_qpos"][dname] <= 0.03
+
+
+def test_video_sorting_loads_demo_prompt_and_grades_seen_plus_ood_items():
+    bench = VideoSortingBenchmark()
+    ep = bench.setup_episode(seed=5)
+    demo_kfs = ep.memory_buffer.select_keyframes(max_frames=20, source="video_prompt")
+    assert len(demo_kfs) >= 6
+    obs = ep.device.observe()
+    # 5 tabletop objects + 2 bins visible
+    assert len(obs.som_detections) >= 5
+
+    # Physically place all 5 objects into their ground-truth target bins strictly inside this test
+    hint = ep.oracle_hint_fn()
+    for item in hint["items"]:
+        obs_cur = ep.device.observe()
+        obj_xy = np.array(item["xy"])
+        o_det = min(obs_cur.som_objects, key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - obj_xy)))
+        assert ep.device.pick(target_id=o_det.mark_id, obs=obs_cur).success
+        obs_after = ep.device.observe()
+        assert ep.device.place(box_yxyx=item["target_bin_box_yxyx"], obs=obs_after).success
+
+    post = ep.grade_fn()
+    assert post.passed, post.reason
+    assert post.metrics["total_correct"] == 5
+    assert post.metrics["ood_correct"] == 2
+
+
+def _count_roi_hue_pixels(
+    rgb: np.ndarray,
+    rgbd,
+    center_xy: tuple[float, float],
+    half_xy: float,
+    color_tag: str,
+) -> int:
+    """Count pixels of ``color_tag`` inside a projected tabletop ROI."""
+    pts = np.array(
+        [
+            [center_xy[0] + sx * half_xy, center_xy[1] + sy * half_xy, z]
+            for sx in (-1.0, 1.0)
+            for sy in (-1.0, 1.0)
+            for z in (0.0, 0.065)
+        ],
+        dtype=np.float64,
+    )
+    vn, un, in_front = project_world_points_to_image(rgbd, pts)
+    assert np.all(in_front)
+    h_img, w_img = rgb.shape[:2]
+    r0 = max(0, int(np.floor(float(np.min(vn)) * h_img)))
+    r1 = min(h_img, int(np.ceil(float(np.max(vn)) * h_img)))
+    c0 = max(0, int(np.floor(float(np.min(un)) * w_img)))
+    c1 = min(w_img, int(np.ceil(float(np.max(un)) * w_img)))
+    patch = rgb[r0:r1, c0:c1]
+    if patch.size == 0:
+        return 0
+    r = patch[:, :, 0].astype(np.int32)
+    g = patch[:, :, 1].astype(np.int32)
+    b = patch[:, :, 2].astype(np.int32)
+    if color_tag == "red":
+        mask = (r > 150) & (g < 85) & (b < 85)
+    elif color_tag == "blue":
+        mask = (b > 150) & (r < 85) & (g < 135)
+    elif color_tag == "orange":
+        mask = (r > 160) & (g >= 60) & (g < 140) & (b < 60)
+    elif color_tag == "teal":
+        mask = (g > 125) & (b > 145) & (r < 75)
+    elif color_tag == "yellow":
+        mask = (r > 165) & (g > 140) & (b < 60)
+    elif color_tag == "purple":
+        mask = (r > 95) & (b > 145) & (g < 90)
+    else:
+        raise ValueError(f"Unknown color_tag {color_tag!r}")
+    return int(np.count_nonzero(mask))
+
+
+def test_video_sorting_som_no_false_handles_zero_cheat_and_real_mp4(tmp_path: Path):
+    bench = VideoSortingBenchmark()
+    assert bench.name == "video_sorting"
+
+    seen_rules: set[str] = set()
+    for seed in range(6):
+        ep_s = bench.setup_episode(seed=seed)
+        seen_rules.add(ep_s.oracle_hint_fn()["rule"])
+    assert seen_rules == {"color_family", "shape_tall_vs_flat"}
+
+    for rule in ("color_family", "shape_tall_vs_flat"):
+        rb = VideoSortingBenchmark(rule=rule)
+        ep = rb.setup_episode(seed=2)
+        assert ep.task_name == "video_sorting"
+        assert ep.seed == 2
+        prompt_l = ep.task_prompt.lower()
+        for leak in ("color_family", "shape_tall_vs_flat", "warm", "cool", "tall", "cylinder", "flat"):
+            assert leak not in prompt_l, f"Prompt leaked hidden rule term {leak!r}: {ep.task_prompt}"
+
+        for forbidden in sorted(_FORBIDDEN_SIM_ATTRS) + ["custom_xpos", "bin_geom_id"]:
+            with pytest.raises(PermissionError):
+                getattr(ep.device, forbidden)
+
+        assert 16 <= len(ep.demo_frames) <= 20
+        assert ep.memory_buffer.raw_count == len(ep.demo_frames)
+        live_rgb = ep.render_frame_fn()
+        assert live_rgb.shape == ep.demo_frames[0].shape
+        assert live_rgb.dtype == np.uint8
+
+        obs = ep.device.observe()
+        assert obs.aux_rgb is not None
+        assert extract_handle_som_detections(obs.rgbd, ep.device.boundary.get_proprioception()) == []
+        assert all(d.get("kind") != "handle" for d in obs.som_detections), obs.som_detections
+
+        container_dets = [(o, d) for o, d in zip(obs.som_objects, obs.som_detections) if d.get("kind") == "container"]
+        obj_dets = [(o, d) for o, d in zip(obs.som_objects, obs.som_detections) if d.get("kind") == "object"]
+        assert len(container_dets) == 2, f"Expected 2 bins, got {obs.som_detections}"
+        assert len(obj_dets) == 5, f"Expected 5 tabletop objects, got {obs.som_detections}"
+
+        hint = ep.oracle_hint_fn()
+        assert hint["rule"] == rule
+        assert len(hint["seen_names"]) == 3
+        assert len(hint["ood_names"]) == 2
+        assert set(hint["seen_names"]).isdisjoint(set(hint["ood_names"]))
+        for item in hint["items"]:
+            xy = np.array(item["xy"])
+            assert 0.33 <= xy[0] <= 0.45 and -0.25 <= xy[1] <= 0.25
+            matched = [o for o, _ in obj_dets if float(np.linalg.norm(o.center_xyz[:2] - xy)) < 0.035]
+            assert len(matched) == 1, f"{item['name']} missing clean SoM detection at {xy}"
+
+        # Verify demo frames show 3 seen items clearly (unoccluded by proxy_hand) & end inside bins
+        demo_raw = ep.memory_buffer.frames_in_window(-1e9, 1e9, max_frames=32, source="video_prompt")
+        assert len(demo_raw) == len(ep.demo_frames)
+        assert all(f.source == "video_prompt" for f in demo_raw)
+        demo_kfs = ep.memory_buffer.select_keyframes(max_frames=20, source="video_prompt")
+        assert len(demo_kfs) >= 10
+
+        for d_item in hint["demo_items"]:
+            color_tag = str(d_item["color_tag"])
+            start_xy = (float(d_item["start_xy"][0]), float(d_item["start_xy"][1]))
+            bin_drop_xy = (float(d_item["bin_drop_xy"][0]), float(d_item["bin_drop_xy"][1]))
+            t_start = round(float(d_item["start_visible_ts"]), 3)
+            t_placed = round(float(d_item["placed_ts"]), 3)
+            raw_by_ts = {round(f.timestamp_s, 3): f for f in demo_raw}
+            assert _count_roi_hue_pixels(raw_by_ts[t_start].rgb, obs.rgbd, start_xy, 0.042, color_tag) >= 25
+            assert _count_roi_hue_pixels(raw_by_ts[t_placed].rgb, obs.rgbd, bin_drop_xy, 0.042, color_tag) >= 25
+            assert _count_roi_hue_pixels(demo_raw[-1].rgb, obs.rgbd, bin_drop_xy, 0.042, color_tag) >= 25
+
+    # Verify real .mp4 video_prompt_path ingestion into source="video_prompt"
+    frames_dir = tmp_path / "demo_mp4_src"
+    frames_dir.mkdir()
+    src_ep = VideoSortingBenchmark(rule="color_family").setup_episode(seed=1)
+    for idx, frame_rgb in enumerate(src_ep.demo_frames):
+        Image.fromarray(frame_rgb).save(frames_dir / f"frame_{idx:03d}.png")
+    mp4_path = tmp_path / "sorting_prompt.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-framerate",
+            "2",
+            "-i",
+            str(frames_dir / "frame_%03d.png"),
+            "-pix_fmt",
+            "yuv420p",
+            str(mp4_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ep_mp4 = VideoSortingBenchmark(rule="color_family").setup_episode(seed=1, video_prompt_path=mp4_path)
+    mp4_kfs = ep_mp4.memory_buffer.select_keyframes(max_frames=32, source="video_prompt")
+    assert len(mp4_kfs) >= 6
+    assert all(f.source == "video_prompt" for f in mp4_kfs)
+    assert ep_mp4.memory_buffer.raw_count == len(ep_mp4.demo_frames)
+
+
+def test_video_sorting_alternate_rule_physical_ood_and_wrong_ood_rejection():
+    seed_default_rule = VideoSortingBenchmark().setup_episode(seed=5).oracle_hint_fn()["rule"]
+    alt_rule = "shape_tall_vs_flat" if seed_default_rule == "color_family" else "color_family"
+
+    # Case A: Wrong OOD placement (even with 4/5 total correct -> ood_correct=1 -> MUST fail!)
+    bench_alt = VideoSortingBenchmark(rule=alt_rule)
+    ep_wrong_ood = bench_alt.setup_episode(seed=4)
+    assert not ep_wrong_ood.grade_fn().passed
+    hint_w = ep_wrong_ood.oracle_hint_fn()
+    seen_items = [it for it in hint_w["items"] if not it["is_ood"]]
+    ood_items = [it for it in hint_w["items"] if it["is_ood"]]
+    assert len(seen_items) == 3 and len(ood_items) == 2
+
+    for idx, item in enumerate(seen_items + ood_items):
+        obs_cur = ep_wrong_ood.device.observe()
+        obj_xy = np.array(item["xy"])
+        o_det = min(obs_cur.som_objects, key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - obj_xy)))
+        assert ep_wrong_ood.device.pick(target_id=o_det.mark_id, obs=obs_cur).success
+        obs_after = ep_wrong_ood.device.observe()
+        # Deliberately misplace the final OOD item into the opposite bin
+        if item is ood_items[-1]:
+            other_bin = "right_bin" if item["target_bin"] == "left_bin" else "left_bin"
+            box = hint_w["bin_boxes_yxyx"][other_bin]
+        else:
+            box = item["target_bin_box_yxyx"]
+        assert ep_wrong_ood.device.place(box_yxyx=box, obs=obs_after).success
+
+    wrong_post = ep_wrong_ood.grade_fn()
+    assert not wrong_post.passed
+    assert wrong_post.metrics["total_correct"] == 4
+    assert wrong_post.metrics["ood_correct"] == 1
+    assert wrong_post.score < 1.0
+
+    # Case B: Full 5/5 correct on alternate rule -> MUST pass with total_correct=5, ood_correct=2
+    ep_ok = bench_alt.setup_episode(seed=4)
+    hint_ok = ep_ok.oracle_hint_fn()
+    for item in hint_ok["items"]:
+        obs_cur = ep_ok.device.observe()
+        obj_xy = np.array(item["xy"])
+        o_det = min(obs_cur.som_objects, key=lambda o: float(np.linalg.norm(o.center_xyz[:2] - obj_xy)))
+        assert ep_ok.device.pick(target_id=o_det.mark_id, obs=obs_cur).success
+        obs_after = ep_ok.device.observe()
+        assert ep_ok.device.place(box_yxyx=item["target_bin_box_yxyx"], obs=obs_after).success
+
+    ok_post = ep_ok.grade_fn()
+    assert ok_post.passed, ok_post.reason
+    assert ok_post.metrics["total_correct"] == 5
+    assert ok_post.metrics["ood_correct"] == 2
+    assert ok_post.score == 1.0

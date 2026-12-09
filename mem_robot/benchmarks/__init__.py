@@ -14,6 +14,7 @@ from mem_robot.benchmarks.scene_builders import (
     build_panda_tabletop_spec,
 )
 from mem_robot.benchmarks.shell_game import ShellGameBenchmark
+from mem_robot.benchmarks.video_sorting import VideoSortingBenchmark
 
 __all__ = [
     "BenchmarkEpisode",
@@ -22,6 +23,7 @@ __all__ = [
     "NativeGraderResult",
     "PandaTabletopEnvBase",
     "ShellGameBenchmark",
+    "VideoSortingBenchmark",
     "add_hollow_stave_ring",
     "add_inverted_cup",
     "add_proxy_hand",
