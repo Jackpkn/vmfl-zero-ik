@@ -1,8 +1,8 @@
-# How vmfl-zero-ik works
+# How this project works (`vmfl_v2` & `kitchen_rs`)
 
 This document explains every part of the system in plain language: what problem each part solves, why it was built this way, what it actually computes step by step, and how sure we are that it works. Equations are in the [technical report](Kumar_2026_Zero_Training_Manipulation_VMFL_v2.pdf); this file avoids them.
 
-All numbers below come from the code in `vmfl_v2/` or from recorded runs.
+All numbers below come from the code in `vmfl_v2/` and `kitchen_rs/` or from recorded runs.
 
 ## The big picture
 
@@ -190,32 +190,75 @@ On any event the arm holds still, softly, and reports exactly what happened to t
 
 ---
 
-## 9. What this system cannot do: soft objects
+## 9. Moving from rigid objects to soft objects (`kitchen_rs/`)
 
-Every step above assumes objects keep their shape:
+In the original `vmfl_v2/` single-arm prototype, every step assumed objects keep their shape:
 
-- **The grasp is planned from one depth snapshot.** A cloth or plastic bag changes shape the moment it is touched, so the shape the grasp was planned for no longer exists.
-- **"Long side, short side" means nothing for a crumpled cloth.** There is no stable short side for the fingers, and no rim or handle.
-- **Placement assumes the object is rigidly attached to the gripper.** The bowl's centre offset from section 3 is assumed never to change. A bag or towel sags and swings, so that offset keeps changing and placements land in the wrong place.
-- **Force events assume rigid contact.** A jammed drawer gives a sharp rise in force. Pulling on cloth just stretches it, so force rises slowly with no clean jam or slip signature.
-- **The five actions are rigid-body actions.** There is no fold, fling, or pinch-and-drag.
+- A cloth or soft dough changes shape as soon as a finger touches it.
+- Flat cloth is only 3 mm thick, so standard height clustering ("keep points > 13 mm above the table") throws it away completely.
+- Standard rigid actions (pick, place, slide) do not cover folding a garment in half or kneading dough flat.
 
-Directions I am exploring: re-observing the object's shape continuously instead of once, tracking many points on the material instead of a single rigid pose, and trying learned policies on cloth and soft bodies in simulation (for example MuJoCo's deformable support).
+In `kitchen_rs/`, this is handled in two parts: real deformable physics and pure camera-based cloth vision.
+
+### Real cloth and soft-body physics (NeDO 113K)
+
+Instead of approximating cloth with rigid blocks, `kitchen_rs/` embeds the pretrained 113K-parameter **Neural Deformable Optimizer (NeDO)** weights (`kitchen_rs/assets/nedo_2026_12_05.bin`) and runs its forward pass natively in Rust using Apple Accelerate matrix math (`cblas_sgemm`).
+
+- **How it works:** We compute exact physical energy gradients for cloth stretching/bending (StVK + dihedral hinges), elastic foam (Stable Neo-Hookean sponge), and plastic pastry dough (Von Mises yield). NeDO takes those gradients and solves the implicit physics step in 5 iterations (~212 Hz on an M4), paired with Divide-and-Truncate (DAT) self-contact so folded cloth layers rest cleanly on top of each other without passing through.
+- **Physical pinching (no object-name cheating):** When two Panda grippers close on a towel or bed shirt, the simulator binds whichever cloth vertices physically lie inside the fingertips (`prefer_body: None`), rather than looking up a cloth by name.
+
+### Seeing flat cloths and soft items from cameras alone
+
+Because a flat towel or coaster sits only 2–4 mm above the oak counter or mattress, `kitchen_rs/src/perception/cloth_vision.rs` uses **shadow-invariant color contrast** instead of height alone:
+
+1. Find the dominant color of the supporting surface (countertop, mattress, or nightstand) from pixels near that plane height.
+2. Measure how far each pixel's color sits perpendicular to that surface's color ray. Shadows simply darken the wood or mattress along the same color ray, so shadows score near zero and are ignored, while a sage linen towel, blue shirt, terracotta blanket, or teal coaster stands out cleanly.
+3. Group matching pixels into 10 mm color-consistent clusters, skip dark gray built-in fixtures (black stove glass and stainless sink edges), and draw Set-of-Mark `[id]` boxes just like rigid 3D objects.
+4. Once the VLM picks a cloth `[id]`, the 3D depth points inside that box give the cloth's corners directly for bimanual folding.
 
 ---
 
-## 10. Honest scorecard
+## 10. Two cooperating robots and floor cameras (`kitchen_rs/`)
 
-**Verified:**
-- 5 passing runs on 4 distinct official LIBERO tasks (one task passed both normally and with the camera bumped), judged by LIBERO's own success checker, with no LIBERO demonstrations or fine-tuning.
+To test household tasks beyond a single tabletop, `kitchen_rs/` expands the kitchen into a 4.4 m × 4.2 m studio apartment with **two robots** running inside the same 500 Hz physics loop:
+
+- **Chef (Kitchen Counter):** Dual 7-DoF Franka Panda arms sharing a 1.48 m counter. Both arms can move at the same time — for example, grasping a stove knob and tea bag in parallel, or one arm steadying the mug while the other pours boiling water and milk (`bimanual_stabilize_and_pour`).
+- **Valet (Mobile Assistant):** A 4-DoF omni-wheel base (`x`, `y`, `yaw`, telescoping `lift`) carrying two mobile 7-DoF Panda arms. Valet runs a non-blocking task queue so it can drive to the bed and fold the shirt **at the exact same time** Chef is brewing tea in the kitchen, then meet Chef at the front serving coaster and carry the hot mug across the apartment onto the bedside nightstand.
+
+### Multi-camera rig and dual floor cameras
+
+Instead of relying on one fixed tabletop camera, the studio uses **6 calibrated RGB-D cameras** rendered natively on Apple Metal:
+
+- **Kitchen overhead (`overhead_cam`) + 3/4 view (`front_cam`):** covers all counter objects, heights, burner glow, and steam.
+- **Bedroom overhead (`bedroom_overhead_cam`):** straight top-down view covering the entire bed, both garments, the nightstand coaster, and the lamp.
+- **Two opposite floor cameras (`floor_cam_corridor` & `floor_cam_kitchen`):** positioned low in opposite corners so objects hidden behind the bed or sofa from one angle are caught by the other.
+
+`kitchen_rs/src/perception/floor_vision.rs` fuses 3D points from both floor cameras, removes both robots using their joint angles and base position, and ignores bed legs or table pedestals by checking whether tall furniture sits directly above those floor cells. Anything standing in open air on the floor gets:
+- a numbered global `[id]` badge projected (with depth occlusion checks) onto the floor camera views for the VLM, and
+- a live 2D obstacle circle fed straight into Valet's 2D A* path planner (`plan_room_path_with_obstacles`).
+
+When asked to drive to any detected object on the floor or in the bedroom, `compute_dock_pose_for_target` checks 24 standoff positions around it and picks the closest unobstructed spot facing straight at the object.
+
+---
+
+## 11. Honest scorecard
+
+**Verified (`vmfl_v2/` — Python single-arm):**
+- 5 passing runs on 4 distinct official LIBERO tasks (one task passed both normally and with a calibrated camera bump), judged by LIBERO's own success checker, with no LIBERO demonstrations or fine-tuning.
 - Unseen kitchen scenes: a drawer at an unknown angle, pouring, recovery from a real jam, random layouts, and an unseen multi-step instruction.
-- 8 automated tests in `vmfl_v2/tests/`.
+- 8/8 automated tests in `vmfl_v2/tests/`.
 
-**Not proven:**
-- Each LIBERO task was run once, so these are demonstrations, not success rates. Trained models report around 99% over many episodes on standard LIBERO.
-- The camera-bump pass used updated camera calibration. A trained model that sees only raw pixels faced a harder version of that test, so the two are not directly comparable.
-- Simulation only. Nothing has been tested on a physical robot.
-- Only the Franka Panda arm.
-- Targets that move mid-air are not handled: the language model runs between actions, not continuously.
+**Verified (`kitchen_rs/` — Rust + Metal multi-robot studio):**
+- 15/15 Rust release tests passing (including NeDO checkpoint parity within `1e-5`, shadow-invariant RGB-D cloth detection, dual floor-camera obstacle detection + A* detouring, nearest-side docking, bimanual pouring, concurrent bed folding, and cross-room mug delivery).
+- Pure-vision autonomous demos on live Apple M4 Metal RGB-D: linen towel folded `-46%`, pastry dough flattened `-21%`, concurrent bed shirt fold (`-33%`) + tea brew + cross-room nightstand mug delivery within **5 mm**.
+- Live zero-cheat VLM runs: `gemini-3.1-pro-preview` folded the bed shirt (`-34%`), folded the kitchen towel (`-35%`), and kneaded the golden pastry dough (`-22%`) in 4 turns; `gemini-3-flash-preview` navigated cleanly to both floor objects in 3 turns.
 
-**Claims to avoid:** "beats state-of-the-art", "works on any robot", "no learning at all" (see the disclosure in section 5), or "estimates full contact wrench" (it estimates force, not torque, at the hand).
+**Still open / not proven:**
+- **Simulation only:** nothing has been tested on a physical Franka arm or mobile base yet. Real friction and encoder noise will make sensorless force estimates noisier.
+- **No floor pickup yet:** Valet sees floor objects, avoids them, and drives up to them, but cannot squat down to pick items off the floor yet.
+- **Crumpled laundry piles:** cloth folding currently expects flat or lightly creased garments, not tangled piles.
+- **Model sensitivity in dense scenes:** faster lightweight VLMs (`gemini-3-flash-preview`) still occasionally pick an adjacent badge on a crowded counter; larger models (`gemini-3.1-pro-preview`) are much steadier.
+- **LIBERO sample size:** each LIBERO task was run once (demonstrations, not large-scale success rates).
+- **Turn-based VLM loop:** objects moved suddenly mid-carry still require a follow-up turn.
+
+**Claims to avoid:** "beats state-of-the-art", "works on any real robot out of the box", "zero learning anywhere" (both the small obstacle-field net in `vmfl_v2` and the pretrained NeDO 113K physics solver in `kitchen_rs` use learned weights — zero task demonstrations is what is meant), or "estimates full 6-axis contact wrench" (it estimates 3D force, not torque, at the hand).

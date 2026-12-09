@@ -36,14 +36,14 @@ use std::time::Instant;
 #[derive(Parser, Debug)]
 #[command(
     name = "kitchen_rs",
-    about = "Native Rust + Apple Metal PBR Dual-Arm Full-Kitchen Robotics Simulator"
+    about = "Native Rust + Apple Metal Multi-Robot Studio Apartment Simulator"
 )]
 struct Cli {
     /// VLM backend for open-ended tasks: auto|gemini|vertex|openai|anthropic|claude-cli
     #[arg(long, default_value = "auto")]
     backend: String,
 
-    /// Optional VLM model override (e.g. gemini-3.8-flash, gpt-4o, claude-sonnet-4-6, sonnet)
+    /// Optional VLM model override (e.g. gemini-3.1-pro-preview, gemini-3-flash-preview, gpt-4o, claude-sonnet-4-6, sonnet)
     #[arg(long)]
     model: Option<String>,
 
